@@ -453,6 +453,9 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 </dl>
               </div>
               <div class="panel-foot">
+                <button type="button" class="btn btn-sm" data-diag onclick="runDiag('locate_blink',true)" title="Blink onboard LED rapidly for 20s to physically locate this board">
+                  <svg class="ic" width="14" height="14"><use href="#i-zap"/></svg>Locate (Blink)
+                </button>
                 <button type="button" class="btn btn-sm" data-diag onclick="runDiag('pulse_pwkey',true)">
                   <svg class="ic" width="14" height="14"><use href="#i-zap"/></svg>Pulse PWKEY
                 </button>

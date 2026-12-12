@@ -56,7 +56,7 @@
   #include "config.example.h"
 #endif
 
-#define FIRMWARE_VERSION     "2.5.0-zinc-ui"
+#define FIRMWARE_VERSION     "2.6.0-locate-led"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -333,6 +333,15 @@ static int              g_atFailStreak           = 0;
 static int              g_consecutiveHardResets  = 0;
 static uint32_t         g_totalHardResets        = 0;
 static uint32_t         g_totalCellResets        = 0;
+
+// Physical board identification / Locate LED beacon (GPIO 13 + AXP192 CHGLED on v1.4)
+static bool             g_locateActive           = false;
+static unsigned long    g_locateUntilMs          = 0;
+static unsigned long    g_locateLastToggleMs     = 0;
+static bool             g_locateLedState         = false;
+static const unsigned long LOCATE_BLINK_STEP_MS  = 120UL;
+static const uint32_t   LOCATE_DEFAULT_SEC       = 20;
+static const uint32_t   LOCATE_MAX_SEC           = 120;
 static unsigned long    g_lastModemOkMs          = 0;
 static unsigned long    g_lastCellRegMs          = 0;
 static String           g_lastWatchdogEvent      = "None (Healthy)";
@@ -2123,6 +2132,9 @@ static String runTracerouteReport(String target, int maxHops = 15);
 static bool   probeUdpNtpServer(const String& ntpHost, String& outReport);
 static String formatDebugLogsReport();
 
+static uint32_t getLocateRemainingSec();
+static void sendHeartbeatTelemetry();
+
 static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   if (typeVal) doc["type"] = typeVal;
   doc["fw_version"]       = FIRMWARE_VERSION;
@@ -2214,6 +2226,70 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["hard_resets"]        = g_totalHardResets;
   doc["cell_resets"]        = g_totalCellResets;
   doc["last_wdt_event"]     = g_lastWatchdogEvent;
+  doc["locating"]           = g_locateActive;
+  doc["locate_remaining_sec"] = getLocateRemainingSec();
+}
+
+static void setAxp192LocateLed(bool enable) {
+  if (!g_state.pmuType.startsWith("AXP192")) return;
+  uint8_t reg32 = 0;
+  if (!readI2CRegSafe(AXP192_ADDR, 0x32, reg32)) return;
+  if (enable) {
+    // Bit 3 = 1 (manual CHGLED control), Bits [5:4] = 10 (4Hz rapid blink)
+    writeI2CReg(AXP192_ADDR, 0x32, (reg32 & ~0x38) | 0x28);
+  } else {
+    // Restore automatic charger-controlled CHGLED (Bit 3 = 0)
+    writeI2CReg(AXP192_ADDR, 0x32, reg32 & ~0x08);
+  }
+}
+
+static uint32_t getLocateRemainingSec() {
+  if (!g_locateActive) return 0;
+  long remMs = (long)(g_locateUntilMs - millis());
+  if (remMs <= 0) return 0;
+  return (uint32_t)((remMs + 999L) / 1000L);
+}
+
+static String startLocateBlink(uint32_t durationSec, const char* source) {
+  pinMode(LED_GPIO, OUTPUT);
+  if (durationSec == 0) {
+    g_locateActive = false;
+    g_locateUntilMs = 0;
+    g_locateLedState = false;
+    digitalWrite(LED_GPIO, LOW);
+    setAxp192LocateLed(false);
+    logEvent("LOCATE", "Locate LED blink stopped (%s)", source);
+    return "Locate LED blink stopped.";
+  }
+  if (durationSec > LOCATE_MAX_SEC) durationSec = LOCATE_MAX_SEC;
+  unsigned long now = millis();
+  g_locateActive = true;
+  g_locateUntilMs = now + (durationSec * 1000UL);
+  g_locateLastToggleMs = now;
+  g_locateLedState = true;
+  digitalWrite(LED_GPIO, HIGH);
+  setAxp192LocateLed(true);
+  logEvent("LOCATE", "Locate LED blinking on GPIO %d for %lus (%s)", LED_GPIO, (unsigned long)durationSec, source);
+  return String("Blinking onboard LED (GPIO ") + String(LED_GPIO) + ") for " + String(durationSec) + "s to locate '" + g_cfg.nodeId + "'.";
+}
+
+static void serviceLocateBlink(unsigned long now) {
+  if (!g_locateActive) return;
+  if ((long)(now - g_locateUntilMs) >= 0) {
+    g_locateActive = false;
+    g_locateUntilMs = 0;
+    g_locateLedState = false;
+    digitalWrite(LED_GPIO, LOW);
+    setAxp192LocateLed(false);
+    logEvent("LOCATE", "Locate LED blink completed");
+    sendHeartbeatTelemetry();
+    return;
+  }
+  if (now - g_locateLastToggleMs >= LOCATE_BLINK_STEP_MS) {
+    g_locateLastToggleMs = now;
+    g_locateLedState = !g_locateLedState;
+    digitalWrite(LED_GPIO, g_locateLedState ? HIGH : LOW);
+  }
 }
 
 static void sendCmdAckToServer(JsonDocument& ack) {
@@ -2385,6 +2461,23 @@ static void handleServerMessage(const String& payload) {
     sendCmdAckToServer(ack);
     delay(300);
     ESP.restart();
+    return;
+  }
+
+  if (type == "locate_blink" || type == "identify") {
+    uint32_t dur = doc["duration_sec"].is<int>() ? (uint32_t)max(0, (int)doc["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
+    String rep = startLocateBlink(dur, "Remote Server");
+    JsonDocument ack;
+    ack["type"]                 = "cmd_result";
+    ack["cmd_id"]               = cmdId;
+    ack["ok"]                   = true;
+    ack["locating"]             = g_locateActive;
+    ack["locate_remaining_sec"] = getLocateRemainingSec();
+    ack["duration_sec"]         = dur;
+    ack["led_gpio"]             = LED_GPIO;
+    ack["report"]               = rep;
+    sendCmdAckToServer(ack);
+    sendHeartbeatTelemetry();
     return;
   }
 
@@ -2637,6 +2730,12 @@ static void handleServerMessage(const String& payload) {
       pulseSim800Pwkey();
       refreshModemTelemetry();
       ack["report"] = "PWKEY pulsed (1.2s). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+    } else if (action == "locate_blink" || action == "identify") {
+      uint32_t dur = doc["duration_sec"].is<int>() ? (uint32_t)max(0, (int)doc["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
+      ack["report"] = startLocateBlink(dur, "Server Diag");
+      ack["locating"] = g_locateActive;
+      ack["locate_remaining_sec"] = getLocateRemainingSec();
+      ack["led_gpio"] = LED_GPIO;
     } else {
       ack["ok"] = false;
       ack["error"] = "Unknown diag action: " + action;
@@ -3575,6 +3674,12 @@ static void setupWebServer() {
       pulseSim800Pwkey();
       refreshModemTelemetry();
       res["report"] = "PWKEY pulsed (1.2s). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+    } else if (action == "locate_blink" || action == "identify") {
+      uint32_t dur = req["duration_sec"].is<int>() ? (uint32_t)max(0, (int)req["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
+      res["report"] = startLocateBlink(dur, "On-Device Web UI");
+      res["locating"] = g_locateActive;
+      res["locate_remaining_sec"] = getLocateRemainingSec();
+      res["led_gpio"] = LED_GPIO;
     } else if (action == "hard_reset") {
       hardResetSim800("Manual Web UI Hard Reset");
       res["report"] = "SIM800 Hard Reset completed.\n\n" + buildFullSimDiagnosticReport();
@@ -3585,6 +3690,22 @@ static void setupWebServer() {
       return;
     }
 
+    String out;
+    serializeJson(res, out);
+    g_webServer.send(200, "application/json", out);
+  });
+
+  g_webServer.on("/api/locate", HTTP_POST, []() {
+    JsonDocument req;
+    deserializeJson(req, g_webServer.arg("plain"));
+    uint32_t dur = req["duration_sec"].is<int>() ? (uint32_t)max(0, (int)req["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
+    String rep = startLocateBlink(dur, "HTTP /api/locate");
+    JsonDocument res;
+    res["ok"]                   = true;
+    res["locating"]             = g_locateActive;
+    res["locate_remaining_sec"] = getLocateRemainingSec();
+    res["led_gpio"]             = LED_GPIO;
+    res["report"]               = rep;
     String out;
     serializeJson(res, out);
     g_webServer.send(200, "application/json", out);
@@ -3723,6 +3844,7 @@ void loop() {
   }
 
   unsigned long now = millis();
+  serviceLocateBlink(now);
 
   // 3. Layer 4 Wi-Fi STA non-blocking reconnect + NTP sync
   if (g_sntpSyncEvent) {
@@ -3842,7 +3964,9 @@ void loop() {
     g_lastHeartbeatMs = now;
     sendHeartbeatTelemetry();
     runModemWatchdogSupervisor();
-    digitalWrite(LED_GPIO, !digitalRead(LED_GPIO));
+    if (!g_locateActive) {
+      digitalWrite(LED_GPIO, !digitalRead(LED_GPIO));
+    }
   }
 
   uint32_t loopDur = (uint32_t)(millis() - loopStart);
