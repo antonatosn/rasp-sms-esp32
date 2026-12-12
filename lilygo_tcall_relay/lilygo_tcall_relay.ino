@@ -1,0 +1,3853 @@
+/**
+ * LILYGO TTGO T-Call ESP32 (4MB Flash + SIM800L/SIM800C)
+ * Remote SIM SMS Relay Firmware for rasp_sms
+ *
+ * Features:
+ *  - Secure & Plain Transport:
+ *      * Supports both ws:// and wss:// (TLS WebSocket via WiFiClientSecure)
+ *      * Supports both http:// and https:// (TLS HTTP fallback & remote OTA pull)
+ *  - Triple OTA Firmware Update Support:
+ *      * 1. Web UI Direct .bin File Upload (/api/ota/upload) with live progress bar
+ *      * 2. HTTP / HTTPS URL Pull OTA (/api/ota/pull & Server WS 'ota_update' command)
+ *      * 3. ArduinoOTA (mDNS <node_id>.local:3232 for wireless IDE flashing)
+ *  - NTP + Cellular Time Synchronization:
+ *      * Dual NTP servers + POSIX Timezone persisted in NVS (configTzTime)
+ *      * SIM800 NITZ Network Time (AT+CLTS=1 / AT+CCLK?) fallback
+ *      * ISO-8601 UTC & Local timestamps attached to SMS & Heartbeat events
+ *  - On-Device Web UI (Port 80 + SoftAP Rescue Portal 192.168.4.1):
+ *      * Wi-Fi Scanner & Configuration, Server WS/WSS & HTTP/HTTPS URLs, NTP, OTA
+ *      * Interactive SIM800 & Hardware Diagnostics (Full Suite, Raw AT, Test SMS, USSD)
+ *  - 4-Layer Watchdog & Self-Healing System:
+ *      * Layer 1: ESP32 Hardware Task Watchdog (esp_task_wdt, 30s panic reboot if MCU/TCP hangs)
+ *      * Layer 2: SIM800 UART Liveness Watchdog (PWKEY pulse -> GPIO Power-Cycle -> ESP restart)
+ *      * Layer 3: Cellular Registration Watchdog (AT+CFUN=1,1 / GPIO hard reset if stuck unregistered)
+ *      * Layer 4: Wi-Fi & Server WebSocket Watchdog (ping/pong dead-socket detection + AP fallback)
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <WiFiClientSecure.h>
+#include <WiFiUdp.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <ArduinoOTA.h>
+#include <Wire.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include <sys/time.h>
+#include <esp_sntp.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
+#include <lwip/dns.h>
+#include "mbedtls/base64.h"
+#include "mbedtls/x509_crt.h"
+#include "mbedtls/error.h"
+
+#if __has_include("config.h")
+  #include "config.h"
+#else
+  #include "config.example.h"
+#endif
+
+#define FIRMWARE_VERSION     "2.5.0-zinc-ui"
+
+// ============================================================================
+// Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
+// ============================================================================
+static const char BUILTIN_ROOT_CA_BUNDLE[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+MIIB2TCCAWCgAwIBAgIRAKQCa6LvbHwg1AR+XmWmk4AwCgYIKoZIzj0EAwMwLjEL
+MAkGA1UEBhMCVVMxDTALBgNVBAoTBElTUkcxEDAOBgNVBAMTB1Jvb3QgWUUwHhcN
+MjUwOTAzMDAwMDAwWhcNNDUwOTAyMjM1OTU5WjAuMQswCQYDVQQGEwJVUzENMAsG
+A1UEChMESVNSRzEQMA4GA1UEAxMHUm9vdCBZRTB2MBAGByqGSM49AgEGBSuBBAAi
+A2IABDwS/6vhrcVqcbBo+wgdI3fwn9x7DNJJOY/lTOti0vkwuRN87RhEhTH17E7X
+yFjWsPYhIPt/wzOqxTd2b+4ZJNy9ID04YywF9U5zasDVyGSNErVNtz8uSGh5izW8
+7j77GaNCMEAwDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0O
+BBYEFKPIJlqOoUzQNWP8myPIOq5W809WMAoGCCqGSM49BAMDA2cAMGQCMHhMr8N9
+LdL1VQKs9BdV81r76eXRB6mtjuNjzk6/lBsPNToWLTDzGYgtQKO1jl63uAIwGV7m
+onyF377c+MM1oqVNs17sgu7F9YKZwgLmVbeOMDbKAXHtKMDLbiGllCcs8f47
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw
+CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg
+R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00
+MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT
+ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw
+EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW
++1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9
+ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI
+zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW
+tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1
+/q4AaOeMSQ+2b1tbFfLn
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQsw
+CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU
+MBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAw
+MDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZp
+Y2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0GCSqGSIb3DQEBAQUA
+A4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaMf/vo
+27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7w
+Cl7raKb0xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjw
+TcLCeoiKu7rPWRnWr4+wB7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0Pfybl
+qAj+lug8aJRT7oM6iCsVlgmy4HqMLnXWnOunVmSPlk9orj2XwoSPwLxAwAtcvfaH
+szVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk9+aCEI3oncKKiPo4Zor8
+Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zqkUspzBmk
+MiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92
+wO1AK/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70p
+aDPvOmbsB4om3xPXV2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrN
+VjzRlwW5y0vtOUucxD/SVRNuJLDWcfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQID
+AQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E
+FgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQADggIBAJ+qQibb
+C5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEe
+QkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuy
+h6f88/qBVRRiClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM4
+7HLwEXWdyzRSjeZ2axfG34arJ45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8J
+ZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYciNuaCp+0KueIHoI17eko8cdLiA6Ef
+MgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5meLMFrUKTX5hgUvYU/
+Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJFfbdT
+6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ
+0E6yove+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm
+2tIMPNuzjsmhDYAPexZ3FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bb
+bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh
+MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH
+MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT
+MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI
+2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx
+1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ
+q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz
+tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ
+vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP
+BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV
+5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY
+1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4
+NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG
+Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91
+8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe
+pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl
+MrY=
+-----END CERTIFICATE-----
+)EOF";
+
+// ============================================================================
+// LILYGO T-Call v1.3 / v1.4 Hardware Pin Definitions
+// ============================================================================
+#define MODEM_RST            5
+#define MODEM_PWKEY          4
+#define MODEM_POWER_ON       23
+#define MODEM_TX             27
+#define MODEM_RX             26
+#define I2C_SDA              21
+#define I2C_SCL              22
+#define LED_GPIO             13
+#define BAT_ADC_PIN          35
+
+#define IP5306_ADDR          0x75
+#define IP5306_REG_SYS_CTL0  0x00
+#define IP5306_REG_SYS_CTL1  0x01
+#define IP5306_REG_SYS_CTL2  0x02
+#define IP5306_REG_READ0     0x70
+#define IP5306_REG_READ1     0x71
+#define IP5306_REG_READ2     0x72
+#define IP5306_REG_READ4     0x78
+#define AXP192_ADDR          0x34
+
+#define PMU_POLL_INTERVAL_MS 2000UL
+
+#define SerialAT             Serial1
+
+// Watchdog thresholds
+#define HW_WDT_TIMEOUT_MS         30000UL
+#define AT_FAIL_PWKEY_THRESHOLD   3
+#define AT_FAIL_HARDRESET_THRESH  5
+#define MAX_HARDRESETS_BEFORE_MCU 3
+#define CELL_UNREG_RESET_MS       180000UL  // 3 min unregistered -> radio reset
+#define WS_STALE_TIMEOUT_MS       65000UL   // 65s without server frame -> reconnect
+#define NTP_RESYNC_INTERVAL_MS    3600000UL // Re-check NTP every 1h
+#define RESCUE_AP_IDLE_OFF_MS     60000UL   // Turn off Rescue SoftAP 60s after STA connects (if 0 AP clients)
+#define RESCUE_AP_RESTORE_MS      60000UL   // Re-enable Rescue SoftAP if STA disconnected >60s
+
+// ============================================================================
+// Runtime Configuration (Persisted in NVS Preferences)
+// ============================================================================
+struct RuntimeConfig {
+  String wifiSsid;
+  String wifiPass;
+  String staticIp;
+  String gateway;
+  String subnet;
+  String dns1;
+  String dns2;
+  String serverWsUrl;
+  String serverHttpBase;
+  String nodeId;
+  String apiKey;
+  String otaPass;
+  String simPin;
+  String ntpServer1;
+  String ntpServer2;
+  String ntpTz;
+  String customCaPem;
+  bool   tlsInsecure;
+  int    boardRev;
+};
+
+static Preferences      g_prefs;
+static RuntimeConfig    g_cfg;
+static String           g_activeCaPemBundle;
+static WebServer        g_webServer(80);
+static DNSServer        g_dnsServer;
+static bool             g_apActive = false;
+static bool             g_otaInProgress = false;
+static String           g_otaUploadError = "";
+
+// ============================================================================
+// Circular Debug & Connection Event Log Ring Buffer (60 entries in RAM)
+// ============================================================================
+#define LOG_RING_SIZE   60
+struct DebugLogEntry {
+  uint32_t seq;
+  String   timeStr;
+  String   tag;
+  String   msg;
+};
+static DebugLogEntry    g_logRing[LOG_RING_SIZE];
+static int              g_logHead = 0;
+static int              g_logCount = 0;
+static uint32_t         g_logSeq = 0;
+static String           g_lastWsError = "None";
+
+// ============================================================================
+// Modem & Watchdog Telemetry State
+// ============================================================================
+struct ModemTelemetry {
+  bool   modemReady     = false;
+  String cpinStatus     = "UNKNOWN";
+  String imsi           = "";
+  String imei           = "";
+  String iccid          = "";
+  String carrier        = "";
+  String cregRaw        = "";
+  String modemClock     = "";
+  bool   cellRegistered = false;
+  int    csq            = 99;
+  int    dbm            = -113;
+  int    simUsed        = 0;
+  int    simTotal       = 0;
+  int    batteryMv      = 0;
+  int    batteryPct     = 0;
+  bool   charging       = false;
+  bool   usbPower       = true;
+  bool   batteryFull    = false;
+  bool   batteryPresent = false;
+  int    vbusMv         = 0;
+  int    batteryMa      = 0;
+  int    simVbatMv      = 0;
+  int    adcBatMv       = 0;
+  bool   adcBatValid    = false;
+  String i2cFound       = "";
+  String powerSource    = "Unknown";
+  String pmuType        = "unknown";
+  bool   pmuI2cOk       = false;
+  int    detectedRev    = 0;
+  uint8_t ip5306Ctl0    = 0;
+  uint8_t ip5306Ctl1    = 0;
+  uint8_t ip5306Read0   = 0;
+  uint8_t ip5306Read1   = 0;
+  uint8_t ip5306Read4   = 0;
+};
+
+static ModemTelemetry   g_state;
+static WiFiClient       g_wsPlainClient;
+static WiFiClientSecure g_wsSecureClient;
+static Client*          g_wsStream               = nullptr;
+static bool             g_wsIsSecure             = false;
+static bool             g_wsConnected            = false;
+
+static unsigned long    g_lastWsAttemptMs        = 0;
+static unsigned long    g_lastHeartbeatMs        = 0;
+static unsigned long    g_lastSmsPollMs          = 0;
+static unsigned long    g_lastPmuPollMs          = 0;
+static bool             g_prevPowerStateInit     = false;
+static bool             g_prevUsbPower           = true;
+static bool             g_prevCharging           = false;
+static unsigned long    g_lastWsRxMs             = 0;
+static unsigned long    g_lastWifiRetryMs        = 0;
+static unsigned long    g_wifiStaConnectedMs     = 0;
+static unsigned long    g_wifiStaDisconnectedMs  = 0;
+static unsigned long    g_lastNtpSyncMs          = 0;
+static bool             g_ntpSynced              = false;
+static volatile bool    g_sntpSyncEvent          = false;
+static bool             g_sntpConfigured         = false;
+static bool             g_simSmsConfigured       = false;
+static String           g_cachedHostSuffix       = "";
+static uint8_t          g_multipartRef           = 1;
+
+// Watchdog counters & timestamps
+static int              g_atFailStreak           = 0;
+static int              g_consecutiveHardResets  = 0;
+static uint32_t         g_totalHardResets        = 0;
+static uint32_t         g_totalCellResets        = 0;
+static unsigned long    g_lastModemOkMs          = 0;
+static unsigned long    g_lastCellRegMs          = 0;
+static String           g_lastWatchdogEvent      = "None (Healthy)";
+static String           g_bootResetReason        = "Unknown";
+
+// Phase 0 performance & boot milestone telemetry
+static uint32_t         g_bootHttpReadyMs        = 0;
+static uint32_t         g_bootNtpSyncMs          = 0;
+static uint32_t         g_bootWsReadyMs          = 0;
+static uint32_t         g_lastWsConnectMs        = 0;
+static uint32_t         g_lastWsDnsMs            = 0;
+static uint32_t         g_wsConnectCount         = 0;
+static uint32_t         g_lastHeartbeatDurMs     = 0;
+static uint32_t         g_loopMaxMs              = 0;
+static uint32_t         g_lastLoopMs             = 0;
+
+// Forward declarations
+void initSim800Modem();
+void hardResetSim800(const String& reason);
+void pulseSim800Pwkey();
+void refreshModemTelemetry();
+void pollSimSmsMessages();
+bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs = nullptr);
+void configureNtpTime(bool waitForSync = false);
+bool performHttpUrlOta(const String& binUrl, String& outError);
+static bool isSystemTimeValid();
+static void logEvent(const char* tag, const char* fmt, ...);
+
+// ============================================================================
+// Circular Event Logger Implementation
+// ============================================================================
+static String getShortLogTimestamp() {
+  if (isSystemTimeValid()) {
+    time_t now = time(nullptr);
+    struct tm tmLocal;
+    localtime_r(&now, &tmLocal);
+    char buf[24];
+    strftime(buf, sizeof(buf), "%H:%M:%S", &tmLocal);
+    return String(buf);
+  }
+  char buf[24];
+  snprintf(buf, sizeof(buf), "+%lus", millis() / 1000UL);
+  return String(buf);
+}
+
+static void logEvent(const char* tag, const char* fmt, ...) {
+  char buf[280];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+
+  Serial.printf("[%s] %s\n", tag, buf);
+
+  int idx = g_logHead;
+  g_logHead = (g_logHead + 1) % LOG_RING_SIZE;
+  if (g_logCount < LOG_RING_SIZE) g_logCount++;
+
+  g_logRing[idx].seq     = ++g_logSeq;
+  g_logRing[idx].timeStr = getShortLogTimestamp();
+  g_logRing[idx].tag     = String(tag);
+  g_logRing[idx].msg     = String(buf);
+}
+
+static void rebuildActiveCaBundle() {
+  g_activeCaPemBundle = String(FPSTR(BUILTIN_ROOT_CA_BUNDLE));
+  if (g_cfg.customCaPem.length() > 32 && g_cfg.customCaPem.indexOf("BEGIN CERTIFICATE") >= 0) {
+    g_activeCaPemBundle += "\n";
+    g_activeCaPemBundle += g_cfg.customCaPem;
+    g_activeCaPemBundle += "\n";
+  }
+}
+
+static void configureTlsClient(WiFiClientSecure& client) {
+  if (g_cfg.tlsInsecure) {
+    client.setInsecure();
+  } else {
+    if (g_activeCaPemBundle.isEmpty()) rebuildActiveCaBundle();
+    client.setCACert(g_activeCaPemBundle.c_str());
+  }
+}
+
+// ============================================================================
+// Hardware Watchdog Helper
+// ============================================================================
+static void initHardwareWatchdog() {
+  esp_reset_reason_t reason = esp_reset_reason();
+  switch (reason) {
+    case ESP_RST_POWERON:  g_bootResetReason = "Power-On Reset"; break;
+    case ESP_RST_SW:       g_bootResetReason = "Software Restart / OTA"; break;
+    case ESP_RST_PANIC:    g_bootResetReason = "Exception / Panic"; break;
+    case ESP_RST_INT_WDT:  g_bootResetReason = "Interrupt Watchdog"; break;
+    case ESP_RST_TASK_WDT: g_bootResetReason = "Task Watchdog Timeout"; break;
+    case ESP_RST_WDT:      g_bootResetReason = "Other Watchdog"; break;
+    case ESP_RST_BROWNOUT: g_bootResetReason = "Brownout Reset (Check 5V/2A Power)"; break;
+    default:               g_bootResetReason = "Reset Code " + String((int)reason); break;
+  }
+
+  esp_task_wdt_config_t twdt_config = {
+    .timeout_ms = HW_WDT_TIMEOUT_MS,
+    .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
+    .trigger_panic = true,
+  };
+  if (esp_task_wdt_reconfigure(&twdt_config) != ESP_OK) {
+    esp_task_wdt_init(&twdt_config);
+  }
+  esp_task_wdt_add(NULL);
+  logEvent("BOOT", "FW %s booted (%s)", FIRMWARE_VERSION, g_bootResetReason.c_str());
+}
+
+static inline void feedWatchdog() {
+  esp_task_wdt_reset();
+  yield();
+}
+
+// ============================================================================
+// NVS Configuration Load / Save
+// ============================================================================
+static void loadRuntimeConfig() {
+  g_prefs.begin("tcall_cfg", true);
+  g_cfg.wifiSsid       = g_prefs.getString("wifi_ssid", WIFI_SSID);
+  g_cfg.wifiPass       = g_prefs.getString("wifi_pass", WIFI_PASSWORD);
+  g_cfg.staticIp       = g_prefs.getString("static_ip", "");
+  g_cfg.gateway        = g_prefs.getString("gateway",   "");
+  g_cfg.subnet         = g_prefs.getString("subnet",    "");
+  g_cfg.dns1           = g_prefs.getString("dns1",      "");
+  g_cfg.dns2           = g_prefs.getString("dns2",      "");
+  g_cfg.serverWsUrl    = g_prefs.getString("ws_url",    SERVER_WS_URL);
+  g_cfg.serverHttpBase = g_prefs.getString("http_base", SERVER_HTTP_BASE);
+  g_cfg.nodeId         = g_prefs.getString("node_id",   TCALL_NODE_ID);
+  g_cfg.apiKey         = g_prefs.getString("api_key",   TCALL_API_KEY);
+  g_cfg.otaPass        = g_prefs.getString("ota_pass",  OTA_ADMIN_PASSWORD);
+  g_cfg.simPin         = g_prefs.getString("sim_pin",   SIM_PIN_CODE);
+  g_cfg.ntpServer1     = g_prefs.getString("ntp_1",     NTP_SERVER_1);
+  g_cfg.ntpServer2     = g_prefs.getString("ntp_2",     NTP_SERVER_2);
+  g_cfg.ntpTz          = g_prefs.getString("ntp_tz",    NTP_TZ_STRING);
+  g_cfg.tlsInsecure    = g_prefs.getBool("tls_insec",   TLS_INSECURE_SKIP_VERIFY != 0);
+  g_cfg.boardRev       = g_prefs.getInt("board_rev",    TCALL_BOARD_REV);
+  g_cachedHostSuffix   = g_prefs.getString("host_sfx",  "");
+  g_prefs.end();
+
+  g_prefs.begin("tcall_ca", true);
+  g_cfg.customCaPem    = g_prefs.getString("ca_pem", "");
+  g_prefs.end();
+
+  if (g_cfg.wifiSsid == "YOUR_WIFI_SSID") g_cfg.wifiSsid = "";
+  if (g_cfg.nodeId.isEmpty())             g_cfg.nodeId = "tcall-1";
+  if (g_cfg.ntpServer1.isEmpty())         g_cfg.ntpServer1 = "pool.ntp.org";
+  if (g_cfg.ntpServer2.isEmpty())         g_cfg.ntpServer2 = "time.cloudflare.com";
+  if (g_cfg.ntpTz.isEmpty())              g_cfg.ntpTz = "UTC0";
+
+  rebuildActiveCaBundle();
+}
+
+static void saveRuntimeConfig() {
+  g_prefs.begin("tcall_cfg", false);
+  g_prefs.putString("wifi_ssid", g_cfg.wifiSsid);
+  g_prefs.putString("wifi_pass", g_cfg.wifiPass);
+  g_prefs.putString("static_ip", g_cfg.staticIp);
+  g_prefs.putString("gateway",   g_cfg.gateway);
+  g_prefs.putString("subnet",    g_cfg.subnet);
+  g_prefs.putString("dns1",      g_cfg.dns1);
+  g_prefs.putString("dns2",      g_cfg.dns2);
+  g_prefs.putString("ws_url",    g_cfg.serverWsUrl);
+  g_prefs.putString("http_base", g_cfg.serverHttpBase);
+  g_prefs.putString("node_id",   g_cfg.nodeId);
+  g_prefs.putString("api_key",   g_cfg.apiKey);
+  g_prefs.putString("ota_pass",  g_cfg.otaPass);
+  g_prefs.putString("sim_pin",   g_cfg.simPin);
+  g_prefs.putString("ntp_1",     g_cfg.ntpServer1);
+  g_prefs.putString("ntp_2",     g_cfg.ntpServer2);
+  g_prefs.putString("ntp_tz",    g_cfg.ntpTz);
+  g_prefs.putBool("tls_insec",   g_cfg.tlsInsecure);
+  g_prefs.putInt("board_rev",    g_cfg.boardRev);
+  if (g_cachedHostSuffix.length() == 4) {
+    g_prefs.putString("host_sfx", g_cachedHostSuffix);
+  }
+  g_prefs.end();
+
+  g_prefs.begin("tcall_ca", false);
+  g_prefs.putString("ca_pem", g_cfg.customCaPem);
+  g_prefs.end();
+
+  rebuildActiveCaBundle();
+}
+
+static void applyCustomDnsServers() {
+  if (g_cfg.dns1.length() > 0) {
+    IPAddress d1;
+    if (d1.fromString(g_cfg.dns1)) {
+      ip_addr_t addr;
+      IP_ADDR4(&addr, d1[0], d1[1], d1[2], d1[3]);
+      dns_setserver(0, &addr);
+      logEvent("DNS", "Applied custom Primary DNS: %s", d1.toString().c_str());
+    }
+  }
+  if (g_cfg.dns2.length() > 0) {
+    IPAddress d2;
+    if (d2.fromString(g_cfg.dns2)) {
+      ip_addr_t addr;
+      IP_ADDR4(&addr, d2[0], d2[1], d2[2], d2[3]);
+      dns_setserver(1, &addr);
+      logEvent("DNS", "Applied custom Secondary DNS: %s", d2.toString().c_str());
+    }
+  }
+}
+
+static bool g_staticIpApplied = false;
+static String g_activeDhcpHostname = "";
+
+static void persistHostSuffixIfChanged(const String& sfx) {
+  if (sfx.length() == 4 && sfx != g_cachedHostSuffix) {
+    g_cachedHostSuffix = sfx;
+    g_prefs.begin("tcall_cfg", false);
+    g_prefs.putString("host_sfx", g_cachedHostSuffix);
+    g_prefs.end();
+    logEvent("CFG", "Persisted sticky hostname suffix '%s' to NVS", g_cachedHostSuffix.c_str());
+  }
+}
+
+static String getDhcpHostname() {
+  String digits;
+  for (size_t i = 0; i < g_state.imsi.length(); i++) {
+    char c = g_state.imsi[i];
+    if (c >= '0' && c <= '9') digits += c;
+  }
+  if (g_state.cpinStatus == "READY" && digits.length() >= 4) {
+    String sfx = digits.substring(digits.length() - 4);
+    persistHostSuffixIfChanged(sfx);
+    return "t-call-" + sfx;
+  }
+  if (g_cachedHostSuffix.length() == 4) {
+    return "t-call-" + g_cachedHostSuffix;
+  }
+  uint64_t efuseMac = ESP.getEfuseMac();
+  char macSfx[6];
+  snprintf(macSfx, sizeof(macSfx), "%02x%02x",
+           (unsigned)((efuseMac >> 32) & 0xFF),
+           (unsigned)((efuseMac >> 40) & 0xFF));
+  return String("t-call-") + String(macSfx);
+}
+
+static void applyDhcpHostname(bool allowReconnect = false) {
+  String host = getDhcpHostname();
+  bool changed = (host != g_activeDhcpHostname);
+  g_activeDhcpHostname = host;
+  WiFi.setHostname(host.c_str());
+  if (changed) {
+    Serial.printf("[WIFI] DHCP Hostname set to '%s'\n", host.c_str());
+    logEvent("WIFI", "DHCP Hostname set to '%s'", host.c_str());
+    if (allowReconnect && WiFi.status() == WL_CONNECTED && !g_staticIpApplied) {
+      ArduinoOTA.setHostname(host.c_str());
+      WiFi.reconnect();
+    }
+  }
+}
+
+static void applyWifiStationConfig() {
+  applyDhcpHostname(false);
+  IPAddress ip(0, 0, 0, 0), gw(0, 0, 0, 0), sn(0, 0, 0, 0), d1(0, 0, 0, 0), d2(0, 0, 0, 0);
+  bool hasStatic = (g_cfg.staticIp.length() > 0 && ip.fromString(g_cfg.staticIp) &&
+                    g_cfg.gateway.length() > 0  && gw.fromString(g_cfg.gateway));
+  if (hasStatic) {
+    if (g_cfg.subnet.length() == 0 || !sn.fromString(g_cfg.subnet)) {
+      sn = IPAddress(255, 255, 255, 0);
+    }
+    if (g_cfg.dns1.length() == 0 || !d1.fromString(g_cfg.dns1)) {
+      d1 = gw;
+    }
+    if (g_cfg.dns2.length() == 0 || !d2.fromString(g_cfg.dns2)) {
+      d2 = IPAddress(1, 1, 1, 1);
+    }
+    WiFi.config(ip, gw, sn, d1, d2);
+    g_staticIpApplied = true;
+    logEvent("WIFI", "Configured Static IP=%s GW=%s SN=%s DNS1=%s DNS2=%s",
+             ip.toString().c_str(), gw.toString().c_str(), sn.toString().c_str(),
+             d1.toString().c_str(), d2.toString().c_str());
+  } else if (g_staticIpApplied) {
+    IPAddress zeroIp(0, 0, 0, 0);
+    WiFi.config(zeroIp, zeroIp, zeroIp);
+    g_staticIpApplied = false;
+    logEvent("WIFI", "Reverted from Static IP to DHCP");
+  }
+}
+
+// ============================================================================
+// NTP Time Synchronization & HTTP Date Header Fallback
+// ============================================================================
+static bool isSystemTimeValid() {
+  time_t now = time(nullptr);
+  return (now > 1700000000); // > Nov 2023
+}
+
+static bool syncClockFromHttpDateHeader(const String& headers) {
+  if (isSystemTimeValid()) return true;
+  int idx = headers.indexOf("Date:");
+  if (idx < 0) idx = headers.indexOf("date:");
+  if (idx < 0) return false;
+  int lineEnd = headers.indexOf('\n', idx);
+  if (lineEnd < 0) return false;
+  String dateStr = headers.substring(idx + 5, lineEnd);
+  dateStr.trim();
+  // Format: "Mon, 19 Oct 2026 12:51:13 GMT"
+  int comma = dateStr.indexOf(',');
+  if (comma >= 0) dateStr = dateStr.substring(comma + 1);
+  dateStr.trim();
+
+  int day = 0, year = 0, hr = 0, mn = 0, sc = 0;
+  char monStr[8] = {0};
+  if (sscanf(dateStr.c_str(), "%d %3s %d %d:%d:%d", &day, monStr, &year, &hr, &mn, &sc) == 6 && year >= 2024) {
+    const char* months[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    int mon = -1;
+    for (int i = 0; i < 12; i++) {
+      if (strncasecmp(monStr, months[i], 3) == 0) { mon = i; break; }
+    }
+    if (mon >= 0) {
+      struct tm t = {0};
+      t.tm_year = year - 1900;
+      t.tm_mon  = mon;
+      t.tm_mday = day;
+      t.tm_hour = hr;
+      t.tm_min  = mn;
+      t.tm_sec  = sc;
+      // Convert UTC struct tm to epoch
+      char prevTz[64] = {0};
+      const char* curTz = getenv("TZ");
+      if (curTz) strncpy(prevTz, curTz, sizeof(prevTz) - 1);
+      setenv("TZ", "UTC0", 1);
+      tzset();
+      time_t epoch = mktime(&t);
+      if (prevTz[0]) setenv("TZ", prevTz, 1);
+      else setenv("TZ", g_cfg.ntpTz.c_str(), 1);
+      tzset();
+      if (epoch > 1700000000) {
+        struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+        settimeofday(&tv, nullptr);
+        g_ntpSynced = true;
+        if (g_bootNtpSyncMs == 0) g_bootNtpSyncMs = millis();
+        logEvent("NTP", "Clock synced via HTTPS Date header (UDP/123 fallback): %s", dateStr.c_str());
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static void onSntpTimeSync(struct timeval* tv) {
+  (void)tv;
+  g_sntpSyncEvent = true;
+}
+
+void configureNtpTime(bool waitForSync) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  logEvent("NTP", "Configuring SNTP: primary='%s', secondary='%s'", g_cfg.ntpServer1.c_str(), g_cfg.ntpServer2.c_str());
+  sntp_set_time_sync_notification_cb(onSntpTimeSync);
+  configTzTime(g_cfg.ntpTz.c_str(),
+               g_cfg.ntpServer1.c_str(),
+               g_cfg.ntpServer2.c_str(),
+               "time.google.com");
+  g_sntpConfigured = true;
+  g_lastNtpSyncMs = millis();
+
+  if (waitForSync && !isSystemTimeValid()) {
+    unsigned long start = millis();
+    while (!isSystemTimeValid() && (millis() - start < 2000)) {
+      feedWatchdog();
+      delay(50);
+    }
+  }
+
+  g_ntpSynced = isSystemTimeValid();
+  if (g_ntpSynced) {
+    g_sntpSyncEvent = false;
+    if (g_bootNtpSyncMs == 0) g_bootNtpSyncMs = millis();
+    time_t now = time(nullptr);
+    struct tm tmLocal;
+    localtime_r(&now, &tmLocal);
+    char buf[40];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &tmLocal);
+    logEvent("NTP", "Time synchronized: %s", buf);
+  } else {
+    logEvent("NTP", "SNTP UDP/123 started asynchronously (HTTPS Date fallback active)");
+  }
+}
+
+static String getIsoTimestampUtc() {
+  if (isSystemTimeValid()) {
+    g_ntpSynced = true;
+    time_t now = time(nullptr);
+    struct tm tmUtc;
+    gmtime_r(&now, &tmUtc);
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmUtc);
+    return String(buf);
+  }
+  return "";
+}
+
+static String getLocalTimeFormatted() {
+  if (isSystemTimeValid()) {
+    g_ntpSynced = true;
+    time_t now = time(nullptr);
+    struct tm tmLocal;
+    localtime_r(&now, &tmLocal);
+    char buf[40];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &tmLocal);
+    return String(buf);
+  }
+  if (g_state.modemClock.length() > 0) {
+    return "Cellular RTC: " + g_state.modemClock;
+  }
+  return "Unsynchronized (Waiting for NTP)";
+}
+
+// ============================================================================
+// PMU Power Management & Battery UPS (IP5306 on v1.3 / AXP192 on v1.4)
+// ============================================================================
+static bool i2cDevicePresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission() == 0);
+}
+
+static bool writeI2CReg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return (Wire.endTransmission() == 0);
+}
+
+static bool readI2CRegSafe(uint8_t addr, uint8_t reg, uint8_t& outVal) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(addr, (uint8_t)1) < 1) return false;
+  outVal = Wire.read();
+  return true;
+}
+
+static uint8_t readI2CReg(uint8_t addr, uint8_t reg) {
+  uint8_t val = 0;
+  readI2CRegSafe(addr, reg, val);
+  return val;
+}
+
+static int lipoMvToPct(int mv) {
+  static const int kMv[]  = { 3300, 3450, 3600, 3700, 3750, 3790, 3820, 3870, 3950, 4020, 4110, 4150, 4200 };
+  static const int kPct[] = {    0,    5,   10,   20,   30,   40,   50,   60,   70,   80,   90,   95,  100 };
+  constexpr int kN = (int)(sizeof(kMv) / sizeof(kMv[0]));
+  if (mv <= kMv[0]) return 0;
+  if (mv >= kMv[kN - 1]) return 100;
+  for (int i = 1; i < kN; i++) {
+    if (mv <= kMv[i]) {
+      int dm = kMv[i] - kMv[i - 1];
+      int dp = kPct[i] - kPct[i - 1];
+      return kPct[i - 1] + ((mv - kMv[i - 1]) * dp) / dm;
+    }
+  }
+  return 100;
+}
+
+static bool configureIP5306Ups() {
+  uint8_t ctl0 = 0, ctl1 = 0, ctl2 = 0;
+  if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL0, ctl0)) return false;
+  if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL1, ctl1)) return false;
+  if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL2, ctl2)) return false;
+
+  // SYS_CTL0 (0x00):
+  //   Bit 5 (0x20): Boost Enable
+  //   Bit 4 (0x10): Charger Enable
+  //   Bit 2 (0x04): Power-On on Load Insert
+  //   Bit 1 (0x02): Boost Output Normally Open (prevent light-load auto-shutoff)
+  //   Bit 0 (0x01): Button Shutdown Enable
+  uint8_t newCtl0 = ctl0 | 0x37;
+  writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, newCtl0);
+
+  // SYS_CTL1 (0x01):
+  //   Bit 2 (0x04): BoostAfterVin = 1 (keep 5V boost alive seamlessly when USB VIN is removed -> UPS failover!)
+  //   Bit 0 (0x01): LowBatShutdownEnable = 1 (3.0V LiPo over-discharge protection)
+  uint8_t newCtl1 = ctl1 | 0x05;
+  writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL1, newCtl1);
+
+  // SYS_CTL2 (0x02):
+  //   Bits 3:2 = 11 (0x0C): Max 64s light-load timer backup
+  uint8_t newCtl2 = ctl2 | 0x0C;
+  writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL2, newCtl2);
+
+  readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL0, g_state.ip5306Ctl0);
+  readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL1, g_state.ip5306Ctl1);
+  return true;
+}
+
+static int readBatteryAdcMv() {
+  analogReadResolution(12);
+  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+  uint32_t sum = 0;
+  constexpr int kSamples = 32;
+  for (int i = 0; i < kSamples; i++) {
+    sum += analogReadMilliVolts(BAT_ADC_PIN);
+    delay(1);
+  }
+  int pinMv = (int)(sum / kSamples);
+  // Standard T-Call 1:2 resistive divider (100k/100k) -> battery mV = pinMv * 2
+  return pinMv * 2;
+}
+
+static String scanI2CBus() {
+  String found;
+  for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+    if (i2cDevicePresent(addr)) {
+      if (found.length() > 0) found += ", ";
+      char buf[8];
+      snprintf(buf, sizeof(buf), "0x%02X", addr);
+      found += buf;
+    }
+  }
+  return found.length() ? found : "none";
+}
+
+static bool readPMUBattery(bool trackTransitions = true);
+
+static void initPMU() {
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000); // 100 kHz recommended for IP5306-I2C stability
+  delay(50);
+  g_state.i2cFound = scanI2CBus();
+  logEvent("I2C", "Bus scan (SDA=%d SCL=%d): %s", I2C_SDA, I2C_SCL, g_state.i2cFound.c_str());
+
+  // Probe GPIO 35 battery ADC divider (populated on T-Call v1.4 IP5306-20200811 / SIM800C / external divider)
+  int adcMv = readBatteryAdcMv();
+  g_state.adcBatMv = adcMv;
+  g_state.adcBatValid = (adcMv >= 2600 && adcMv <= 4500);
+  logEvent("ADC", "GPIO %d battery divider probe: %d mV (pin=%d mV, valid=%d)",
+           BAT_ADC_PIN, adcMv, adcMv / 2, g_state.adcBatValid ? 1 : 0);
+
+  if (i2cDevicePresent(AXP192_ADDR)) {
+    g_state.pmuType = "AXP192 (v1.4)";
+    g_state.pmuI2cOk = true;
+    g_state.detectedRev = 14;
+    // NOTE: On LilyGO T-Call v1.4, DCDC3 supplies the ESP32 3.3V rail (leave reg 0x27 at hardware 3.3V!).
+    uint8_t reg12 = 0, reg33 = 0, reg82 = 0;
+    if (readI2CRegSafe(AXP192_ADDR, 0x12, reg12)) {
+      writeI2CReg(AXP192_ADDR, 0x12, reg12 | 0x02); // Ensure DCDC3 stays ON
+    }
+    if (readI2CRegSafe(AXP192_ADDR, 0x33, reg33)) {
+      writeI2CReg(AXP192_ADDR, 0x33, reg33 | 0x80); // Ensure LiPo charger is enabled
+    }
+    if (readI2CRegSafe(AXP192_ADDR, 0x82, reg82)) {
+      writeI2CReg(AXP192_ADDR, 0x82, reg82 | 0xCC); // Enable Bat V/I + VBUS V/I ADCs
+    }
+    delay(20);
+    readPMUBattery(false);
+    logEvent("PMU", "AXP192 (v1.4) ready: %s | Bat=%dmV (%d%%, %dmA) VBUS=%dmV",
+             g_state.powerSource.c_str(), g_state.batteryMv, g_state.batteryPct,
+             g_state.batteryMa, g_state.vbusMv);
+  } else if (i2cDevicePresent(IP5306_ADDR)) {
+    g_state.pmuType = "IP5306 (v1.3)";
+    g_state.pmuI2cOk = true;
+    g_state.detectedRev = 13;
+    configureIP5306Ups();
+    delay(20);
+    readPMUBattery(false);
+    logEvent("PMU", "IP5306 (v1.3) UPS ready (CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X) | %s %d%%",
+             g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0,
+             g_state.ip5306Read1, g_state.ip5306Read4,
+             g_state.powerSource.c_str(), g_state.batteryPct);
+  } else {
+    g_state.pmuType = g_state.adcBatValid ? "IP5306/Direct (ADC GPIO35)" : "Direct / SIM800 VBAT";
+    g_state.pmuI2cOk = false;
+    g_state.detectedRev = 0;
+    if (g_state.adcBatValid) {
+      g_state.batteryMv = adcMv;
+      g_state.batteryPct = lipoMvToPct(adcMv);
+      g_state.batteryPresent = true;
+      g_state.usbPower = (adcMv >= 4160);
+      g_state.charging = (adcMv >= 4185 && adcMv < 4210);
+      g_state.batteryFull = (adcMv >= 4210);
+      g_state.powerSource = g_state.batteryFull ? "USB (Full)" : (g_state.usbPower ? "USB / Charged" : "Battery / Direct");
+    } else {
+      g_state.powerSource = "Battery / Direct";
+    }
+    logEvent("PMU", "No I2C PMU on 0x34/0x75 -> using %s", g_state.pmuType.c_str());
+  }
+}
+
+static bool readPMUBattery(bool trackTransitions) {
+  bool readOk = false;
+
+  if (g_state.pmuType.startsWith("AXP192")) {
+    uint8_t r00 = 0, r01 = 0;
+    if (readI2CRegSafe(AXP192_ADDR, 0x00, r00) && readI2CRegSafe(AXP192_ADDR, 0x01, r01)) {
+      readOk = true;
+      bool vbusPres = (r00 & 0x20) != 0;
+      bool acinPres = (r00 & 0x80) != 0;
+      g_state.usbPower       = vbusPres || acinPres;
+      g_state.batteryPresent = (r01 & 0x20) != 0;
+      g_state.charging       = (r01 & 0x40) != 0;
+
+      uint8_t hi = 0, lo = 0;
+      if (readI2CRegSafe(AXP192_ADDR, 0x78, hi) && readI2CRegSafe(AXP192_ADDR, 0x79, lo)) {
+        uint16_t raw = ((uint16_t)hi << 4) | (lo & 0x0F);
+        int mv = (int)(raw * 1.1f);
+        if (g_state.batteryPresent && mv > 2400 && mv < 4500) {
+          g_state.batteryMv  = mv;
+          g_state.batteryPct = lipoMvToPct(mv);
+        } else if (!g_state.batteryPresent) {
+          g_state.batteryMv  = 0;
+          g_state.batteryPct = 0;
+        }
+      }
+
+      if (readI2CRegSafe(AXP192_ADDR, 0x5A, hi) && readI2CRegSafe(AXP192_ADDR, 0x5B, lo)) {
+        uint16_t rawVbus = ((uint16_t)hi << 4) | (lo & 0x0F);
+        g_state.vbusMv = (int)(rawVbus * 1.7f);
+      }
+
+      int chgMa = 0, disMa = 0;
+      if (readI2CRegSafe(AXP192_ADDR, 0x7A, hi) && readI2CRegSafe(AXP192_ADDR, 0x7B, lo)) {
+        uint16_t rawI = ((uint16_t)hi << 5) | (lo & 0x1F);
+        chgMa = (int)(rawI * 0.5f);
+      }
+      if (readI2CRegSafe(AXP192_ADDR, 0x7C, hi) && readI2CRegSafe(AXP192_ADDR, 0x7D, lo)) {
+        uint16_t rawI = ((uint16_t)hi << 5) | (lo & 0x1F);
+        disMa = (int)(rawI * 0.5f);
+      }
+      g_state.batteryMa = chgMa - disMa;
+
+      g_state.batteryFull = (g_state.usbPower && g_state.batteryPresent && !g_state.charging && g_state.batteryMv >= 4100);
+      if (!g_state.batteryPresent) {
+        g_state.powerSource = g_state.usbPower ? "USB Mains (No Battery)" : "Unknown";
+      } else if (g_state.charging) {
+        g_state.powerSource = "USB (Charging)";
+      } else if (g_state.batteryFull) {
+        g_state.powerSource = "USB (Full)";
+      } else if (g_state.usbPower) {
+        g_state.powerSource = "USB Mains";
+      } else {
+        g_state.powerSource = "Battery";
+      }
+    }
+  } else if (g_state.adcBatValid) {
+    int adcMv = readBatteryAdcMv();
+    if (adcMv >= 2600 && adcMv <= 4500) {
+      readOk = true;
+      g_state.adcBatMv = adcMv;
+      g_state.batteryMv = adcMv;
+      g_state.batteryPct = lipoMvToPct(adcMv);
+      g_state.batteryPresent = true;
+      // Apply 45 mV hysteresis around 4.18 V to avoid flicker when battery sits near full charge
+      if (!g_state.usbPower && adcMv >= 4185) {
+        g_state.usbPower = true;
+      } else if (g_state.usbPower && adcMv < 4140) {
+        g_state.usbPower = false;
+      }
+      g_state.batteryFull = g_state.usbPower && (adcMv >= 4210);
+      g_state.charging = g_state.usbPower && !g_state.batteryFull;
+      g_state.powerSource = g_state.batteryFull ? "USB (Full)" : (g_state.usbPower ? "USB / Charged" : "Battery / Direct");
+    }
+  } else if (g_state.pmuType.startsWith("IP5306")) {
+    uint8_t r70 = 0, r71 = 0, r78 = 0;
+    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, r70) &&
+        readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ1, r71) &&
+        readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ4, r78)) {
+      readOk = true;
+      g_state.ip5306Read0 = r70;
+      g_state.ip5306Read1 = r71;
+      g_state.ip5306Read4 = r78;
+
+      // Self-heal UPS keep-on bits if IP5306 ever reset on a power glitch
+      uint8_t ctl0 = 0, ctl1 = 0;
+      if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL0, ctl0) &&
+          readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL1, ctl1)) {
+        g_state.ip5306Ctl0 = ctl0;
+        g_state.ip5306Ctl1 = ctl1;
+        if ((ctl0 & 0x37) != 0x37 || (ctl1 & 0x05) != 0x05) {
+          configureIP5306Ups();
+          logEvent("PMU", "Re-applied IP5306 UPS keep-on registers (CTL0=0x%02X CTL1=0x%02X)",
+                   g_state.ip5306Ctl0, g_state.ip5306Ctl1);
+        }
+      }
+
+      bool chgEn   = (r70 & 0x08) != 0; // Bit 3: VIN present / charger active
+      bool chgFull = (r71 & 0x08) != 0; // Bit 3: Battery full flag
+      int pct = 0;
+      switch (r78 & 0xF0) {
+        case 0x00: pct = 100; break;
+        case 0x80: pct = 75;  break;
+        case 0xC0: pct = 50;  break;
+        case 0xE0: pct = 25;  break;
+        default:   pct = 0;   break;
+      }
+
+      g_state.usbPower       = chgEn;
+      g_state.batteryFull    = chgFull;
+      g_state.charging       = chgEn && !chgFull;
+      g_state.batteryPct     = pct;
+      g_state.batteryPresent = (!chgEn) || (pct > 0) || chgFull;
+
+      if (g_state.charging) {
+        g_state.powerSource = "USB (Charging)";
+      } else if (g_state.usbPower && g_state.batteryFull) {
+        g_state.powerSource = "USB (Full)";
+      } else if (g_state.usbPower) {
+        g_state.powerSource = "USB Mains";
+      } else if (g_state.batteryFull) {
+        g_state.powerSource = "Battery (Full)";
+      } else {
+        g_state.powerSource = "Battery";
+      }
+    }
+  } else if (g_state.adcBatValid) {
+    int adcMv = readBatteryAdcMv();
+    if (adcMv >= 2600 && adcMv <= 4500) {
+      readOk = true;
+      g_state.adcBatMv = adcMv;
+      g_state.batteryMv = adcMv;
+      g_state.batteryPct = lipoMvToPct(adcMv);
+      g_state.batteryPresent = true;
+      // Apply 45 mV hysteresis around 4.18 V to avoid flicker when battery sits near full charge
+      if (!g_state.usbPower && adcMv >= 4185) {
+        g_state.usbPower = true;
+      } else if (g_state.usbPower && adcMv < 4140) {
+        g_state.usbPower = false;
+      }
+      g_state.batteryFull = g_state.usbPower && (adcMv >= 4210);
+      g_state.charging = g_state.usbPower && !g_state.batteryFull;
+      g_state.powerSource = g_state.batteryFull ? "USB (Full)" : (g_state.usbPower ? "USB / Charged" : "Battery / Direct");
+    }
+  }
+
+  if (!readOk) return false;
+
+  if (!g_prevPowerStateInit) {
+    g_prevPowerStateInit = true;
+    g_prevUsbPower = g_state.usbPower;
+    g_prevCharging = g_state.charging;
+    return false;
+  }
+
+  bool changed = (g_state.usbPower != g_prevUsbPower) || (g_state.charging != g_prevCharging);
+  if (changed && trackTransitions) {
+    if (g_state.usbPower != g_prevUsbPower) {
+      if (!g_state.usbPower) {
+        logEvent("PWR", "USB power LOST -> switched to BATTERY (%d%%, %s)",
+                 g_state.batteryPct, g_state.pmuType.c_str());
+      } else {
+        logEvent("PWR", "USB power RESTORED -> %s (%d%%)",
+                 g_state.powerSource.c_str(), g_state.batteryPct);
+      }
+    } else {
+      logEvent("PWR", "Battery state -> %s (%d%%)", g_state.powerSource.c_str(), g_state.batteryPct);
+    }
+    g_prevUsbPower = g_state.usbPower;
+    g_prevCharging = g_state.charging;
+  }
+  return changed;
+}
+
+// ============================================================================
+// SIM800 AT Command Engine + Watchdog Layer 2 Tracking
+// ============================================================================
+static String sendAT(const String& cmd, uint32_t timeoutMs = 2000, const char* expected = "OK") {
+  while (SerialAT.available()) {
+    SerialAT.read();
+  }
+  if (cmd.length() > 0) {
+    SerialAT.print(cmd);
+    SerialAT.print("\r\n");
+  }
+  String resp;
+  resp.reserve(256);
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    feedWatchdog();
+    while (SerialAT.available()) {
+      char c = (char)SerialAT.read();
+      resp += c;
+    }
+    if (expected && resp.indexOf(expected) >= 0) {
+      break;
+    }
+    if (resp.indexOf("ERROR") >= 0 || resp.indexOf("+CME ERROR") >= 0 || resp.indexOf("+CMS ERROR") >= 0) {
+      break;
+    }
+    delay(5);
+  }
+
+  // Track UART responsiveness for Layer 2 Watchdog
+  if (cmd.startsWith("AT")) {
+    if (resp.length() > 0) {
+      g_atFailStreak = 0;
+      g_consecutiveHardResets = 0;
+      g_lastModemOkMs = millis();
+    } else {
+      g_atFailStreak++;
+      Serial.printf("[WDT-SIM800] AT timeout on '%s' (streak=%d)\n", cmd.c_str(), g_atFailStreak);
+    }
+  }
+  return resp;
+}
+
+void pulseSim800Pwkey() {
+  Serial.println("[SIM800] Pulsing PWKEY (GPIO 4) for 1.2s...");
+  pinMode(MODEM_PWKEY, OUTPUT);
+  digitalWrite(MODEM_PWKEY, LOW);
+  delay(100);
+  digitalWrite(MODEM_PWKEY, HIGH);
+  delay(1200);
+  digitalWrite(MODEM_PWKEY, LOW);
+  feedWatchdog();
+}
+
+void hardResetSim800(const String& reason) {
+  g_totalHardResets++;
+  g_consecutiveHardResets++;
+  g_lastWatchdogEvent = reason + " (Hard Reset #" + String(g_totalHardResets) + ")";
+  Serial.printf("[WDT-SIM800] HARD RESET triggered: %s (consecutive=%d)\n",
+                reason.c_str(), g_consecutiveHardResets);
+
+  if (g_consecutiveHardResets > MAX_HARDRESETS_BEFORE_MCU) {
+    Serial.println("[WDT-SIM800] Max consecutive SIM800 hard resets exceeded! Rebooting ESP32...");
+    delay(200);
+    ESP.restart();
+  }
+
+  pinMode(MODEM_PWKEY, OUTPUT);
+  pinMode(MODEM_RST, OUTPUT);
+  pinMode(MODEM_POWER_ON, OUTPUT);
+
+  // Full power rail disconnect for 1.5s to clear latch-up
+  digitalWrite(MODEM_POWER_ON, LOW);
+  digitalWrite(MODEM_PWKEY, LOW);
+  digitalWrite(MODEM_RST, HIGH);
+  for (int i = 0; i < 15; i++) {
+    delay(100);
+    feedWatchdog();
+  }
+
+  initPMU();
+  initSim800Modem();
+}
+
+static void applySimSmsSettings() {
+  sendAT("AT+CMGF=0", 1500);
+  String rCscs = sendAT("AT+CSCS=\"UCS2\"", 1500);
+  String rCpms = sendAT("AT+CPMS=\"SM\",\"SM\",\"SM\"", 2500);
+  sendAT("AT+CNMI=2,1,0,0,0", 1500);
+  sendAT("AT+CLIP=1", 1000);
+  if (rCscs.indexOf("OK") >= 0 && rCpms.indexOf("OK") >= 0 && rCpms.indexOf("ERROR") < 0) {
+    g_simSmsConfigured = true;
+    logEvent("SIM800", "Applied SIM SMS config (CMGF=0, CSCS=UCS2, CPMS=SM, CNMI=2,1,0,0,0)");
+  }
+}
+
+void initSim800Modem() {
+  Serial.println("[SIM800] Powering up modem on T-Call Relay...");
+  g_simSmsConfigured = false;
+  pinMode(MODEM_PWKEY, OUTPUT);
+  pinMode(MODEM_RST, OUTPUT);
+  pinMode(MODEM_POWER_ON, OUTPUT);
+  pinMode(LED_GPIO, OUTPUT);
+
+  digitalWrite(MODEM_PWKEY, LOW);
+  digitalWrite(MODEM_RST, HIGH);
+  digitalWrite(MODEM_POWER_ON, HIGH);
+  delay(200);
+
+  // Hardware reset pulse
+  digitalWrite(MODEM_RST, LOW);
+  delay(260);
+  digitalWrite(MODEM_RST, HIGH);
+  delay(300);
+
+  // PWKEY power-on pulse (>1s)
+  pulseSim800Pwkey();
+
+  SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
+  for (int i = 0; i < 25; i++) {
+    delay(100);
+    feedWatchdog();
+  }
+
+  bool synced = false;
+  for (int attempt = 0; attempt < 12; attempt++) {
+    String r = sendAT("AT", 800);
+    if (r.indexOf("OK") >= 0) {
+      synced = true;
+      break;
+    }
+    delay(300);
+  }
+  g_state.modemReady = synced;
+  if (!synced) {
+    Serial.println("[SIM800] WARNING: Modem did not respond to initial AT sync");
+    return;
+  }
+
+  sendAT("ATE0", 1000);            // Disable command echo
+  sendAT("AT+CMEE=2", 1000);       // Verbose error reporting
+  sendAT("AT+CLTS=1", 1000);       // Enable NITZ cellular network time sync
+  sendAT("AT+IPR=115200", 1000);   // Lock fixed 115200 baud (disable autobaud)
+  sendAT("AT&W", 1500);            // Persist base profile in SIM800 NVRAM
+
+  // Check SIM PIN state (retry briefly if SIM is still warming up)
+  String cpin;
+  for (int i = 0; i < 4; i++) {
+    cpin = sendAT("AT+CPIN?", 2000);
+    if (cpin.indexOf("+CPIN:") >= 0) break;
+    delay(350);
+    feedWatchdog();
+  }
+  if (cpin.indexOf("SIM PIN") >= 0 && g_cfg.simPin.length() > 0) {
+    Serial.println("[SIM800] Unlocking SIM PIN...");
+    sendAT(String("AT+CPIN=\"") + g_cfg.simPin + "\"", 5000);
+    delay(1500);
+    cpin = sendAT("AT+CPIN?", 2000);
+  }
+
+  // PDU mode (0) for full UCS-2 + Multipart SMS support
+  if (cpin.indexOf("READY") >= 0) {
+    applySimSmsSettings();
+  } else {
+    sendAT("AT+CMGF=0", 1500);
+    sendAT("AT+CNMI=2,1,0,0,0", 1500);
+    sendAT("AT+CLIP=1", 1000);
+  }
+
+  refreshModemTelemetry();
+  Serial.printf("[SIM800] Ready! CPIN=%s IMSI=%s IMEI=%s ICCID=%s Carrier=%s CSQ=%d (%d dBm)\n",
+                g_state.cpinStatus.c_str(), g_state.imsi.c_str(), g_state.imei.c_str(),
+                g_state.iccid.c_str(), g_state.carrier.c_str(), g_state.csq, g_state.dbm);
+}
+
+static String extractSingleLineToken(const String& resp) {
+  int pos = 0;
+  while (pos < (int)resp.length()) {
+    int nl = resp.indexOf('\n', pos);
+    if (nl < 0) nl = resp.length();
+    String line = resp.substring(pos, nl);
+    line.trim();
+    pos = nl + 1;
+    if (line.length() == 0 || line == "OK" || line.startsWith("AT") || line.startsWith("+")) {
+      continue;
+    }
+    return line;
+  }
+  return "";
+}
+
+void refreshModemTelemetry() {
+  readPMUBattery();
+
+  String atResp = sendAT("AT", 1000);
+  g_state.modemReady = (atResp.indexOf("OK") >= 0);
+  if (!g_state.modemReady) {
+    g_state.cpinStatus = "MODEM_NO_RESPONSE";
+    g_simSmsConfigured = false;
+    return;
+  }
+
+  // CPIN status
+  String cpin = sendAT("AT+CPIN?", 1500);
+  int cpinIdx = cpin.indexOf("+CPIN:");
+  if (cpinIdx >= 0) {
+    int eol = cpin.indexOf('\n', cpinIdx);
+    String st = cpin.substring(cpinIdx + 6, eol > cpinIdx ? eol : cpin.length());
+    st.trim();
+    g_state.cpinStatus = st;
+  } else if (cpin.indexOf("ERROR") >= 0) {
+    g_state.cpinStatus = "NO_SIM_OR_ERROR";
+  }
+
+  if (g_state.cpinStatus != "READY") {
+    g_simSmsConfigured = false;
+    if (cpin.indexOf("NOT INSERTED") >= 0 || cpin.indexOf("SIM PIN") >= 0 || cpin.indexOf("SIM PUK") >= 0) {
+      g_state.imsi = "";
+      g_state.iccid = "";
+    }
+  } else if (!g_simSmsConfigured) {
+    applySimSmsSettings();
+  }
+
+  if (g_state.imei.isEmpty()) {
+    String r = sendAT("AT+GSN", 1500);
+    String token = extractSingleLineToken(r);
+    if (token.length() >= 14) g_state.imei = token;
+  }
+  if (g_state.imsi.isEmpty() && g_state.cpinStatus == "READY") {
+    for (int attempt = 0; attempt < 3 && g_state.imsi.isEmpty(); attempt++) {
+      String r = sendAT("AT+CIMI", 1500);
+      String token = extractSingleLineToken(r);
+      if (token.length() >= 14) {
+        g_state.imsi = token;
+      } else {
+        delay(250);
+      }
+    }
+  }
+  if (g_state.iccid.isEmpty() && g_state.cpinStatus == "READY") {
+    String r = sendAT("AT+CCID", 1500);
+    int idx = r.indexOf("+CCID:");
+    if (idx >= 0) {
+      String sub = r.substring(idx + 6);
+      sub.trim();
+      int endIdx = sub.indexOf('\r');
+      if (endIdx > 0) sub = sub.substring(0, endIdx);
+      sub.replace("\"", "");
+      sub.trim();
+      g_state.iccid = sub;
+    } else {
+      String token = extractSingleLineToken(r);
+      if (token.length() >= 18) g_state.iccid = token;
+    }
+  }
+
+  // Network registration (CREG)
+  String creg = sendAT("AT+CREG?", 1500);
+  int cregIdx = creg.indexOf("+CREG:");
+  if (cregIdx >= 0) {
+    int eol = creg.indexOf('\n', cregIdx);
+    String sub = creg.substring(cregIdx + 6, eol > cregIdx ? eol : creg.length());
+    sub.trim();
+    g_state.cregRaw = sub;
+    int comma = sub.indexOf(',');
+    int stat = (comma >= 0) ? sub.substring(comma + 1).toInt() : sub.toInt();
+    g_state.cellRegistered = (stat == 1 || stat == 5);
+    if (g_state.cellRegistered) {
+      g_lastCellRegMs = millis();
+    }
+  }
+
+  // Signal Quality (CSQ)
+  String csqResp = sendAT("AT+CSQ", 1500);
+  int csqIdx = csqResp.indexOf("+CSQ:");
+  if (csqIdx >= 0) {
+    String sub = csqResp.substring(csqIdx + 5);
+    sub.trim();
+    int comma = sub.indexOf(',');
+    if (comma > 0) {
+      int csq = sub.substring(0, comma).toInt();
+      g_state.csq = csq;
+      g_state.dbm = (csq >= 0 && csq <= 31) ? (-113 + (csq * 2)) : -113;
+    }
+  }
+
+  // Carrier Name (COPS)
+  String copsResp = sendAT("AT+COPS?", 1500);
+  int q1 = copsResp.indexOf('"');
+  int q2 = copsResp.indexOf('"', q1 + 1);
+  if (q1 >= 0 && q2 > q1) {
+    g_state.carrier = copsResp.substring(q1 + 1, q2);
+  } else if (!g_state.cellRegistered) {
+    g_state.carrier = "";
+  }
+
+  // Cellular RTC Clock (AT+CCLK?)
+  String cclkResp = sendAT("AT+CCLK?", 1200);
+  int cclkQ1 = cclkResp.indexOf('"');
+  int cclkQ2 = cclkResp.indexOf('"', cclkQ1 + 1);
+  if (cclkQ1 >= 0 && cclkQ2 > cclkQ1) {
+    g_state.modemClock = cclkResp.substring(cclkQ1 + 1, cclkQ2);
+  }
+
+  // SIM Storage capacity (CPMS)
+  String cpmsResp = sendAT("AT+CPMS?", 1500);
+  int cpmsIdx = cpmsResp.indexOf("+CPMS:");
+  if (cpmsIdx >= 0) {
+    String sub = cpmsResp.substring(cpmsIdx + 6);
+    int c1 = sub.indexOf(',');
+    int c2 = sub.indexOf(',', c1 + 1);
+    int c3 = sub.indexOf(',', c2 + 1);
+    if (c1 > 0 && c2 > c1 && c3 > c2) {
+      g_state.simUsed  = sub.substring(c1 + 1, c2).toInt();
+      g_state.simTotal = sub.substring(c2 + 1, c3).toInt();
+    }
+  }
+
+  // SIM800 VBAT rail via AT+CBC (kept separate so it never overwrites PMU battery/charging telemetry)
+  String cbcResp = sendAT("AT+CBC", 1500);
+  int cbcIdx = cbcResp.indexOf("+CBC:");
+  if (cbcIdx >= 0) {
+    String sub = cbcResp.substring(cbcIdx + 5);
+    int c1 = sub.indexOf(',');
+    int c2 = sub.indexOf(',', c1 + 1);
+    if (c1 > 0 && c2 > c1) {
+      int bcs = sub.substring(0, c1).toInt();
+      int bcl = sub.substring(c1 + 1, c2).toInt();
+      int mv  = sub.substring(c2 + 1).toInt();
+      if (mv > 2500) {
+        g_state.simVbatMv = mv;
+        // Only fall back to SIM800 AT+CBC for battery fields when neither I2C PMU nor GPIO35 ADC is active
+        if (!g_state.pmuI2cOk && !g_state.adcBatValid) {
+          g_state.batteryMv      = mv;
+          g_state.batteryPct     = lipoMvToPct(mv);
+          g_state.charging       = (bcs == 1);
+          g_state.batteryFull    = (bcs == 2);
+          g_state.usbPower       = (bcs == 1 || bcs == 2);
+          g_state.batteryPresent = true;
+          g_state.powerSource    = (bcs == 1) ? "USB (Charging)" : ((bcs == 2) ? "USB (Full)" : "Battery / Direct");
+        }
+      }
+    }
+  }
+  applyDhcpHostname(true);
+}
+
+// ============================================================================
+// Watchdog Supervisor (Layers 2 & 3)
+// ============================================================================
+static void runModemWatchdogSupervisor() {
+  unsigned long now = millis();
+
+  // Layer 2: SIM800 UART Liveness Watchdog
+  if (g_atFailStreak >= AT_FAIL_HARDRESET_THRESH) {
+    hardResetSim800("SIM800 UART Unresponsive (" + String(g_atFailStreak) + " AT timeouts)");
+    g_atFailStreak = 0;
+    return;
+  } else if (g_atFailStreak == AT_FAIL_PWKEY_THRESHOLD) {
+    g_lastWatchdogEvent = "SIM800 No Response -> Pulsed PWKEY";
+    pulseSim800Pwkey();
+    String r = sendAT("AT", 1000);
+    if (r.indexOf("OK") >= 0) {
+      initSim800Modem();
+    }
+    return;
+  }
+
+  // Layer 3: Cellular Registration Watchdog
+  if (g_state.modemReady && g_state.cpinStatus == "READY" && !g_state.cellRegistered) {
+    if (g_lastCellRegMs == 0) {
+      g_lastCellRegMs = now;
+    } else if (now - g_lastCellRegMs > CELL_UNREG_RESET_MS) {
+      g_totalCellResets++;
+      g_lastCellRegMs = now;
+      if (g_totalCellResets % 2 == 1) {
+        g_lastWatchdogEvent = "Cellular Unregistered >3m -> AT+CFUN=1,1 Radio Reset";
+        Serial.println("[WDT-CELL] Unregistered >3m, resetting SIM800 RF stack (AT+CFUN=1,1)...");
+        sendAT("AT+CFUN=1,1", 5000);
+        for (int i = 0; i < 40; i++) {
+          delay(100);
+          feedWatchdog();
+        }
+        initSim800Modem();
+      } else {
+        hardResetSim800("Cellular Unregistered >6m (CREG=" + g_state.cregRaw + ")");
+      }
+    }
+  }
+}
+
+// ============================================================================
+// PDU Encoding & Decoding Helpers (UCS-2 + GSM-7 + Multipart UDH)
+// ============================================================================
+static int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return 0;
+}
+
+static uint8_t hexByte(const String& s, int pos) {
+  if (pos + 1 >= (int)s.length()) return 0;
+  return (uint8_t)((hexVal(s[pos]) << 4) | hexVal(s[pos + 1]));
+}
+
+static String byteToHex(uint8_t b) {
+  const char* hex = "0123456789ABCDEF";
+  char out[3] = { hex[(b >> 4) & 0x0F], hex[b & 0x0F], 0 };
+  return String(out);
+}
+
+static String decodeBcdPhone(const String& hexDigits, uint8_t toa) {
+  String out;
+  if ((toa & 0x70) == 0x10) out += "+";
+  for (int i = 0; i + 1 < (int)hexDigits.length(); i += 2) {
+    char low  = hexDigits[i + 1];
+    char high = hexDigits[i];
+    if (low != 'F' && low != 'f') out += low;
+    if (high != 'F' && high != 'f') out += high;
+  }
+  return out;
+}
+
+static void utf16ToUtf8(uint16_t codepoint, String& out) {
+  if (codepoint < 0x80) {
+    out += (char)codepoint;
+  } else if (codepoint < 0x800) {
+    out += (char)(0xC0 | (codepoint >> 6));
+    out += (char)(0x80 | (codepoint & 0x3F));
+  } else {
+    out += (char)(0xE0 | (codepoint >> 12));
+    out += (char)(0x80 | ((codepoint >> 6) & 0x3F));
+    out += (char)(0x80 | (codepoint & 0x3F));
+  }
+}
+
+static int utf8ToUcs2BeHex(const String& utf8, String& outHex) {
+  int i = 0;
+  int len = utf8.length();
+  int units = 0;
+  while (i < len) {
+    uint8_t c = (uint8_t)utf8[i];
+    uint32_t cp = 0;
+    if (c < 0x80) {
+      cp = c;
+      i += 1;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+      cp = ((c & 0x1F) << 6) | ((uint8_t)utf8[i + 1] & 0x3F);
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+      cp = ((c & 0x0F) << 12) | (((uint8_t)utf8[i + 1] & 0x3F) << 6) | ((uint8_t)utf8[i + 2] & 0x3F);
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+      cp = ((c & 0x07) << 18) | (((uint8_t)utf8[i + 1] & 0x3F) << 12) |
+           (((uint8_t)utf8[i + 2] & 0x3F) << 6) | ((uint8_t)utf8[i + 3] & 0x3F);
+      i += 4;
+      cp -= 0x10000;
+      uint16_t high = 0xD800 | ((cp >> 10) & 0x3FF);
+      uint16_t low  = 0xDC00 | (cp & 0x3FF);
+      outHex += byteToHex(high >> 8) + byteToHex(high & 0xFF);
+      outHex += byteToHex(low >> 8) + byteToHex(low & 0xFF);
+      units += 2;
+      continue;
+    } else {
+      cp = '?';
+      i += 1;
+    }
+    outHex += byteToHex((cp >> 8) & 0xFF) + byteToHex(cp & 0xFF);
+    units += 1;
+  }
+  return units;
+}
+
+static String encodeRecipientBcd(const String& recipient, uint8_t& outDigits, uint8_t& outToa) {
+  String clean;
+  bool plus = false;
+  for (size_t i = 0; i < recipient.length(); i++) {
+    char c = recipient[i];
+    if (c == '+' && i == 0) plus = true;
+    else if (c >= '0' && c <= '9') clean += c;
+  }
+  outDigits = clean.length();
+  outToa = plus ? 0x91 : 0x81;
+  if (clean.length() % 2 == 1) clean += 'F';
+  String swapped;
+  for (size_t i = 0; i + 1 < clean.length(); i += 2) {
+    swapped += clean[i + 1];
+    swapped += clean[i];
+  }
+  return swapped;
+}
+
+bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs) {
+  String ucs2Hex;
+  int totalUnits = utf8ToUcs2BeHex(text, ucs2Hex);
+  uint8_t addrDigits = 0, addrToa = 0x91;
+  String addrBcd = encodeRecipientBcd(recipient, addrDigits, addrToa);
+  if (addrDigits == 0) {
+    outError = "Invalid recipient number";
+    return false;
+  }
+
+  int maxUnitsPerPart = (totalUnits <= 70) ? 70 : 67;
+  int totalParts = (totalUnits + maxUnitsPerPart - 1) / maxUnitsPerPart;
+  if (totalParts < 1) totalParts = 1;
+  uint8_t refNum = g_multipartRef++;
+
+  // Ensure PDU mode is active before transmitting
+  sendAT("AT+CMGF=0", 1000);
+
+  for (int part = 1; part <= totalParts; part++) {
+    feedWatchdog();
+    int startUnit = (part - 1) * maxUnitsPerPart;
+    int chunkUnits = min(maxUnitsPerPart, totalUnits - startUnit);
+    String chunkHex = ucs2Hex.substring(startUnit * 4, (startUnit + chunkUnits) * 4);
+
+    String tpdu;
+    // First octet: SMS-SUBMIT (0x01) + TP-VPF Relative (0x10) [+ TP-UDHI (0x40)]
+    tpdu += (totalParts > 1) ? "51" : "11";
+    tpdu += "00"; // TP-MR = 00 (let modem assign sequential reference)
+    tpdu += byteToHex(addrDigits);
+    tpdu += byteToHex(addrToa);
+    tpdu += addrBcd;
+    tpdu += "00"; // TP-PID
+    tpdu += "08"; // TP-DCS = UCS-2 (16-bit)
+    tpdu += "AA"; // TP-VP  = 4 days validity period
+
+    if (totalParts > 1) {
+      uint8_t udl = 6 + (chunkUnits * 2);
+      tpdu += byteToHex(udl);
+      tpdu += "050003";
+      tpdu += byteToHex(refNum);
+      tpdu += byteToHex((uint8_t)totalParts);
+      tpdu += byteToHex((uint8_t)part);
+      tpdu += chunkHex;
+    } else {
+      uint8_t udl = chunkUnits * 2;
+      tpdu += byteToHex(udl);
+      tpdu += chunkHex;
+    }
+
+    int tpduByteLen = tpdu.length() / 2;
+    String fullPdu = "00" + tpdu;
+
+    while (SerialAT.available()) SerialAT.read();
+    SerialAT.printf("AT+CMGS=%d\r\n", tpduByteLen);
+
+    String promptResp;
+    unsigned long start = millis();
+    bool gotPrompt = false;
+    while (millis() - start < 5000) {
+      feedWatchdog();
+      while (SerialAT.available()) {
+        char c = (char)SerialAT.read();
+        promptResp += c;
+        if (c == '>') {
+          gotPrompt = true;
+          break;
+        }
+      }
+      if (gotPrompt || promptResp.indexOf("ERROR") >= 0) break;
+      delay(5);
+    }
+    if (!gotPrompt) {
+      outError = "SIM800 did not return '>' prompt: " + promptResp;
+      return false;
+    }
+
+    SerialAT.print(fullPdu);
+    SerialAT.write(0x1A); // Ctrl+Z
+
+    String sendResp;
+    start = millis();
+    bool sentOk = false;
+    while (millis() - start < 25000) {
+      feedWatchdog();
+      while (SerialAT.available()) {
+        sendResp += (char)SerialAT.read();
+      }
+      if (sendResp.indexOf("+CMGS:") >= 0 && sendResp.indexOf("OK") >= 0) {
+        sentOk = true;
+        break;
+      }
+      if (sendResp.indexOf("ERROR") >= 0) {
+        break;
+      }
+      delay(20);
+    }
+    if (!sentOk) {
+      sendResp.trim();
+      outError = "CMGS failed: " + sendResp;
+      return false;
+    }
+    if (outTpmrs) {
+      int idx = sendResp.indexOf("+CMGS:");
+      int tpmr = -1;
+      if (idx >= 0) {
+        String sub = sendResp.substring(idx + 6);
+        sub.trim();
+        tpmr = sub.toInt();
+      }
+      outTpmrs->add(tpmr);
+    }
+  }
+  return true;
+}
+
+static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outText) {
+  if (pdu.length() < 20) return false;
+  int idx = 0;
+  uint8_t smscLen = hexByte(pdu, idx);
+  idx += 2 + (smscLen * 2);
+  if (idx + 6 > (int)pdu.length()) return false;
+
+  uint8_t firstOctet = hexByte(pdu, idx);
+  idx += 2;
+  bool hasUdhi = (firstOctet & 0x40) != 0;
+
+  uint8_t oaDigits = hexByte(pdu, idx);
+  idx += 2;
+  uint8_t oaToa = hexByte(pdu, idx);
+  idx += 2;
+  int oaHexLen = (oaDigits + 1) & ~1;
+  if (idx + oaHexLen > (int)pdu.length()) return false;
+
+  outSender = decodeBcdPhone(pdu.substring(idx, idx + oaHexLen), oaToa);
+  idx += oaHexLen;
+
+  idx += 2; // PID
+  uint8_t dcs = hexByte(pdu, idx);
+  idx += 2;
+  idx += 14; // SCTS (7 bytes)
+  if (idx + 2 > (int)pdu.length()) return false;
+
+  uint8_t udl = hexByte(pdu, idx);
+  idx += 2;
+
+  int udStart = idx;
+  int udSkipBytes = 0;
+  if (hasUdhi && udStart + 2 <= (int)pdu.length()) {
+    uint8_t udhl = hexByte(pdu, udStart);
+    udSkipBytes = 1 + udhl;
+  }
+
+  outText = "";
+  bool isUcs2 = ((dcs & 0x0C) == 0x08);
+  bool is8bit = ((dcs & 0x0C) == 0x04);
+
+  if (isUcs2) {
+    int pos = udStart + (udSkipBytes * 2);
+    int endPos = min((int)pdu.length(), udStart + (udl * 2));
+    while (pos + 3 < endPos) {
+      uint16_t cp = ((uint16_t)hexByte(pdu, pos) << 8) | hexByte(pdu, pos + 2);
+      utf16ToUtf8(cp, outText);
+      pos += 4;
+    }
+  } else if (is8bit) {
+    int pos = udStart + (udSkipBytes * 2);
+    int endPos = min((int)pdu.length(), udStart + (udl * 2));
+    while (pos + 1 < endPos) {
+      outText += (char)hexByte(pdu, pos);
+      pos += 2;
+    }
+  } else {
+    int totalSeptets = udl;
+    int skipSeptets = (udSkipBytes > 0) ? ((udSkipBytes * 8 + 6) / 7) : 0;
+    int byteCount = (totalSeptets * 7 + 7) / 8;
+    for (int s = skipSeptets; s < totalSeptets; s++) {
+      int bitIndex = s * 7;
+      int byteIndex = bitIndex / 8;
+      int shift = bitIndex % 8;
+      if (byteIndex >= byteCount) break;
+      uint8_t b0 = hexByte(pdu, udStart + byteIndex * 2);
+      uint8_t b1 = (byteIndex + 1 < byteCount) ? hexByte(pdu, udStart + (byteIndex + 1) * 2) : 0;
+      uint8_t septet = ((b0 >> shift) | (b1 << (8 - shift))) & 0x7F;
+      outText += (char)(septet == 0x00 ? '@' : septet);
+    }
+  }
+  return true;
+}
+
+// ============================================================================
+// RFC 6455 WebSocket Client Supporting Both ws:// (TCP) and wss:// (TLS)
+// ============================================================================
+static void wsStopClient() {
+  if (g_wsStream) {
+    g_wsStream->stop();
+  }
+  g_wsPlainClient.stop();
+  g_wsSecureClient.stop();
+  g_wsConnected = false;
+}
+
+static bool wsIsUnderlyingConnected() {
+  if (!g_wsStream) return false;
+  return g_wsIsSecure ? (bool)g_wsSecureClient.connected() : (bool)g_wsPlainClient.connected();
+}
+
+static bool parseWsUrl(const String& url, bool& isSecure, String& host, uint16_t& port, String& path) {
+  String rest;
+  if (url.startsWith("wss://")) {
+    isSecure = true;
+    rest = url.substring(6);
+    port = 443;
+  } else if (url.startsWith("ws://")) {
+    isSecure = false;
+    rest = url.substring(5);
+    port = 80;
+  } else {
+    return false;
+  }
+  int slash = rest.indexOf('/');
+  String hostPort = (slash >= 0) ? rest.substring(0, slash) : rest;
+  path = (slash >= 0) ? rest.substring(slash) : "/";
+  int colon = hostPort.indexOf(':');
+  if (colon >= 0) {
+    host = hostPort.substring(0, colon);
+    port = (uint16_t)hostPort.substring(colon + 1).toInt();
+  } else {
+    host = hostPort;
+  }
+  return host.length() > 0;
+}
+
+static bool wsConnect() {
+  if (WiFi.status() != WL_CONNECTED || g_cfg.serverWsUrl.isEmpty()) return false;
+  String host, path;
+  uint16_t port = 8000;
+  bool isSecure = false;
+  if (!parseWsUrl(g_cfg.serverWsUrl, isSecure, host, port, path)) {
+    g_lastWsError = "Invalid ws_url format";
+    logEvent("WSS", "URL parse failed: %s", g_cfg.serverWsUrl.c_str());
+    return false;
+  }
+  if (path.indexOf("node_id=") < 0) {
+    path += (path.indexOf('?') >= 0 ? "&" : "?");
+    path += "node_id=" + g_cfg.nodeId;
+    if (g_cfg.apiKey.length() > 0) {
+      path += "&token=" + g_cfg.apiKey;
+    }
+  }
+
+  wsStopClient();
+  feedWatchdog();
+
+  unsigned long dnsStart = millis();
+  IPAddress resolvedIp;
+  if (!WiFi.hostByName(host.c_str(), resolvedIp)) {
+    g_lastWsError = "DNS lookup failed for " + host;
+    logEvent("DNS", "Failed to resolve '%s' (DNS1=%s)", host.c_str(), WiFi.dnsIP(0).toString().c_str());
+    g_lastWsAttemptMs = millis();
+    return false;
+  }
+  unsigned long dnsMs = millis() - dnsStart;
+
+  g_wsIsSecure = isSecure;
+  bool tcpOk = false;
+  unsigned long connStart = millis();
+  if (isSecure) {
+    if (!g_cfg.tlsInsecure && !isSystemTimeValid()) {
+      logEvent("TLS", "Warn: Strict verify enabled but clock not synced yet");
+    }
+    configureTlsClient(g_wsSecureClient);
+    g_wsSecureClient.setTimeout(4);
+    tcpOk = g_wsSecureClient.connect(host.c_str(), port, 4000);
+    if (!tcpOk) {
+      char errBuf[128] = {0};
+      int errCode = g_wsSecureClient.lastError(errBuf, sizeof(errBuf));
+      g_lastWsError = String("TLS connect failed (") + String(errCode) + "): " + String(errBuf);
+      logEvent("TLS", "Handshake to %s (%s:%u) failed [%d]: %s",
+               host.c_str(), resolvedIp.toString().c_str(), port, errCode, errBuf);
+    }
+    g_wsStream = &g_wsSecureClient;
+  } else {
+    tcpOk = g_wsPlainClient.connect(host.c_str(), port, 2500);
+    if (!tcpOk) {
+      g_lastWsError = "TCP connect failed to " + resolvedIp.toString() + ":" + String(port);
+      logEvent("WSS", "TCP connect to %s (%s:%u) failed", host.c_str(), resolvedIp.toString().c_str(), port);
+    }
+    g_wsStream = &g_wsPlainClient;
+  }
+  unsigned long connMs = millis() - connStart;
+  feedWatchdog();
+
+  if (!tcpOk || !g_wsStream) {
+    wsStopClient();
+    g_lastWsAttemptMs = millis();
+    return false;
+  }
+
+  uint8_t randBytes[16];
+  for (int i = 0; i < 16; i++) randBytes[i] = (uint8_t)esp_random();
+  unsigned char b64Key[32] = {0};
+  size_t olen = 0;
+  mbedtls_base64_encode(b64Key, sizeof(b64Key), &olen, randBytes, 16);
+
+  String req;
+  req.reserve(320);
+  req += "GET " + path + " HTTP/1.1\r\n";
+  req += "Host: " + host + ":" + String(port) + "\r\n";
+  req += "Upgrade: websocket\r\n";
+  req += "Connection: Upgrade\r\n";
+  req += "Sec-WebSocket-Key: " + String((const char*)b64Key) + "\r\n";
+  if (g_cfg.nodeId.length() > 0) {
+    req += "X-ESP32-Node: " + g_cfg.nodeId + "\r\n";
+  }
+  if (g_cfg.apiKey.length() > 0) {
+    req += "X-ESP32-Key: " + g_cfg.apiKey + "\r\n";
+  }
+  req += "Sec-WebSocket-Version: 13\r\n\r\n";
+  g_wsStream->print(req);
+
+  unsigned long start = millis();
+  String headers;
+  while (millis() - start < 5000) {
+    feedWatchdog();
+    while (g_wsStream->available()) {
+      headers += (char)g_wsStream->read();
+      if (headers.endsWith("\r\n\r\n")) break;
+    }
+    if (headers.endsWith("\r\n\r\n")) break;
+    delay(5);
+  }
+
+  // Fallback clock sync from HTTP Date header if UDP/123 NTP is blocked by firewall
+  syncClockFromHttpDateHeader(headers);
+
+  int firstLineEnd = headers.indexOf('\r');
+  String statusLine = (firstLineEnd > 0) ? headers.substring(0, firstLineEnd) : "(no HTTP response)";
+
+  if (headers.indexOf("101") >= 0) {
+    g_wsConnected = true;
+    g_lastWsRxMs = millis();
+    g_lastWsConnectMs = (uint32_t)connMs;
+    g_lastWsDnsMs = (uint32_t)dnsMs;
+    g_wsConnectCount++;
+    if (g_bootWsReadyMs == 0) g_bootWsReadyMs = millis();
+    g_lastWsError = "None (Connected: " + statusLine + ")";
+    logEvent("WSS", "Connected to %s (%s:%u) in %lums (DNS %lums, TLS=%s)",
+             host.c_str(), resolvedIp.toString().c_str(), port, connMs, dnsMs,
+             isSecure ? (g_cfg.tlsInsecure ? "insecure" : "strict-CA") : "plain");
+    return true;
+  }
+  g_lastWsError = "WS upgrade rejected: " + statusLine;
+  logEvent("WSS", "Upgrade failed on %s:%u -> %s", host.c_str(), port, statusLine.c_str());
+  wsStopClient();
+  return false;
+}
+
+static bool wsSendFrame(uint8_t finOpcode, const String& payload) {
+  if (!g_wsConnected || !wsIsUnderlyingConnected()) {
+    g_wsConnected = false;
+    return false;
+  }
+  size_t len = payload.length();
+  uint8_t header[14];
+  size_t hlen = 0;
+  header[0] = finOpcode; // e.g. 0x81 (Text) or 0x8A (Pong)
+
+  if (len <= 125) {
+    header[1] = 0x80 | (uint8_t)len;
+    hlen = 2;
+  } else if (len <= 65535) {
+    header[1] = 0x80 | 126;
+    header[2] = (uint8_t)((len >> 8) & 0xFF);
+    header[3] = (uint8_t)(len & 0xFF);
+    hlen = 4;
+  } else {
+    return false;
+  }
+
+  uint8_t mask[4];
+  for (int i = 0; i < 4; i++) {
+    mask[i] = (uint8_t)esp_random();
+    header[hlen + i] = mask[i];
+  }
+  hlen += 4;
+
+  g_wsStream->write(header, hlen);
+  uint8_t chunk[128];
+  size_t sent = 0;
+  while (sent < len) {
+    size_t n = min((size_t)sizeof(chunk), len - sent);
+    for (size_t i = 0; i < n; i++) {
+      chunk[i] = ((uint8_t)payload[sent + i]) ^ mask[(sent + i) & 3];
+    }
+    g_wsStream->write(chunk, n);
+    sent += n;
+  }
+  return true;
+}
+
+static bool wsSendText(const String& payload) {
+  return wsSendFrame(0x81, payload);
+}
+
+// ============================================================================
+// HTTP / HTTPS POST Helper (Supports both http:// and https://)
+// ============================================================================
+static String buildHttpEndpoint(const char* pathSuffix) {
+  String base = g_cfg.serverHttpBase;
+  base.trim();
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  if (base.endsWith("/api/esp32")) {
+    base.remove(base.length() - 10);
+  }
+  return base + String(pathSuffix);
+}
+
+static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
+  if (WiFi.status() != WL_CONNECTED || fullUrl.isEmpty()) return -1;
+  feedWatchdog();
+  HTTPClient http;
+  http.setConnectTimeout(2500);
+  http.setTimeout(3500);
+  const char* headerKeys[] = {"Date"};
+  http.collectHeaders(headerKeys, 1);
+  int code = -1;
+  if (fullUrl.startsWith("https://")) {
+    WiFiClientSecure secClient;
+    configureTlsClient(secClient);
+    secClient.setTimeout(3);
+    if (http.begin(secClient, fullUrl)) {
+      http.addHeader("Content-Type", "application/json");
+      if (g_cfg.nodeId.length() > 0) http.addHeader("X-ESP32-Node", g_cfg.nodeId);
+      if (g_cfg.apiKey.length() > 0) http.addHeader("X-ESP32-Key", g_cfg.apiKey);
+      code = http.POST(jsonPayload);
+      if (http.hasHeader("Date")) {
+        syncClockFromHttpDateHeader("Date: " + http.header("Date") + "\r\n");
+      }
+      http.end();
+    }
+  } else {
+    WiFiClient plainClient;
+    if (http.begin(plainClient, fullUrl)) {
+      http.addHeader("Content-Type", "application/json");
+      if (g_cfg.nodeId.length() > 0) http.addHeader("X-ESP32-Node", g_cfg.nodeId);
+      if (g_cfg.apiKey.length() > 0) http.addHeader("X-ESP32-Key", g_cfg.apiKey);
+      code = http.POST(jsonPayload);
+      if (http.hasHeader("Date")) {
+        syncClockFromHttpDateHeader("Date: " + http.header("Date") + "\r\n");
+      }
+      http.end();
+    }
+  }
+  if (code < 0) {
+    logEvent("HTTP", "POST %s failed: %s (%d)", fullUrl.c_str(), http.errorToString(code).c_str(), code);
+  }
+  feedWatchdog();
+  return code;
+}
+
+// ============================================================================
+// OTA Firmware Update Engine (HTTP/HTTPS URL Pull + ArduinoOTA)
+// ============================================================================
+bool performHttpUrlOta(const String& binUrl, String& outError) {
+  if (WiFi.status() != WL_CONNECTED) {
+    outError = "Wi-Fi not connected";
+    return false;
+  }
+  if (!binUrl.startsWith("http://") && !binUrl.startsWith("https://")) {
+    outError = "URL must start with http:// or https://";
+    return false;
+  }
+
+  logEvent("OTA", "Pulling firmware from %s ...", binUrl.c_str());
+  g_otaInProgress = true;
+  httpUpdate.rebootOnUpdate(false);
+  httpUpdate.onProgress([](int cur, int total) {
+    feedWatchdog();
+  });
+
+  t_httpUpdate_return ret;
+  if (binUrl.startsWith("https://")) {
+    WiFiClientSecure secClient;
+    configureTlsClient(secClient);
+    ret = httpUpdate.update(secClient, binUrl);
+  } else {
+    WiFiClient plainClient;
+    ret = httpUpdate.update(plainClient, binUrl);
+  }
+  g_otaInProgress = false;
+  feedWatchdog();
+
+  if (ret == HTTP_UPDATE_OK) {
+    logEvent("OTA", "HTTP/HTTPS Update succeeded! Rebooting...");
+    return true;
+  }
+  outError = httpUpdate.getLastErrorString();
+  logEvent("OTA", "Update failed: %s", outError.c_str());
+  return false;
+}
+
+static void initArduinoOTA() {
+  static bool s_otaStarted = false;
+  String otaHost = getDhcpHostname();
+  ArduinoOTA.setHostname(otaHost.c_str());
+  if (g_cfg.otaPass.length() > 0) {
+    ArduinoOTA.setPassword(g_cfg.otaPass.c_str());
+  }
+  if (s_otaStarted) return;
+  ArduinoOTA.onStart([]() {
+    g_otaInProgress = true;
+    Serial.println("[ArduinoOTA] Starting wireless flash...");
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    feedWatchdog();
+  });
+  ArduinoOTA.onEnd([]() {
+    g_otaInProgress = false;
+    Serial.println("\n[ArduinoOTA] Flash complete! Rebooting...");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    g_otaInProgress = false;
+    Serial.printf("[ArduinoOTA] Error[%u]\n", error);
+  });
+  ArduinoOTA.begin();
+  s_otaStarted = true;
+  Serial.printf("[ArduinoOTA] Ready on %s.local:3232\n", otaHost.c_str());
+}
+
+// ============================================================================
+// Telemetry & Server Protocol
+// ============================================================================
+static String buildFullSimDiagnosticReport();
+static String runServerConnectionDiag();
+static String runIcmpPingReport(String target, int count = 4);
+static String runTracerouteReport(String target, int maxHops = 15);
+static bool   probeUdpNtpServer(const String& ntpHost, String& outReport);
+static String formatDebugLogsReport();
+
+static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
+  if (typeVal) doc["type"] = typeVal;
+  doc["fw_version"]       = FIRMWARE_VERSION;
+  doc["firmware_version"] = FIRMWARE_VERSION;
+  doc["node_id"]          = g_cfg.nodeId;
+  doc["hostname"]         = getDhcpHostname();
+  doc["mac_address"]      = WiFi.macAddress();
+  doc["modem_ready"]      = g_state.modemReady;
+  doc["cpin"]             = g_state.cpinStatus;
+  doc["imsi"]             = g_state.imsi;
+  doc["imei"]             = g_state.imei;
+  doc["iccid"]            = g_state.iccid;
+  doc["carrier"]          = g_state.carrier;
+  doc["net_name"]         = g_state.carrier;
+  doc["creg"]             = g_state.cregRaw;
+  doc["cell_registered"]  = g_state.cellRegistered;
+  doc["csq"]              = g_state.csq;
+  doc["csq_rssi"]         = g_state.csq;
+  doc["dbm"]              = g_state.dbm;
+  doc["signal_dbm"]       = g_state.dbm;
+  doc["sim_used"]         = g_state.simUsed;
+  doc["sim_total"]        = g_state.simTotal;
+  doc["sim_size"]         = g_state.simTotal;
+  doc["battery_mv"]       = g_state.batteryMv;
+  doc["battery_pct"]      = g_state.batteryPct;
+  doc["charging"]         = g_state.charging;
+  doc["usb_power"]        = g_state.usbPower;
+  doc["battery_full"]     = g_state.batteryFull;
+  doc["battery_present"]  = g_state.batteryPresent;
+  doc["vbus_mv"]          = g_state.vbusMv;
+  doc["battery_ma"]       = g_state.batteryMa;
+  doc["sim_vbat_mv"]      = g_state.simVbatMv;
+  doc["power_source"]     = g_state.powerSource;
+  doc["pmu_type"]         = g_state.pmuType;
+  doc["pmu_chip"]         = g_state.pmuType;
+  bool wifiConn           = (WiFi.status() == WL_CONNECTED);
+  doc["wifi_connected"]   = wifiConn;
+  doc["wifi_ssid"]        = g_cfg.wifiSsid;
+  doc["wifi_rssi"]        = wifiConn ? WiFi.RSSI() : -100;
+  String lanIp            = wifiConn ? WiFi.localIP().toString() : "";
+  doc["ip"]               = lanIp;
+  doc["local_ip"]         = lanIp;
+  doc["gateway_ip"]       = wifiConn ? WiFi.gatewayIP().toString() : "";
+  doc["subnet_mask"]      = wifiConn ? WiFi.subnetMask().toString() : "";
+  doc["dns1"]             = wifiConn ? WiFi.dnsIP(0).toString() : "";
+  doc["dns2"]             = wifiConn ? WiFi.dnsIP(1).toString() : "";
+  doc["cfg_static_ip"]    = g_cfg.staticIp;
+  doc["cfg_gateway"]      = g_cfg.gateway;
+  doc["cfg_subnet"]       = g_cfg.subnet;
+  doc["cfg_dns1"]         = g_cfg.dns1;
+  doc["cfg_dns2"]         = g_cfg.dns2;
+  doc["ap_active"]        = g_apActive;
+  doc["ap_ip"]            = g_apActive ? WiFi.softAPIP().toString() : "Off (STA Stable)";
+  doc["ws_connected"]     = g_wsConnected;
+  doc["ws_secure"]        = g_wsIsSecure;
+  doc["ws_url"]           = g_cfg.serverWsUrl;
+  doc["http_base"]        = g_cfg.serverHttpBase;
+  doc["tls_insecure"]     = g_cfg.tlsInsecure;
+  doc["has_custom_ca"]    = (g_cfg.customCaPem.indexOf("BEGIN CERTIFICATE") >= 0);
+  doc["custom_ca_len"]    = g_cfg.customCaPem.length();
+  doc["builtin_ca_count"] = 5;
+  doc["last_ws_error"]    = g_lastWsError;
+  doc["ntp_synced"]       = isSystemTimeValid();
+  doc["ntp_server_1"]     = g_cfg.ntpServer1;
+  doc["ntp_server_2"]     = g_cfg.ntpServer2;
+  doc["ntp_tz"]           = g_cfg.ntpTz;
+  doc["time_utc"]         = getIsoTimestampUtc();
+  doc["time_local"]       = getLocalTimeFormatted();
+  int effectiveRev = (g_state.detectedRev == 13 || g_state.detectedRev == 14) ? g_state.detectedRev : g_cfg.boardRev;
+  doc["board_rev"]        = effectiveRev;
+  doc["board_revision"]   = (effectiveRev == 14) ? "v1.4" : "v1.3";
+  doc["uptime_s"]           = millis() / 1000;
+  doc["uptime_sec"]         = millis() / 1000;
+  doc["free_heap"]          = ESP.getFreeHeap();
+  doc["min_free_heap"]      = ESP.getMinFreeHeap();
+  doc["max_alloc_heap"]     = ESP.getMaxAllocHeap();
+  doc["psram_size"]         = ESP.getPsramSize();
+  doc["boot_http_ready_ms"] = g_bootHttpReadyMs;
+  doc["boot_ntp_sync_ms"]   = g_bootNtpSyncMs;
+  doc["boot_ws_ready_ms"]   = g_bootWsReadyMs;
+  doc["last_ws_connect_ms"] = g_lastWsConnectMs;
+  doc["last_ws_dns_ms"]     = g_lastWsDnsMs;
+  doc["ws_connect_count"]   = g_wsConnectCount;
+  doc["last_heartbeat_ms"]  = g_lastHeartbeatDurMs;
+  doc["loop_last_ms"]       = g_lastLoopMs;
+  doc["loop_max_ms"]        = g_loopMaxMs;
+  doc["boot_reason"]        = g_bootResetReason;
+  doc["at_fail_streak"]     = g_atFailStreak;
+  doc["hard_resets"]        = g_totalHardResets;
+  doc["cell_resets"]        = g_totalCellResets;
+  doc["last_wdt_event"]     = g_lastWatchdogEvent;
+}
+
+static void sendCmdAckToServer(JsonDocument& ack) {
+  String out;
+  serializeJson(ack, out);
+  if (g_wsConnected) {
+    wsSendText(out);
+  } else if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
+    httpPostJson(buildHttpEndpoint("/api/esp32/events"), out);
+  }
+}
+
+static void sendHeartbeatTelemetry() {
+  unsigned long hbStart = millis();
+  refreshModemTelemetry();
+  g_lastHeartbeatDurMs = (uint32_t)(millis() - hbStart);
+  JsonDocument doc;
+  populateStatusJson(doc, "hello");
+  String json;
+  serializeJson(doc, json);
+
+  if (g_wsConnected) {
+    wsSendText(json);
+  } else if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
+    httpPostJson(buildHttpEndpoint("/api/esp32/heartbeat"), json);
+  }
+}
+
+static bool reportInboundSmsToServer(const String& sender, const String& text) {
+  JsonDocument doc;
+  doc["type"]      = "sms_received";
+  doc["node_id"]   = g_cfg.nodeId;
+  doc["imsi"]      = g_state.imsi;
+  doc["sender"]    = sender;
+  doc["text"]      = text;
+  doc["timestamp"] = getIsoTimestampUtc();
+
+  String json;
+  serializeJson(doc, json);
+
+  if (g_wsConnected && wsSendText(json)) {
+    return true;
+  }
+  if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
+    int code = httpPostJson(buildHttpEndpoint("/api/esp32/events"), json);
+    return (code >= 200 && code < 300);
+  }
+  return false;
+}
+
+static void reportIncomingCallToServer(const String& caller) {
+  JsonDocument doc;
+  doc["type"]      = "call_ring";
+  doc["node_id"]   = g_cfg.nodeId;
+  doc["imsi"]      = g_state.imsi;
+  doc["caller"]    = caller;
+  doc["action"]    = "hangup";
+  doc["timestamp"] = getIsoTimestampUtc();
+
+  String json;
+  serializeJson(doc, json);
+
+  if (g_wsConnected) {
+    wsSendText(json);
+  } else if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
+    httpPostJson(buildHttpEndpoint("/api/esp32/events"), json);
+  }
+}
+
+static void handleServerMessage(const String& payload) {
+  g_lastWsRxMs = millis();
+  JsonDocument doc;
+  if (deserializeJson(doc, payload)) return;
+
+  String type = doc["type"] | "";
+  String cmdId = doc["cmd_id"] | "";
+
+  if (type == "ping") {
+    JsonDocument pong;
+    pong["type"]     = cmdId.length() ? "cmd_result" : "pong";
+    if (cmdId.length()) pong["cmd_id"] = cmdId;
+    pong["ok"]       = true;
+    pong["time_utc"] = getIsoTimestampUtc();
+    sendCmdAckToServer(pong);
+    return;
+  }
+
+  if (type == "send_sms") {
+    String recipient = doc["destination"] | (doc["recipient"] | "");
+    String text = doc["text"] | "";
+    String err;
+    uint8_t usedRef = g_multipartRef;
+    JsonDocument ack;
+    ack["type"]    = "cmd_result";
+    ack["cmd_id"]  = cmdId;
+    ack["udh_ref"] = usedRef;
+    JsonArray tpmrs = ack["tpmrs"].to<JsonArray>();
+    bool ok = sendSmsPdu(recipient, text, err, &tpmrs);
+    if (ok) {
+      logEvent("SMS", "Outbound SMS to %s sent OK", recipient.c_str());
+    } else {
+      logEvent("SMS", "Outbound SMS to %s failed: %s", recipient.c_str(), err.c_str());
+    }
+    ack["ok"] = ok;
+    if (!ok) ack["error"] = err;
+    sendCmdAckToServer(ack);
+    return;
+  }
+
+  if (type == "at") {
+    String cmd = doc["cmd"] | (doc["command"] | "ATI");
+    uint32_t timeoutMs = doc["timeout_ms"] | 4000;
+    String resp = sendAT(cmd, timeoutMs);
+    JsonDocument ack;
+    ack["type"]     = "cmd_result";
+    ack["cmd_id"]   = cmdId;
+    ack["ok"]       = (resp.length() > 0 && resp.indexOf("ERROR") < 0);
+    ack["response"] = resp;
+    sendCmdAckToServer(ack);
+    return;
+  }
+
+  if (type == "send_ussd" || type == "ussd") {
+    String code = doc["code"] | (doc["ussd"] | "*100#");
+    sendAT("AT+CSCS=\"GSM\"", 1000);
+    String resp = sendAT(String("AT+CUSD=1,\"") + code + "\",15", 10000, "+CUSD:");
+    sendAT("AT+CSCS=\"UCS2\"", 1000);
+
+    JsonDocument ack;
+    ack["type"]     = "cmd_result";
+    ack["cmd_id"]   = cmdId;
+    ack["ok"]       = (resp.indexOf("ERROR") < 0);
+    ack["response"] = resp;
+    sendCmdAckToServer(ack);
+    return;
+  }
+
+  if (type == "flush_sim") {
+    int beforeUsed = g_state.simUsed;
+    sendAT("AT+CMGD=1,4", 5000);
+    refreshModemTelemetry();
+    JsonDocument ack;
+    ack["type"]     = "cmd_result";
+    ack["cmd_id"]   = cmdId;
+    ack["ok"]       = true;
+    ack["deleted"]  = max(0, beforeUsed - g_state.simUsed);
+    ack["sim_used"] = g_state.simUsed;
+    ack["sim_size"] = g_state.simTotal;
+    sendCmdAckToServer(ack);
+    return;
+  }
+
+  if (type == "reset_modem" || type == "hard_reset" || type == "reinit") {
+    hardResetSim800("Remote Server Reset Command");
+    JsonDocument ack;
+    ack["type"]   = "cmd_result";
+    ack["cmd_id"] = cmdId;
+    ack["ok"]     = g_state.modemReady;
+    sendCmdAckToServer(ack);
+    sendHeartbeatTelemetry();
+    return;
+  }
+
+  if (type == "reboot_esp32") {
+    JsonDocument ack;
+    ack["type"]   = "cmd_result";
+    ack["cmd_id"] = cmdId;
+    ack["ok"]     = true;
+    sendCmdAckToServer(ack);
+    delay(300);
+    ESP.restart();
+    return;
+  }
+
+  if (type == "ota_update") {
+    String url = doc["url"] | "";
+    String err;
+    bool ok = performHttpUrlOta(url, err);
+    JsonDocument ack;
+    ack["type"]   = "cmd_result";
+    ack["cmd_id"] = cmdId;
+    ack["ok"]     = ok;
+    if (!ok) ack["error"] = err;
+    sendCmdAckToServer(ack);
+    if (ok) {
+      delay(400);
+      ESP.restart();
+    }
+    return;
+  }
+
+  if (type == "get_config") {
+    refreshModemTelemetry();
+    JsonDocument ack;
+    populateStatusJson(ack, "cmd_result");
+    ack["cmd_id"]        = cmdId;
+    ack["ok"]            = true;
+    ack["sim_pin"]       = g_cfg.simPin;
+    ack["custom_ca"]     = g_cfg.customCaPem;
+    ack["has_wifi_pass"] = (g_cfg.wifiPass.length() > 0);
+    ack["has_api_key"]   = (g_cfg.apiKey.length() > 0);
+    ack["has_ota_pass"]  = (g_cfg.otaPass.length() > 0);
+    sendCmdAckToServer(ack);
+    return;
+  }
+
+  if (type == "set_config") {
+    bool wifiChanged = false;
+    bool wsChanged   = false;
+    bool ntpChanged  = false;
+    bool dnsChanged  = false;
+
+    if (doc["wifi_ssid"].is<const char*>()) {
+      String v = doc["wifi_ssid"].as<String>();
+      v.trim();
+      if (v != g_cfg.wifiSsid) { g_cfg.wifiSsid = v; wifiChanged = true; }
+    }
+    if (doc["wifi_pass"].is<const char*>()) {
+      String v = doc["wifi_pass"].as<String>();
+      if (v.length() > 0 && v != g_cfg.wifiPass) { g_cfg.wifiPass = v; wifiChanged = true; }
+    }
+    if (doc["static_ip"].is<const char*>()) {
+      String v = doc["static_ip"].as<String>();
+      v.trim();
+      if (v != g_cfg.staticIp) { g_cfg.staticIp = v; wifiChanged = true; }
+    }
+    if (doc["gateway"].is<const char*>()) {
+      String v = doc["gateway"].as<String>();
+      v.trim();
+      if (v != g_cfg.gateway) { g_cfg.gateway = v; wifiChanged = true; }
+    }
+    if (doc["subnet"].is<const char*>()) {
+      String v = doc["subnet"].as<String>();
+      v.trim();
+      if (v != g_cfg.subnet) { g_cfg.subnet = v; wifiChanged = true; }
+    }
+    if (doc["dns1"].is<const char*>()) {
+      String v = doc["dns1"].as<String>();
+      v.trim();
+      if (v != g_cfg.dns1) { g_cfg.dns1 = v; dnsChanged = true; }
+    }
+    if (doc["dns2"].is<const char*>()) {
+      String v = doc["dns2"].as<String>();
+      v.trim();
+      if (v != g_cfg.dns2) { g_cfg.dns2 = v; dnsChanged = true; }
+    }
+    if (doc["ws_url"].is<const char*>()) {
+      String v = doc["ws_url"].as<String>();
+      v.trim();
+      if (v.length() > 0 && v != g_cfg.serverWsUrl) { g_cfg.serverWsUrl = v; wsChanged = true; }
+    }
+    if (doc["http_base"].is<const char*>()) {
+      String v = doc["http_base"].as<String>();
+      v.trim();
+      if (v.length() > 0) g_cfg.serverHttpBase = v;
+    }
+    if (doc["node_id"].is<const char*>()) {
+      String v = doc["node_id"].as<String>();
+      v.trim();
+      if (v.length() > 0 && v != g_cfg.nodeId) {
+        g_cfg.nodeId = v;
+        wsChanged = true;
+      }
+    }
+    if (doc["sim_pin"].is<const char*>()) {
+      g_cfg.simPin = doc["sim_pin"].as<String>();
+      g_cfg.simPin.trim();
+    }
+    if (doc["ntp_server_1"].is<const char*>()) {
+      String v = doc["ntp_server_1"].as<String>();
+      v.trim();
+      if (v.length() > 0 && v != g_cfg.ntpServer1) { g_cfg.ntpServer1 = v; ntpChanged = true; }
+    }
+    if (doc["ntp_server_2"].is<const char*>()) {
+      String v = doc["ntp_server_2"].as<String>();
+      v.trim();
+      if (v.length() > 0 && v != g_cfg.ntpServer2) { g_cfg.ntpServer2 = v; ntpChanged = true; }
+    }
+    if (doc["ntp_tz"].is<const char*>()) {
+      String v = doc["ntp_tz"].as<String>();
+      v.trim();
+      if (v.length() > 0 && v != g_cfg.ntpTz) { g_cfg.ntpTz = v; ntpChanged = true; }
+    }
+    if (doc["tls_insecure"].is<bool>()) {
+      bool v = doc["tls_insecure"].as<bool>();
+      if (v != g_cfg.tlsInsecure) { g_cfg.tlsInsecure = v; wsChanged = true; }
+    }
+    if (doc["custom_ca"].is<const char*>()) {
+      String v = doc["custom_ca"].as<String>();
+      v.trim();
+      if (v != g_cfg.customCaPem) { g_cfg.customCaPem = v; wsChanged = true; }
+    }
+    if (doc["api_key"].is<const char*>()) {
+      String v = doc["api_key"].as<String>();
+      if (v.length() > 0 && v != g_cfg.apiKey) { g_cfg.apiKey = v; wsChanged = true; }
+    }
+    if (doc["ota_pass"].is<const char*>()) {
+      String v = doc["ota_pass"].as<String>();
+      if (v.length() > 0) g_cfg.otaPass = v;
+    }
+    if (doc["board_rev"].is<int>()) {
+      int rev = doc["board_rev"].as<int>();
+      if (rev == 13 || rev == 14) g_cfg.boardRev = rev;
+    }
+
+    saveRuntimeConfig();
+    if (dnsChanged) {
+      applyCustomDnsServers();
+    }
+    if (ntpChanged) {
+      configureNtpTime();
+    }
+    logEvent("CFG", "Remote config saved via Server WS (wifi=%s, dns1=%s, ntp1=%s, tz=%s)",
+             g_cfg.wifiSsid.c_str(), g_cfg.dns1.c_str(), g_cfg.ntpServer1.c_str(), g_cfg.ntpTz.c_str());
+
+    JsonDocument ack;
+    populateStatusJson(ack, "cmd_result");
+    ack["cmd_id"]  = cmdId;
+    ack["ok"]      = true;
+    ack["message"] = "Configuration saved to ESP32 NVS and applied!";
+    sendCmdAckToServer(ack);
+
+    if (wifiChanged && g_cfg.wifiSsid.length() > 0) {
+      delay(150);
+      wsStopClient();
+      applyWifiStationConfig();
+      WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
+      unsigned long start = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - start < 8000) {
+        feedWatchdog();
+        delay(200);
+      }
+      if (WiFi.status() == WL_CONNECTED) {
+        applyCustomDnsServers();
+        configureNtpTime();
+      }
+    } else if (wsChanged) {
+      delay(150);
+      wsStopClient();
+    } else {
+      sendHeartbeatTelemetry();
+    }
+    return;
+  }
+
+  if (type == "wifi_scan") {
+    feedWatchdog();
+    int n = WiFi.scanNetworks(false, false);
+    feedWatchdog();
+    JsonDocument ack;
+    ack["type"]   = "cmd_result";
+    ack["cmd_id"] = cmdId;
+    ack["ok"]     = true;
+    JsonArray arr = ack["networks"].to<JsonArray>();
+    for (int i = 0; i < n && i < 20; i++) {
+      JsonObject o = arr.add<JsonObject>();
+      o["ssid"] = WiFi.SSID(i);
+      o["rssi"] = WiFi.RSSI(i);
+    }
+    WiFi.scanDelete();
+    sendCmdAckToServer(ack);
+    return;
+  }
+
+  if (type == "diag" || type == "full_diag" || type == "server_diag" ||
+      type == "net_ping" || type == "traceroute" || type == "ntp_probe" ||
+      type == "view_logs" || type == "clear_logs" || type == "poll_sms" ||
+      type == "sync_ntp" || type == "pulse_pwkey") {
+    String action = (type == "diag") ? (doc["action"] | "full_diag") : type;
+    if (action == "net_ping") action = "ping";
+    String target = doc["target"] | "";
+    JsonDocument ack;
+    ack["type"]   = "cmd_result";
+    ack["cmd_id"] = cmdId;
+    ack["ok"]     = true;
+    ack["action"] = action;
+
+    if (action == "full_diag") {
+      ack["report"] = buildFullSimDiagnosticReport();
+    } else if (action == "server_diag") {
+      ack["report"] = runServerConnectionDiag();
+    } else if (action == "ping") {
+      int count = doc["count"] | 4;
+      ack["report"] = runIcmpPingReport(target, count);
+    } else if (action == "traceroute") {
+      int maxHops = doc["max_hops"] | 15;
+      ack["report"] = runTracerouteReport(target, maxHops);
+    } else if (action == "ntp_probe") {
+      String ntpHost = target.length() ? target : g_cfg.ntpServer1;
+      String ntpRep1, ntpRep2;
+      bool ok1 = probeUdpNtpServer(ntpHost, ntpRep1);
+      bool ok2 = false;
+      if (target.isEmpty() && g_cfg.ntpServer2.length() > 0) {
+        ok2 = probeUdpNtpServer(g_cfg.ntpServer2, ntpRep2);
+      }
+      String rep = "=== DNS & NTP (UDP/123) CONNECTIVITY PROBE ===\n";
+      rep += "DNS Server 1  : " + WiFi.dnsIP(0).toString() + (g_cfg.dns1.length() ? " (Custom)" : " (DHCP)") + "\n";
+      rep += "DNS Server 2  : " + WiFi.dnsIP(1).toString() + (g_cfg.dns2.length() ? " (Custom)" : " (DHCP)") + "\n";
+      rep += "Primary Probe : " + ntpRep1 + "\n";
+      if (ntpRep2.length()) {
+        rep += "Backup Probe  : " + ntpRep2 + "\n";
+      }
+      rep += "System Clock  : " + getLocalTimeFormatted() + " (UTC: " + getIsoTimestampUtc() + ")\n";
+      ack["ok"] = (ok1 || ok2);
+      ack["report"] = rep;
+    } else if (action == "view_logs") {
+      ack["report"] = formatDebugLogsReport();
+    } else if (action == "clear_logs") {
+      g_logHead = 0;
+      g_logCount = 0;
+      logEvent("LOG", "Event log buffer cleared via Server Web UI");
+      ack["report"] = formatDebugLogsReport();
+    } else if (action == "poll_sms") {
+      pollSimSmsMessages();
+      refreshModemTelemetry();
+      ack["report"] = "Polled SIM SMS storage. Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+    } else if (action == "sync_ntp") {
+      configureNtpTime(true);
+      ack["report"] = "NTP Sync Result: " + getLocalTimeFormatted() + "\nUTC: " + getIsoTimestampUtc();
+    } else if (action == "pulse_pwkey") {
+      pulseSim800Pwkey();
+      refreshModemTelemetry();
+      ack["report"] = "PWKEY pulsed (1.2s). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+    } else {
+      ack["ok"] = false;
+      ack["error"] = "Unknown diag action: " + action;
+    }
+    sendCmdAckToServer(ack);
+    sendHeartbeatTelemetry();
+    return;
+  }
+}
+
+static void wsPollIncoming() {
+  if (!g_wsConnected || !g_wsStream) return;
+  if (!wsIsUnderlyingConnected()) {
+    logEvent("WSS", "Underlying socket closed by peer/network");
+    wsStopClient();
+    return;
+  }
+  // Layer 4 Watchdog: detect half-open TCP/TLS socket
+  if (millis() - g_lastWsRxMs > WS_STALE_TIMEOUT_MS) {
+    logEvent("WDT", "Server WebSocket stale (>65s silent), reconnecting...");
+    wsStopClient();
+    return;
+  }
+
+  while (g_wsStream->available() >= 2) {
+    feedWatchdog();
+    uint8_t b0 = g_wsStream->read();
+    uint8_t b1 = g_wsStream->read();
+    uint8_t opcode = b0 & 0x0F;
+    bool masked = (b1 & 0x80) != 0;
+    size_t len = b1 & 0x7F;
+    if (len == 126) {
+      uint8_t ext[2];
+      g_wsStream->readBytes(ext, 2);
+      len = ((size_t)ext[0] << 8) | ext[1];
+    } else if (len == 127) {
+      wsStopClient();
+      return;
+    }
+    uint8_t mask[4] = {0};
+    if (masked) g_wsStream->readBytes(mask, 4);
+
+    String payload;
+    payload.reserve(len + 1);
+    for (size_t i = 0; i < len; i++) {
+      unsigned long waitStart = millis();
+      while (!g_wsStream->available() && millis() - waitStart < 1000) delay(1);
+      if (!g_wsStream->available()) break;
+      uint8_t c = g_wsStream->read();
+      if (masked) c ^= mask[i & 3];
+      payload += (char)c;
+    }
+
+    if (opcode == 0x8) {
+      logEvent("WSS", "Received WebSocket Close frame (0x8)");
+      wsStopClient();
+      return;
+    } else if (opcode == 0x9) {
+      wsSendFrame(0x8A, payload);
+      g_lastWsRxMs = millis();
+    } else if (opcode == 0xA) {
+      g_lastWsRxMs = millis();
+    } else if (opcode == 0x1) {
+      handleServerMessage(payload);
+    }
+  }
+}
+
+// ============================================================================
+// Poll SIM800 Unread / Stored SMS Messages (AT+CMGL=4)
+// ============================================================================
+void pollSimSmsMessages() {
+  if (!g_state.modemReady || g_state.cpinStatus != "READY") return;
+  String resp = sendAT("AT+CMGL=4", 5000);
+  int pos = 0;
+  while (true) {
+    int hdr = resp.indexOf("+CMGL:", pos);
+    if (hdr < 0) break;
+    int lineEnd = resp.indexOf('\n', hdr);
+    if (lineEnd < 0) break;
+
+    String headerLine = resp.substring(hdr + 6, lineEnd);
+    headerLine.trim();
+    int c1 = headerLine.indexOf(',');
+    int msgIndex = (c1 > 0) ? headerLine.substring(0, c1).toInt() : -1;
+
+    int pduStart = lineEnd + 1;
+    int pduEnd = resp.indexOf('\n', pduStart);
+    if (pduEnd < 0) pduEnd = resp.length();
+    String pduLine = resp.substring(pduStart, pduEnd);
+    pduLine.trim();
+
+    if (pduLine.length() > 16) {
+      String sender, text;
+      if (decodeDeliverPdu(pduLine, sender, text)) {
+        logEvent("SMS", "Inbound SMS idx=%d from=%s", msgIndex, sender.c_str());
+        if (reportInboundSmsToServer(sender, text) && msgIndex >= 0) {
+          sendAT(String("AT+CMGD=") + String(msgIndex), 2000);
+        }
+      }
+    }
+    pos = pduEnd + 1;
+  }
+}
+
+// ============================================================================
+// Network & Server Connection Troubleshooting Engine (Ping, Traceroute, DNS, NTP, TLS)
+// ============================================================================
+static uint16_t computeIcmpChecksum(const void* data, size_t len) {
+  const uint8_t* bytes = (const uint8_t*)data;
+  uint32_t sum = 0;
+  size_t i = 0;
+  while (i + 1 < len) {
+    sum += ((uint16_t)bytes[i] << 8) | bytes[i + 1];
+    i += 2;
+  }
+  if (i < len) {
+    sum += ((uint16_t)bytes[i] << 8);
+  }
+  while (sum >> 16) {
+    sum = (sum & 0xFFFF) + (sum >> 16);
+  }
+  return htons((uint16_t)(~sum));
+}
+
+static bool sendIcmpEchoProbe(IPAddress destIp, uint16_t ident, uint16_t seq, uint8_t ttl,
+                              uint32_t timeoutMs, IPAddress& outFromIp, uint8_t& outIcmpType,
+                              uint8_t& outReplyTtl, float& outRttMs) {
+  int sock = lwip_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+  if (sock < 0) {
+    return false;
+  }
+
+  int ttlVal = (int)ttl;
+  lwip_setsockopt(sock, IPPROTO_IP, IP_TTL, &ttlVal, sizeof(ttlVal));
+
+  struct timeval tv;
+  tv.tv_sec = 0;
+  tv.tv_usec = 150000; // 150ms poll steps so watchdog & web UI stay responsive
+  lwip_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  uint8_t pkt[40] = {0};
+  pkt[0] = 8; // ICMP_ECHO (Type 8)
+  pkt[1] = 0; // Code 0
+  pkt[2] = 0;
+  pkt[3] = 0;
+  pkt[4] = (uint8_t)(ident >> 8);
+  pkt[5] = (uint8_t)(ident & 0xFF);
+  pkt[6] = (uint8_t)(seq >> 8);
+  pkt[7] = (uint8_t)(seq & 0xFF);
+  for (int i = 8; i < (int)sizeof(pkt); i++) {
+    pkt[i] = (uint8_t)(0x30 + (i & 0x0F));
+  }
+  uint16_t csum = computeIcmpChecksum(pkt, sizeof(pkt));
+  memcpy(&pkt[2], &csum, 2);
+
+  struct sockaddr_in toAddr = {0};
+  toAddr.sin_family = AF_INET;
+  toAddr.sin_len = sizeof(toAddr);
+  toAddr.sin_addr.s_addr = (uint32_t)destIp;
+
+  uint32_t t0 = micros();
+  int sent = lwip_sendto(sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&toAddr, sizeof(toAddr));
+  if (sent < 0) {
+    lwip_close(sock);
+    return false;
+  }
+
+  unsigned long startMs = millis();
+  uint8_t rxBuf[160];
+  while (millis() - startMs < timeoutMs) {
+    feedWatchdog();
+    struct sockaddr_in fromAddr = {0};
+    socklen_t fromLen = sizeof(fromAddr);
+    int n = lwip_recvfrom(sock, rxBuf, sizeof(rxBuf), 0, (struct sockaddr*)&fromAddr, &fromLen);
+    if (n >= 28) {
+      int ipHdrLen = (rxBuf[0] & 0x0F) * 4;
+      if (n >= ipHdrLen + 8) {
+        uint8_t icmpType = rxBuf[ipHdrLen];
+        if (icmpType == 0) { // ICMP_ER (Echo Reply)
+          uint16_t rId  = ((uint16_t)rxBuf[ipHdrLen + 4] << 8) | rxBuf[ipHdrLen + 5];
+          uint16_t rSeq = ((uint16_t)rxBuf[ipHdrLen + 6] << 8) | rxBuf[ipHdrLen + 7];
+          if (rId == ident && rSeq == seq) {
+            outRttMs = (micros() - t0) / 1000.0f;
+            outFromIp = IPAddress((uint32_t)fromAddr.sin_addr.s_addr);
+            outIcmpType = 0;
+            outReplyTtl = rxBuf[8];
+            lwip_close(sock);
+            return true;
+          }
+        } else if (icmpType == 11 || icmpType == 3) { // Time Exceeded (11) or Dest Unreachable (3)
+          int innerIpOff = ipHdrLen + 8;
+          if (n >= innerIpOff + 28) {
+            int innerIpLen = (rxBuf[innerIpOff] & 0x0F) * 4;
+            int innerIcmpOff = innerIpOff + innerIpLen;
+            if (n >= innerIcmpOff + 8) {
+              uint16_t oId  = ((uint16_t)rxBuf[innerIcmpOff + 4] << 8) | rxBuf[innerIcmpOff + 5];
+              uint16_t oSeq = ((uint16_t)rxBuf[innerIcmpOff + 6] << 8) | rxBuf[innerIcmpOff + 7];
+              if (oId == ident && oSeq == seq) {
+                outRttMs = (micros() - t0) / 1000.0f;
+                outFromIp = IPAddress((uint32_t)fromAddr.sin_addr.s_addr);
+                outIcmpType = icmpType;
+                outReplyTtl = rxBuf[8];
+                lwip_close(sock);
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  lwip_close(sock);
+  return false;
+}
+
+static String extractDefaultTargetHost(uint16_t* outPort = nullptr) {
+  String host, path;
+  uint16_t port = 443;
+  bool isSec = true;
+  if (parseWsUrl(g_cfg.serverWsUrl, isSec, host, port, path) && host.length() > 0) {
+    if (outPort) *outPort = port;
+    return host;
+  }
+  return "1.1.1.1";
+}
+
+static String runIcmpPingReport(String target, int count) {
+  target.trim();
+  if (target.isEmpty()) target = extractDefaultTargetHost();
+  if (WiFi.status() != WL_CONNECTED) return "[ERROR] Wi-Fi STA is not connected.";
+
+  String rep;
+  rep.reserve(1024);
+  unsigned long dnsStart = millis();
+  IPAddress destIp;
+  if (!WiFi.hostByName(target.c_str(), destIp)) {
+    rep += "[DNS FAIL] Could not resolve '" + target + "' via DNS " + WiFi.dnsIP(0).toString() + "\n";
+    return rep;
+  }
+  unsigned long dnsMs = millis() - dnsStart;
+
+  rep += "PING " + target + " (" + destIp.toString() + "): 32(60) bytes of data (DNS lookup: " + String(dnsMs) + " ms)\n";
+  uint16_t ident = (uint16_t)(esp_random() & 0xFFFF);
+  int tx = 0, rx = 0;
+  float minRtt = 99999.0f, maxRtt = 0.0f, sumRtt = 0.0f;
+
+  for (int seq = 1; seq <= count; seq++) {
+    tx++;
+    IPAddress fromIp;
+    uint8_t icmpType = 255, replyTtl = 0;
+    float rtt = 0.0f;
+    bool ok = sendIcmpEchoProbe(destIp, ident, (uint16_t)seq, 64, 1200, fromIp, icmpType, replyTtl, rtt);
+    if (ok && icmpType == 0) {
+      rx++;
+      if (rtt < minRtt) minRtt = rtt;
+      if (rtt > maxRtt) maxRtt = rtt;
+      sumRtt += rtt;
+      char line[128];
+      snprintf(line, sizeof(line), "40 bytes from %s: icmp_seq=%d ttl=%u time=%.2f ms\n",
+               fromIp.toString().c_str(), seq, replyTtl, rtt);
+      rep += line;
+    } else if (ok) {
+      char line[128];
+      snprintf(line, sizeof(line), "From %s: icmp_seq=%d ICMP type=%u (%.2f ms)\n",
+               fromIp.toString().c_str(), seq, icmpType, rtt);
+      rep += line;
+    } else {
+      rep += "Request timeout for icmp_seq " + String(seq) + "\n";
+    }
+    if (seq < count) {
+      for (int d = 0; d < 4; d++) { feedWatchdog(); delay(50); }
+    }
+  }
+
+  int lossPct = (tx > 0) ? ((tx - rx) * 100 / tx) : 100;
+  rep += "\n--- " + target + " ping statistics ---\n";
+  rep += String(tx) + " packets transmitted, " + String(rx) + " received, " + String(lossPct) + "% packet loss\n";
+  if (rx > 0) {
+    char statLine[128];
+    snprintf(statLine, sizeof(statLine), "rtt min/avg/max = %.2f/%.2f/%.2f ms\n", minRtt, sumRtt / rx, maxRtt);
+    rep += statLine;
+  } else {
+    // Also test TCP port 443 fallback in case firewall blocks ICMP but allows HTTPS
+    WiFiClient tcpProbe;
+    unsigned long t0 = millis();
+    if (tcpProbe.connect(destIp, 443, 2000)) {
+      unsigned long tcpMs = millis() - t0;
+      tcpProbe.stop();
+      rep += "[NOTE] ICMP Echo timed out (likely filtered by firewall), but TCP Port 443 IS REACHABLE (" + String(tcpMs) + " ms)!\n";
+    }
+  }
+  logEvent("PING", "%s (%s): %d/%d received", target.c_str(), destIp.toString().c_str(), rx, tx);
+  return rep;
+}
+
+static String runTracerouteReport(String target, int maxHops) {
+  target.trim();
+  if (target.isEmpty()) target = extractDefaultTargetHost();
+  if (WiFi.status() != WL_CONNECTED) return "[ERROR] Wi-Fi STA is not connected.";
+
+  String rep;
+  rep.reserve(1400);
+  unsigned long dnsStart = millis();
+  IPAddress destIp;
+  if (!WiFi.hostByName(target.c_str(), destIp)) {
+    return "[DNS FAIL] Could not resolve '" + target + "' via DNS " + WiFi.dnsIP(0).toString() + "\n";
+  }
+  unsigned long dnsMs = millis() - dnsStart;
+
+  rep += "traceroute to " + target + " (" + destIp.toString() + "), " + String(maxHops) + " hops max, 40 byte ICMP packets (DNS: " + String(dnsMs) + " ms)\n";
+  uint16_t ident = (uint16_t)((esp_random() & 0x7FFF) | 0x1000);
+
+  for (int ttl = 1; ttl <= maxHops; ttl++) {
+    feedWatchdog();
+
+    IPAddress hopIp;
+    uint8_t icmpType = 255, replyTtl = 0;
+    float rtt1 = 0.0f, rtt2 = 0.0f;
+    bool ok1 = sendIcmpEchoProbe(destIp, ident, (uint16_t)(ttl * 2 - 1), (uint8_t)ttl, 850, hopIp, icmpType, replyTtl, rtt1);
+    IPAddress hopIp2;
+    uint8_t icmpType2 = 255, replyTtl2 = 0;
+    bool ok2 = false;
+    if (ok1) {
+      ok2 = sendIcmpEchoProbe(destIp, ident, (uint16_t)(ttl * 2), (uint8_t)ttl, 850, hopIp2, icmpType2, replyTtl2, rtt2);
+    }
+
+    char line[160];
+    if (ok1) {
+      if (ok2) {
+        snprintf(line, sizeof(line), "%2d  %-16s  %6.2f ms  %6.2f ms%s\n",
+                 ttl, hopIp.toString().c_str(), rtt1, rtt2,
+                 (icmpType == 0 || hopIp == destIp) ? "  [DESTINATION REACHED]" : "");
+      } else {
+        snprintf(line, sizeof(line), "%2d  %-16s  %6.2f ms  *%s\n",
+                 ttl, hopIp.toString().c_str(), rtt1,
+                 (icmpType == 0 || hopIp == destIp) ? "  [DESTINATION REACHED]" : "");
+      }
+      rep += line;
+      if (icmpType == 0 || hopIp == destIp) {
+        break;
+      }
+    } else {
+      snprintf(line, sizeof(line), "%2d  *                 *          (Request timed out / ICMP filtered)\n", ttl);
+      rep += line;
+    }
+  }
+  logEvent("TRACE", "Completed traceroute to %s (%s)", target.c_str(), destIp.toString().c_str());
+  return rep;
+}
+
+static bool probeUdpNtpServer(const String& ntpHost, String& outReport) {
+  unsigned long dnsStart = millis();
+  IPAddress ntpIp;
+  if (!WiFi.hostByName(ntpHost.c_str(), ntpIp)) {
+    outReport = "[FAIL] DNS lookup failed for NTP server '" + ntpHost + "'";
+    return false;
+  }
+  unsigned long dnsMs = millis() - dnsStart;
+
+  WiFiUDP udp;
+  if (!udp.begin(0)) {
+    outReport = "[FAIL] Could not open local UDP socket";
+    return false;
+  }
+
+  uint8_t pkt[48] = {0};
+  pkt[0] = 0b00100011; // LI=0, VN=4, Mode=3 (Client)
+
+  unsigned long t0 = millis();
+  udp.beginPacket(ntpIp, 123);
+  udp.write(pkt, sizeof(pkt));
+  udp.endPacket();
+
+  bool gotReply = false;
+  unsigned long rttMs = 0;
+  while (millis() - t0 < 1500) {
+    feedWatchdog();
+    int pktSize = udp.parsePacket();
+    if (pktSize >= 48) {
+      rttMs = millis() - t0;
+      udp.read(pkt, 48);
+      gotReply = true;
+      break;
+    }
+    delay(15);
+  }
+  udp.stop();
+
+  if (!gotReply) {
+    outReport = "[FAIL] No UDP/123 response from " + ntpHost + " (" + ntpIp.toString() + ", DNS " + String(dnsMs) +
+                " ms) after 1500 ms -> UDP Port 123 is likely blocked by MikroTik/firewall!";
+    return false;
+  }
+
+  uint8_t stratum = pkt[1];
+  uint32_t secs1900 = ((uint32_t)pkt[40] << 24) | ((uint32_t)pkt[41] << 16) |
+                      ((uint32_t)pkt[42] << 8)  | (uint32_t)pkt[43];
+  uint32_t unixEpoch = (secs1900 > 2208988800UL) ? (secs1900 - 2208988800UL) : 0;
+
+  if (!isSystemTimeValid() && unixEpoch > 1700000000UL) {
+    struct timeval tv = { .tv_sec = (time_t)unixEpoch, .tv_usec = 0 };
+    settimeofday(&tv, nullptr);
+    g_ntpSynced = true;
+  }
+
+  time_t ep = (time_t)unixEpoch;
+  struct tm tmUtc;
+  gmtime_r(&ep, &tmUtc);
+  char timeBuf[32];
+  strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S UTC", &tmUtc);
+
+  outReport = "[PASS] UDP/123 reply from " + ntpHost + " (" + ntpIp.toString() + ") in " + String(rttMs) +
+              " ms (DNS " + String(dnsMs) + " ms, Stratum " + String(stratum) + ", NTP Time: " + String(timeBuf) + ")";
+  return true;
+}
+
+static String runServerConnectionDiag() {
+  String rep;
+  rep.reserve(2600);
+  rep += "=== 8-STEP SERVER & NETWORK CONNECTION TROUBLESHOOTER ===\n";
+  rep += "Time (Local)  : " + getLocalTimeFormatted() + "\n";
+  rep += "Node ID       : " + g_cfg.nodeId + " (FW " + String(FIRMWARE_VERSION) + ")\n\n";
+
+  // Step 1: Wi-Fi & IP Stack
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  rep += "1. Wi-Fi & IP Stack : " + String(wifiOk ? "[PASS]" : "[FAIL]") + "\n";
+  if (!wifiOk) {
+    rep += "   -> Wi-Fi STA is not connected to '" + g_cfg.wifiSsid + "'.\n";
+    return rep;
+  }
+  IPAddress gwIp = WiFi.gatewayIP();
+  IPAddress dns1 = WiFi.dnsIP(0);
+  IPAddress dns2 = WiFi.dnsIP(1);
+  rep += "   - SSID / RSSI    : " + g_cfg.wifiSsid + " (" + String(WiFi.RSSI()) + " dBm, Ch " + String(WiFi.channel()) + ")\n";
+  rep += "   - Local IP / Mask: " + WiFi.localIP().toString() + " / " + WiFi.subnetMask().toString() + "\n";
+  rep += "   - Gateway IP     : " + gwIp.toString() + "\n";
+  rep += "   - DNS Servers    : Primary=" + dns1.toString() + ", Secondary=" + dns2.toString() + "\n\n";
+
+  // Step 2: Gateway Ping
+  IPAddress fromIp;
+  uint8_t icmpType = 255, replyTtl = 0;
+  float gwRtt = 0.0f;
+  bool gwPingOk = sendIcmpEchoProbe(gwIp, 0x4201, 1, 64, 1000, fromIp, icmpType, replyTtl, gwRtt);
+  rep += "2. Gateway Ping (" + gwIp.toString() + ") : ";
+  if (gwPingOk && icmpType == 0) {
+    rep += "[PASS] RTT = " + String(gwRtt, 2) + " ms (TTL=" + String(replyTtl) + ")\n\n";
+  } else {
+    rep += "[WARN] No ICMP Echo reply from gateway (ICMP may be disabled on router)\n\n";
+  }
+
+  // Step 3: Parse Server URL & DNS Resolution
+  String wsHost, wsPath;
+  uint16_t wsPort = 443;
+  bool wsSecure = true;
+  bool urlOk = parseWsUrl(g_cfg.serverWsUrl, wsSecure, wsHost, wsPort, wsPath);
+  rep += "3. Server DNS Lookup (" + wsHost + ") : ";
+  if (!urlOk) {
+    rep += "[FAIL] Invalid Server WebSocket URL: " + g_cfg.serverWsUrl + "\n";
+    return rep;
+  }
+  unsigned long dnsStart = millis();
+  IPAddress srvIp;
+  bool dnsOk = WiFi.hostByName(wsHost.c_str(), srvIp);
+  unsigned long dnsMs = millis() - dnsStart;
+  if (!dnsOk) {
+    rep += "[FAIL] DNS resolution failed via " + dns1.toString() + " (" + String(dnsMs) + " ms)\n";
+    rep += "   -> Hint: Check if UDP/TCP Port 53 to " + dns1.toString() + " is allowed on MikroTik, or use Server IP in URL.\n";
+    return rep;
+  }
+  rep += "[PASS] Resolved " + wsHost + " -> " + srvIp.toString() + " in " + String(dnsMs) + " ms\n\n";
+
+  // Step 4: Server ICMP Ping
+  float srvPingRtt = 0.0f;
+  bool srvPingOk = sendIcmpEchoProbe(srvIp, 0x4202, 1, 64, 1200, fromIp, icmpType, replyTtl, srvPingRtt);
+  rep += "4. Server ICMP Ping (" + srvIp.toString() + ") : ";
+  if (srvPingOk && icmpType == 0) {
+    rep += "[PASS] RTT = " + String(srvPingRtt, 2) + " ms (TTL=" + String(replyTtl) + ")\n\n";
+  } else {
+    rep += "[INFO] No ICMP Echo reply (ICMP may be blocked on MikroTik; testing TCP next...)\n\n";
+  }
+
+  // Step 5: TCP Port Reachability
+  rep += "5. TCP Port Reachability (" + srvIp.toString() + ":" + String(wsPort) + ") : ";
+  WiFiClient tcpTest;
+  unsigned long tcpStart = millis();
+  bool tcpOk = tcpTest.connect(srvIp, wsPort, 3000);
+  unsigned long tcpMs = millis() - tcpStart;
+  tcpTest.stop();
+  if (!tcpOk) {
+    rep += "[FAIL] TCP connection timed out / refused (" + String(tcpMs) + " ms)\n";
+    rep += "   -> Hint: Verify MikroTik firewall allows TCP port " + String(wsPort) + " from " + WiFi.localIP().toString() + " to " + srvIp.toString() + "\n";
+    return rep;
+  }
+  rep += "[PASS] 3-way TCP handshake succeeded in " + String(tcpMs) + " ms\n\n";
+
+  // Step 6: TLS Handshake & Certificate Inspection
+  if (wsSecure) {
+    rep += "6. TLS / X.509 Certificate Verification :\n";
+    rep += "   - Configured Mode : " + String(g_cfg.tlsInsecure ? "Allow Self-Signed / Insecure" : "Strict CA Verify") + "\n";
+    rep += "   - CA Store Loaded : 5 Built-in Root CAs (ISRG X1/X2/YE, GTS R1, DigiCert G2) + " +
+           String(g_cfg.customCaPem.length() > 32 ? ("Custom CA (" + String(g_cfg.customCaPem.length()) + " B)") : "No Custom CA") + "\n";
+
+    // Test 6A: Strict CA Verification Probe
+    {
+      WiFiClientSecure strictClient;
+      if (g_activeCaPemBundle.isEmpty()) rebuildActiveCaBundle();
+      strictClient.setCACert(g_activeCaPemBundle.c_str());
+      strictClient.setTimeout(4);
+      unsigned long tlsStart = millis();
+      bool strictOk = strictClient.connect(wsHost.c_str(), wsPort, 4000);
+      unsigned long tlsMs = millis() - tlsStart;
+      if (strictOk) {
+        rep += "   - Strict CA Check : [PASS] Verified chain & hostname '" + wsHost + "' in " + String(tlsMs) + " ms!\n";
+      } else {
+        char errBuf[140] = {0};
+        int errCode = strictClient.lastError(errBuf, sizeof(errBuf));
+        rep += "   - Strict CA Check : [FAIL] mbedTLS err " + String(errCode) + " (" + String(errBuf) + ")\n";
+        IPAddress dummyIp;
+        if (dummyIp.fromString(wsHost)) {
+          rep += "     -> Note: URL uses raw IP (" + wsHost + ") instead of domain (e.g. sms.example.com), so X.509 CN/SAN hostname check fails unless 'Allow Self-Signed/Any Cert' is used or domain is configured.\n";
+        } else if (!isSystemTimeValid()) {
+          rep += "     -> Note: System clock is not synced yet, so X.509 certificate expiration check cannot pass.\n";
+        }
+      }
+      strictClient.stop();
+    }
+
+    // Test 6B: Inspect Server Peer Certificate
+    {
+      WiFiClientSecure inspectClient;
+      inspectClient.setInsecure();
+      inspectClient.setTimeout(4);
+      if (inspectClient.connect(wsHost.c_str(), wsPort, 4000)) {
+        const mbedtls_x509_crt* peer = inspectClient.getPeerCertificate();
+        if (peer) {
+          char crtInfo[512] = {0};
+          int n = mbedtls_x509_crt_info(crtInfo, sizeof(crtInfo) - 1, "     ", peer);
+          if (n > 0) {
+            rep += "   - Peer Certificate Details:\n" + String(crtInfo);
+          }
+        }
+        uint8_t fp[32];
+        if (inspectClient.getFingerprintSHA256(fp)) {
+          String fpHex;
+          for (int i = 0; i < 32; i++) {
+            char b[4];
+            snprintf(b, sizeof(b), "%02X%s", fp[i], (i < 31 ? ":" : ""));
+            fpHex += b;
+          }
+          rep += "   - SHA256 Thumbprint: " + fpHex + "\n";
+        }
+        inspectClient.stop();
+      }
+    }
+    rep += "\n";
+  } else {
+    rep += "6. TLS Check : [SKIPPED] Plain ws:// configured\n\n";
+  }
+
+  // Step 7: WebSocket Session Status
+  rep += "7. Live WebSocket Session (" + g_cfg.serverWsUrl + ") :\n";
+  rep += "   - Status        : " + String(g_wsConnected ? "[PASS] CONNECTED" : "[WARN] DISCONNECTED") + "\n";
+  rep += "   - Last WS Event : " + g_lastWsError + "\n";
+  if (g_wsConnected) {
+    rep += "   - Last RX Frame : " + String((millis() - g_lastWsRxMs) / 1000UL) + "s ago (Watchdog threshold: 65s)\n";
+  }
+  rep += "\n";
+
+  // Step 8: NTP UDP/123 & Clock Sync Check
+  String ntpDetail;
+  probeUdpNtpServer(g_cfg.ntpServer1, ntpDetail);
+  rep += "8. NTP UDP/123 Probe (" + g_cfg.ntpServer1 + ") :\n";
+  rep += "   - " + ntpDetail + "\n";
+  rep += "   - System Clock  : " + String(isSystemTimeValid() ? "[PASS] Synced (" + getIsoTimestampUtc() + ")" : "[WARN] Unsynchronized") + "\n";
+  rep += "=========================================================\n";
+  logEvent("DIAG", "Ran 8-step Server Connection Troubleshooter");
+  return rep;
+}
+
+static String formatDebugLogsReport() {
+  String out;
+  out.reserve(2400);
+  out += "=== LIVE ESP32 EVENT & CONNECTION LOG (Last " + String(g_logCount) + " events) ===\n";
+  out += "Uptime: " + String(millis() / 1000UL) + "s | Free Heap: " + String(ESP.getFreeHeap() / 1024) + " KB | Last WS Status: " + g_lastWsError + "\n";
+  out += "-------------------------------------------------------------------------\n";
+  int startIdx = (g_logHead - g_logCount + LOG_RING_SIZE) % LOG_RING_SIZE;
+  for (int i = 0; i < g_logCount; i++) {
+    int idx = (startIdx + i) % LOG_RING_SIZE;
+    char line[340];
+    snprintf(line, sizeof(line), "#%03lu [%s] [%-5s] %s\n",
+             (unsigned long)g_logRing[idx].seq,
+             g_logRing[idx].timeStr.c_str(),
+             g_logRing[idx].tag.c_str(),
+             g_logRing[idx].msg.c_str());
+    out += line;
+  }
+  return out;
+}
+
+// ============================================================================
+// On-Device Web UI (Wi-Fi, WSS/HTTPS, CA Certs, Network Troubleshooter, NTP, OTA & SIM800)
+// ============================================================================
+#include "web_ui.h"
+
+static String buildFullSimDiagnosticReport() {
+  String rep;
+  rep.reserve(1600);
+  rep += "=== T-CALL RELAY SIM800 FULL DIAGNOSTIC REPORT ===\n";
+  rep += "Firmware Version : " + String(FIRMWARE_VERSION) + "\n";
+  rep += "System Time      : " + getLocalTimeFormatted() + "\n";
+  rep += "PMU Detected     : " + g_state.pmuType + "\n";
+
+  String rAt = sendAT("AT", 1000);
+  bool uartOk = (rAt.indexOf("OK") >= 0);
+  rep += String("1. UART Link     : ") + (uartOk ? "[PASS] SIM800 responded OK\n" : "[FAIL] No response on TX=27/RX=26\n");
+  if (!uartOk) {
+    rep += "   -> Hint: Check 5V/2A USB power cable or click 'Hard-Reset SIM800'.\n";
+    return rep;
+  }
+
+  String rAti = sendAT("ATI", 1200);
+  rep += "2. Modem Info    : " + extractSingleLineToken(rAti) + "\n";
+
+  readPMUBattery(false);
+  String rCbc = sendAT("AT+CBC", 1200);
+  rCbc.trim();
+  rep += "3. Supply & Battery:\n";
+  rep += "   - PMU / Power : " + g_state.pmuType + " | " + g_state.powerSource +
+         " | Battery: " + String(g_state.batteryPct) + "%";
+  if (g_state.batteryMv > 0) rep += " (" + String(g_state.batteryMv) + " mV)";
+  if (g_state.batteryMa != 0) rep += " [" + String(g_state.batteryMa) + " mA]";
+  if (g_state.vbusMv > 0) rep += " | VBUS: " + String(g_state.vbusMv) + " mV";
+  rep += "\n";
+  if (g_state.pmuType.startsWith("IP5306")) {
+    char regBuf[96];
+    snprintf(regBuf, sizeof(regBuf), "   - IP5306 Regs : CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X (UPS=%s)\n",
+             g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0, g_state.ip5306Read1, g_state.ip5306Read4,
+             ((g_state.ip5306Ctl0 & 0x02) && (g_state.ip5306Ctl1 & 0x04)) ? "ENABLED" : "CHECK");
+    rep += regBuf;
+  }
+  rep += "   - I2C Scan    : " + (g_state.i2cFound.length() ? g_state.i2cFound : "none") +
+         " | GPIO35 ADC: " + String(g_state.adcBatMv) + " mV" + (g_state.adcBatValid ? " (ACTIVE)\n" : " (unpopulated)\n");
+  rep += "   - SIM800 CBC  : " + rCbc + "\n";
+  int checkMv = (g_state.simVbatMv > 0) ? g_state.simVbatMv : g_state.batteryMv;
+  if (checkMv > 0 && checkMv < 3550) {
+    rep += "   -> [WARN] SIM800 VBAT below 3550mV! SIM800 may brown-out during 2A GSM TX bursts.\n";
+  }
+
+  String rCpin = sendAT("AT+CPIN?", 1500);
+  rCpin.trim();
+  rep += "4. SIM Card State: " + rCpin + "\n";
+  if (rCpin.indexOf("READY") < 0) {
+    rep += "   -> [FAIL] SIM is not READY. Check Nano-SIM orientation, clean contacts, or configure SIM PIN.\n";
+    return rep;
+  }
+
+  refreshModemTelemetry();
+  rep += "5. SIM Identifiers:\n";
+  rep += "   - IMSI  : " + (g_state.imsi.length() ? g_state.imsi : "(unreadable)") + "\n";
+  rep += "   - ICCID : " + (g_state.iccid.length() ? g_state.iccid : "(unreadable)") + "\n";
+  rep += "   - IMEI  : " + (g_state.imei.length() ? g_state.imei : "(unreadable)") + "\n";
+
+  rep += String("6. RF Signal     : CSQ=") + g_state.csq + " (" + g_state.dbm + " dBm) ";
+  if (g_state.csq == 99 || g_state.csq == 0) {
+    rep += "[FAIL - Check GSM IPEX antenna connection!]\n";
+  } else if (g_state.csq < 10) {
+    rep += "[WARN - Weak signal]\n";
+  } else {
+    rep += "[PASS - Good signal]\n";
+  }
+
+  rep += String("7. Registration  : CREG=") + g_state.cregRaw +
+         (g_state.cellRegistered ? " [PASS - Registered]\n" : " [WARN - Not registered on 2G tower]\n");
+  rep += "8. Operator      : " + (g_state.carrier.length() ? g_state.carrier : "(none)") + "\n";
+
+  String rCsca = sendAT("AT+CSCA?", 1500);
+  rCsca.trim();
+  rep += "9. SMS Center    : " + rCsca + "\n";
+  rep += "10. SIM Storage  : " + String(g_state.simUsed) + " / " + String(g_state.simTotal) + " slots used\n";
+  rep += "11. Modem Clock  : " + (g_state.modemClock.length() ? g_state.modemClock : "(none)") + "\n";
+  rep += "===================================================\n";
+  return rep;
+}
+
+static void setupWebServer() {
+  g_webServer.on("/", HTTP_GET, []() {
+    g_webServer.send_P(200, "text/html", INDEX_HTML);
+  });
+
+  g_webServer.on("/api/status", HTTP_GET, []() {
+    if (g_state.pmuI2cOk || g_state.adcBatValid) {
+      readPMUBattery(true);
+    }
+    JsonDocument doc;
+    populateStatusJson(doc, nullptr);
+    String out;
+    serializeJson(doc, out);
+    g_webServer.send(200, "application/json", out);
+  });
+
+  g_webServer.on("/api/ca", HTTP_GET, []() {
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["builtin_ca_count"] = 5;
+    doc["builtin_cas"] = "ISRG Root X1, ISRG Root X2, ISRG Root YE, GTS Root R1, DigiCert Global Root G2";
+    doc["has_custom_ca"] = (g_cfg.customCaPem.length() > 32);
+    doc["custom_ca"] = g_cfg.customCaPem;
+    doc["active_bundle_bytes"] = g_activeCaPemBundle.length();
+    String out;
+    serializeJson(doc, out);
+    g_webServer.send(200, "application/json", out);
+  });
+
+  g_webServer.on("/api/logs", HTTP_GET, []() {
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["log_count"] = g_logCount;
+    doc["last_ws_error"] = g_lastWsError;
+    doc["report"] = formatDebugLogsReport();
+    JsonArray entries = doc["entries"].to<JsonArray>();
+    int startIdx = (g_logHead - g_logCount + LOG_RING_SIZE) % LOG_RING_SIZE;
+    for (int i = 0; i < g_logCount; i++) {
+      int idx = (startIdx + i) % LOG_RING_SIZE;
+      JsonObject o = entries.add<JsonObject>();
+      o["seq"] = g_logRing[idx].seq;
+      o["time"] = g_logRing[idx].timeStr;
+      o["tag"] = g_logRing[idx].tag;
+      o["msg"] = g_logRing[idx].msg;
+    }
+    String out;
+    serializeJson(doc, out);
+    g_webServer.send(200, "application/json", out);
+  });
+
+  g_webServer.on("/api/wifi_scan", HTTP_GET, []() {
+    feedWatchdog();
+    int n = WiFi.scanNetworks(false, false);
+    feedWatchdog();
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (int i = 0; i < n && i < 20; i++) {
+      JsonObject o = arr.add<JsonObject>();
+      o["ssid"] = WiFi.SSID(i);
+      o["rssi"] = WiFi.RSSI(i);
+    }
+    WiFi.scanDelete();
+    String out;
+    serializeJson(doc, out);
+    g_webServer.send(200, "application/json", out);
+  });
+
+  g_webServer.on("/api/config", HTTP_POST, []() {
+    JsonDocument doc;
+    if (deserializeJson(doc, g_webServer.arg("plain"))) {
+      g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"Invalid JSON\"}");
+      return;
+    }
+    if (doc["wifi_ssid"].is<const char*>()) g_cfg.wifiSsid = doc["wifi_ssid"].as<String>();
+    String newPass = doc["wifi_pass"] | "";
+    if (newPass.length() > 0) g_cfg.wifiPass = newPass;
+
+    if (doc["static_ip"].is<const char*>())    g_cfg.staticIp       = doc["static_ip"].as<String>();
+    if (doc["gateway"].is<const char*>())      g_cfg.gateway        = doc["gateway"].as<String>();
+    if (doc["subnet"].is<const char*>())       g_cfg.subnet         = doc["subnet"].as<String>();
+    if (doc["dns1"].is<const char*>())         g_cfg.dns1           = doc["dns1"].as<String>();
+    if (doc["dns2"].is<const char*>())         g_cfg.dns2           = doc["dns2"].as<String>();
+    if (doc["ws_url"].is<const char*>())       g_cfg.serverWsUrl    = doc["ws_url"].as<String>();
+    if (doc["http_base"].is<const char*>())    g_cfg.serverHttpBase = doc["http_base"].as<String>();
+    if (doc["node_id"].is<const char*>())      g_cfg.nodeId         = doc["node_id"].as<String>();
+    if (doc["sim_pin"].is<const char*>())      g_cfg.simPin         = doc["sim_pin"].as<String>();
+    if (doc["ntp_server_1"].is<const char*>()) g_cfg.ntpServer1     = doc["ntp_server_1"].as<String>();
+    if (doc["ntp_server_2"].is<const char*>()) g_cfg.ntpServer2     = doc["ntp_server_2"].as<String>();
+    if (doc["ntp_tz"].is<const char*>())       g_cfg.ntpTz          = doc["ntp_tz"].as<String>();
+    if (doc["tls_insecure"].is<bool>())        g_cfg.tlsInsecure    = doc["tls_insecure"].as<bool>();
+    if (doc["custom_ca"].is<const char*>())    g_cfg.customCaPem    = doc["custom_ca"].as<String>();
+
+    String newKey = doc["api_key"] | "";
+    if (newKey.length() > 0) g_cfg.apiKey = newKey;
+    String newOta = doc["ota_pass"] | "";
+    if (newOta.length() > 0) g_cfg.otaPass = newOta;
+    if (doc["board_rev"].is<int>()) g_cfg.boardRev = doc["board_rev"].as<int>();
+
+    saveRuntimeConfig();
+    logEvent("CFG", "Saved config (ws=%s, tls_insecure=%d, custom_ca=%u B)",
+             g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0, (unsigned)g_cfg.customCaPem.length());
+
+    wsStopClient();
+    if (g_cfg.wifiSsid.length() > 0) {
+      applyWifiStationConfig();
+      WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
+    }
+    applyCustomDnsServers();
+    configureNtpTime();
+
+    g_webServer.send(200, "application/json",
+                     "{\"ok\":true,\"message\":\"Configuration saved to NVS! Reconnecting Wi-Fi, WSS & NTP...\"}");
+  });
+
+  // Web UI Direct .bin Multipart Upload OTA
+  g_webServer.on(
+    "/api/ota/upload", HTTP_POST,
+    []() {
+      bool ok = !Update.hasError() && g_otaUploadError.isEmpty();
+      String msg = ok ? "{\"ok\":true,\"message\":\"OTA Flash Complete! Rebooting...\"}"
+                      : ("{\"ok\":false,\"message\":\"" + g_otaUploadError + "\"}");
+      g_webServer.send(ok ? 200 : 500, "application/json", msg);
+      if (ok) {
+        delay(400);
+        ESP.restart();
+      }
+    },
+    []() {
+      HTTPUpload& upload = g_webServer.upload();
+      feedWatchdog();
+      if (upload.status == UPLOAD_FILE_START) {
+        g_otaInProgress = true;
+        g_otaUploadError = "";
+        Serial.printf("[WebOTA] Receiving '%s'\n", upload.filename.c_str());
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          g_otaUploadError = Update.errorString();
+          Serial.printf("[WebOTA] Begin failed: %s\n", g_otaUploadError.c_str());
+        }
+      } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (g_otaUploadError.isEmpty()) {
+          if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+            g_otaUploadError = Update.errorString();
+          }
+        }
+      } else if (upload.status == UPLOAD_FILE_END) {
+        g_otaInProgress = false;
+        if (g_otaUploadError.isEmpty()) {
+          if (!Update.end(true)) {
+            g_otaUploadError = Update.errorString();
+          } else {
+            Serial.printf("[WebOTA] Success: %u bytes written\n", upload.totalSize);
+          }
+        }
+      } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        g_otaInProgress = false;
+        Update.abort();
+        g_otaUploadError = "Upload aborted";
+      }
+    }
+  );
+
+  // HTTP / HTTPS URL Pull OTA
+  g_webServer.on("/api/ota/pull", HTTP_POST, []() {
+    JsonDocument req;
+    deserializeJson(req, g_webServer.arg("plain"));
+    String url = req["url"] | "";
+    String err;
+    bool ok = performHttpUrlOta(url, err);
+    if (ok) {
+      g_webServer.send(200, "application/json", "{\"ok\":true,\"message\":\"OTA Updated! Rebooting...\"}");
+      delay(400);
+      ESP.restart();
+    } else {
+      g_webServer.send(500, "application/json", "{\"ok\":false,\"message\":\"" + err + "\"}");
+    }
+  });
+
+  // Interactive Diagnostics, Network Troubleshooter & Recovery Endpoint
+  g_webServer.on("/api/diag", HTTP_POST, []() {
+    JsonDocument req;
+    deserializeJson(req, g_webServer.arg("plain"));
+    String action = req["action"] | "full_diag";
+    String target = req["target"] | "";
+    JsonDocument res;
+    res["ok"] = true;
+
+    if (action == "full_diag") {
+      res["report"] = buildFullSimDiagnosticReport();
+    } else if (action == "server_diag") {
+      res["report"] = runServerConnectionDiag();
+    } else if (action == "ping") {
+      int count = req["count"] | 4;
+      res["report"] = runIcmpPingReport(target, count);
+    } else if (action == "traceroute") {
+      int maxHops = req["max_hops"] | 15;
+      res["report"] = runTracerouteReport(target, maxHops);
+    } else if (action == "ntp_probe") {
+      String ntpHost = target.length() ? target : g_cfg.ntpServer1;
+      String ntpRep1, ntpRep2;
+      bool ok1 = probeUdpNtpServer(ntpHost, ntpRep1);
+      bool ok2 = false;
+      if (target.isEmpty() && g_cfg.ntpServer2.length() > 0) {
+        ok2 = probeUdpNtpServer(g_cfg.ntpServer2, ntpRep2);
+      }
+      String rep = "=== DNS & NTP (UDP/123) CONNECTIVITY PROBE ===\n";
+      rep += "DNS Server 1  : " + WiFi.dnsIP(0).toString() + "\n";
+      rep += "DNS Server 2  : " + WiFi.dnsIP(1).toString() + "\n";
+      rep += "Primary Probe : " + ntpRep1 + "\n";
+      if (ntpRep2.length()) {
+        rep += "Backup Probe  : " + ntpRep2 + "\n";
+      }
+      rep += "System Clock  : " + getLocalTimeFormatted() + " (UTC: " + getIsoTimestampUtc() + ")\n";
+      res["ok"] = (ok1 || ok2);
+      res["report"] = rep;
+    } else if (action == "view_logs") {
+      res["report"] = formatDebugLogsReport();
+    } else if (action == "clear_logs") {
+      g_logHead = 0;
+      g_logCount = 0;
+      logEvent("LOG", "Event log buffer cleared via Web UI");
+      res["report"] = formatDebugLogsReport();
+    } else if (action == "at") {
+      String cmd = req["cmd"] | "ATI";
+      if (!cmd.startsWith("AT") && !cmd.startsWith("at")) {
+        cmd = "AT" + cmd;
+      }
+      String raw = sendAT(cmd, 4000);
+      res["report"] = "Command: " + cmd + "\n\nResponse:\n" + (raw.length() ? raw : "(Timeout / No Response)");
+    } else if (action == "ussd") {
+      String code = req["cmd"] | "*100#";
+      sendAT("AT+CSCS=\"GSM\"", 1000);
+      String raw = sendAT(String("AT+CUSD=1,\"") + code + "\",15", 10000, "+CUSD:");
+      sendAT("AT+CSCS=\"UCS2\"", 1000);
+      res["report"] = "USSD Code: " + code + "\n\nResponse:\n" + raw;
+    } else if (action == "send_sms") {
+      String to  = req["recipient"] | "";
+      String txt = req["text"] | "";
+      String err;
+      bool ok = sendSmsPdu(to, txt, err);
+      res["ok"] = ok;
+      res["report"] = ok ? ("SMS successfully sent to " + to) : ("SMS Failed: " + err);
+    } else if (action == "poll_sms") {
+      pollSimSmsMessages();
+      refreshModemTelemetry();
+      res["report"] = "Polled SIM SMS storage. Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+    } else if (action == "sync_ntp") {
+      configureNtpTime(true);
+      res["report"] = "NTP Sync Result: " + getLocalTimeFormatted() + "\nUTC: " + getIsoTimestampUtc();
+    } else if (action == "pulse_pwkey") {
+      pulseSim800Pwkey();
+      refreshModemTelemetry();
+      res["report"] = "PWKEY pulsed (1.2s). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+    } else if (action == "hard_reset") {
+      hardResetSim800("Manual Web UI Hard Reset");
+      res["report"] = "SIM800 Hard Reset completed.\n\n" + buildFullSimDiagnosticReport();
+    } else if (action == "reboot_esp") {
+      g_webServer.send(200, "application/json", "{\"ok\":true,\"report\":\"Rebooting ESP32 now...\"}");
+      delay(300);
+      ESP.restart();
+      return;
+    }
+
+    String out;
+    serializeJson(res, out);
+    g_webServer.send(200, "application/json", out);
+  });
+
+  g_webServer.onNotFound([]() {
+    String redirIp = g_apActive ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+    g_webServer.sendHeader("Location", String("http://") + redirIp + "/", true);
+    g_webServer.send(302, "text/plain", "");
+  });
+
+  g_webServer.begin();
+  Serial.println("[HTTP] Web UI, OTA & Diagnostic Server started on port 80");
+}
+
+// ============================================================================
+// Wi-Fi STA + Rescue SoftAP Management (Layer 4 Watchdog)
+// ============================================================================
+static void startRescueAP() {
+  if (g_apActive) return;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+  applyDhcpHostname(false);
+  String apName = "T-Call-Relay-" + g_cfg.nodeId;
+  WiFi.softAP(apName.c_str());
+  g_dnsServer.start(53, "*", WiFi.softAPIP());
+  g_apActive = true;
+  Serial.printf("[WIFI-AP] Rescue portal active! SSID='%s' -> http://%s/\n",
+                apName.c_str(), WiFi.softAPIP().toString().c_str());
+  logEvent("WIFI", "Rescue SoftAP enabled: SSID='%s' IP=%s",
+           apName.c_str(), WiFi.softAPIP().toString().c_str());
+}
+
+static void stopRescueAP() {
+  if (!g_apActive) return;
+  g_dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.setSleep(false);
+  g_apActive = false;
+  Serial.println("[WIFI-AP] STA stable >60s -> Rescue SoftAP disabled (WIFI_STA mode)");
+  logEvent("WIFI", "STA stable >60s (0 AP clients) -> Rescue SoftAP disabled");
+}
+
+static void initWiFiAndPortal() {
+  // Mains-powered relay: turn Wi-Fi modem sleep off. The core default (WIFI_PS_MIN_MODEM)
+  // also applies in AP+STA mode and holds any frame that arrives >50 ms after our last TX
+  // until the next DTIM beacon (~0.5 s on this AP), which slows TLS, WS commands and the
+  // LAN UI. Set before WiFi.mode() so the STA_START handler applies it.
+  WiFi.setSleep(false);
+  startRescueAP();
+  if (g_cfg.wifiSsid.length() > 0) {
+    Serial.printf("[WIFI] Connecting to '%s' (DHCP Hostname='%s')...\n",
+                  g_cfg.wifiSsid.c_str(), getDhcpHostname().c_str());
+    applyWifiStationConfig();
+    WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+      feedWatchdog();
+      delay(250);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      g_wifiStaConnectedMs = millis();
+      g_wifiStaDisconnectedMs = 0;
+      applyCustomDnsServers();
+      Serial.printf("[WIFI] Connected! Host='%s' | LAN Web UI: http://%s/ | AP UI: http://%s/\n",
+                    getDhcpHostname().c_str(), WiFi.localIP().toString().c_str(), WiFi.softAPIP().toString().c_str());
+      logEvent("WIFI", "Connected to '%s' (Host=%s, IP=%s, GW=%s, DNS=%s, RSSI=%d dBm)",
+               g_cfg.wifiSsid.c_str(),
+               getDhcpHostname().c_str(),
+               WiFi.localIP().toString().c_str(),
+               WiFi.gatewayIP().toString().c_str(),
+               WiFi.dnsIP(0).toString().c_str(),
+               WiFi.RSSI());
+      configureNtpTime();
+      initArduinoOTA();
+    } else {
+      g_wifiStaConnectedMs = 0;
+      g_wifiStaDisconnectedMs = millis();
+      logEvent("WIFI", "Initial STA connect to '%s' timed out", g_cfg.wifiSsid.c_str());
+      Serial.printf("[WIFI] Could not connect to '%s' yet. Configure via AP '%s' at http://%s/\n",
+                    g_cfg.wifiSsid.c_str(), ("T-Call-Relay-" + g_cfg.nodeId).c_str(),
+                    WiFi.softAPIP().toString().c_str());
+    }
+  } else {
+    g_wifiStaConnectedMs = 0;
+    g_wifiStaDisconnectedMs = millis();
+    Serial.printf("[WIFI] No Wi-Fi SSID configured. Connect to AP 'T-Call-Relay-%s' and open http://192.168.4.1/\n",
+                  g_cfg.nodeId.c_str());
+  }
+}
+
+// ============================================================================
+// Arduino Setup & Main Loop
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\n=============================================================");
+  Serial.println("  T-Call Relay (ESP32 + SIM800 | WSS + HTTPS + OTA + NTP)    ");
+  Serial.println("=============================================================");
+
+  initHardwareWatchdog();
+  loadRuntimeConfig();
+  logEvent("BOOT", "Node '%s' booted (FW %s, reason: %s, CA bundle: %u B)",
+           g_cfg.nodeId.c_str(), FIRMWARE_VERSION, g_bootResetReason.c_str(),
+           (unsigned)g_activeCaPemBundle.length());
+  initPMU();
+  initSim800Modem();
+  initWiFiAndPortal();
+  setupWebServer();
+  g_bootHttpReadyMs = millis();
+  logEvent("MODEM", "SIM800 ready=%d, CPIN=%s, CREG=%s, Carrier=%s, CSQ=%d, VBAT=%dmV | PMU=%s %s (%d%%)",
+           g_state.modemReady ? 1 : 0, g_state.cpinStatus.c_str(),
+           g_state.cregRaw.c_str(), g_state.carrier.c_str(), g_state.csq,
+           g_state.simVbatMv, g_state.pmuType.c_str(), g_state.powerSource.c_str(), g_state.batteryPct);
+  sendHeartbeatTelemetry();
+}
+
+void loop() {
+  unsigned long loopStart = millis();
+  // 1. Feed Layer 1 ESP32 Hardware Task Watchdog
+  feedWatchdog();
+
+  // 2. Serve On-Device Web UI, Captive DNS & ArduinoOTA
+  if (g_apActive) {
+    g_dnsServer.processNextRequest();
+  }
+  g_webServer.handleClient();
+  if (WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.handle();
+  }
+
+  if (g_otaInProgress) {
+    delay(5);
+    return;
+  }
+
+  unsigned long now = millis();
+
+  // 3. Layer 4 Wi-Fi STA non-blocking reconnect + NTP sync
+  if (g_sntpSyncEvent) {
+    g_sntpSyncEvent = false;
+    if (isSystemTimeValid()) {
+      g_ntpSynced = true;
+      g_lastNtpSyncMs = now;
+      if (g_bootNtpSyncMs == 0) g_bootNtpSyncMs = now;
+      time_t tNow = time(nullptr);
+      struct tm tmLocal;
+      localtime_r(&tNow, &tmLocal);
+      char buf[40];
+      strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &tmLocal);
+      logEvent("NTP", "Time synchronized (async SNTP): %s", buf);
+    }
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    g_wifiStaConnectedMs = 0;
+    if (g_wifiStaDisconnectedMs == 0) {
+      g_wifiStaDisconnectedMs = now;
+    }
+    if (!g_apActive && (g_cfg.wifiSsid.isEmpty() || (now - g_wifiStaDisconnectedMs >= RESCUE_AP_RESTORE_MS))) {
+      startRescueAP();
+    }
+    if (g_cfg.wifiSsid.length() > 0 && (now - g_lastWifiRetryMs > 20000)) {
+      g_lastWifiRetryMs = now;
+      Serial.printf("[WIFI] Retrying STA connection to '%s'...\n", g_cfg.wifiSsid.c_str());
+      WiFi.reconnect();
+    }
+  } else {
+    g_wifiStaDisconnectedMs = 0;
+    if (g_wifiStaConnectedMs == 0) {
+      g_wifiStaConnectedMs = now;
+      applyCustomDnsServers();
+      initArduinoOTA();
+    }
+    if (g_apActive && (now - g_wifiStaConnectedMs >= RESCUE_AP_IDLE_OFF_MS)) {
+      if (WiFi.softAPgetStationNum() == 0) {
+        stopRescueAP();
+      }
+    }
+    if (!g_sntpConfigured || (!g_ntpSynced && (now - g_lastNtpSyncMs > 60000UL)) || (now - g_lastNtpSyncMs > NTP_RESYNC_INTERVAL_MS)) {
+      configureNtpTime(false);
+    }
+  }
+
+  // 4. Maintain WebSocket (ws:// or wss://) connection to FastAPI Server
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!g_wsConnected && (now - g_lastWsAttemptMs > WS_RECONNECT_INTERVAL_MS)) {
+      g_lastWsAttemptMs = now;
+      if (wsConnect()) {
+        sendHeartbeatTelemetry();
+      }
+    }
+    wsPollIncoming();
+  }
+
+  // 5. Watch for SIM800 Unsolicited Result Codes (+CMTI incoming SMS, +CLIP/RING incoming call)
+  if (SerialAT.available()) {
+    String urc;
+    while (SerialAT.available()) {
+      urc += (char)SerialAT.read();
+      delay(2);
+    }
+    if (urc.indexOf("+CLIP:") >= 0) {
+      int clipIdx = urc.indexOf("+CLIP:");
+      int q1 = urc.indexOf('"', clipIdx);
+      int q2 = (q1 >= 0) ? urc.indexOf('"', q1 + 1) : -1;
+      String caller = (q1 >= 0 && q2 > q1) ? urc.substring(q1 + 1, q2) : "Unknown";
+      caller.trim();
+      logEvent("CALL", "Incoming RING/+CLIP from '%s' -> hanging up (ATH)", caller.c_str());
+      sendAT("ATH", 1500);
+      reportIncomingCallToServer(caller);
+    } else if (urc.indexOf("RING") >= 0) {
+      // Wait briefly for +CLIP line right after RING before hanging up
+      unsigned long waitClip = millis();
+      while (millis() - waitClip < 600) {
+        while (SerialAT.available()) urc += (char)SerialAT.read();
+        if (urc.indexOf("+CLIP:") >= 0) break;
+        delay(10);
+      }
+      String caller = "Unknown";
+      int clipIdx = urc.indexOf("+CLIP:");
+      if (clipIdx >= 0) {
+        int q1 = urc.indexOf('"', clipIdx);
+        int q2 = (q1 >= 0) ? urc.indexOf('"', q1 + 1) : -1;
+        if (q1 >= 0 && q2 > q1) caller = urc.substring(q1 + 1, q2);
+      }
+      caller.trim();
+      logEvent("CALL", "Incoming RING from '%s' -> hanging up (ATH)", caller.c_str());
+      sendAT("ATH", 1500);
+      reportIncomingCallToServer(caller);
+    }
+    if (urc.indexOf("+CMTI:") >= 0) {
+      Serial.println("[SIM800] +CMTI new SMS notification -> polling SIM storage");
+      pollSimSmsMessages();
+    }
+  }
+
+  // 6. Periodic SIM SMS storage poll
+  if (now - g_lastSmsPollMs > SMS_POLL_INTERVAL_MS) {
+    g_lastSmsPollMs = now;
+    pollSimSmsMessages();
+  }
+
+  // 6b. Fast PMU/ADC power & battery state poll (2s) -> instant UPS failover / USB restore telemetry
+  if ((g_state.pmuI2cOk || g_state.adcBatValid) && (now - g_lastPmuPollMs > PMU_POLL_INTERVAL_MS)) {
+    g_lastPmuPollMs = now;
+    if (readPMUBattery(true)) {
+      g_lastHeartbeatMs = now;
+      sendHeartbeatTelemetry();
+    }
+  }
+
+  // 7. Periodic Telemetry Heartbeat + Layer 2 & 3 Watchdog Supervisor
+  if (now - g_lastHeartbeatMs > HEARTBEAT_INTERVAL_MS) {
+    g_lastHeartbeatMs = now;
+    sendHeartbeatTelemetry();
+    runModemWatchdogSupervisor();
+    digitalWrite(LED_GPIO, !digitalRead(LED_GPIO));
+  }
+
+  uint32_t loopDur = (uint32_t)(millis() - loopStart);
+  g_lastLoopMs = loopDur;
+  if (loopDur > g_loopMaxMs) g_loopMaxMs = loopDur;
+
+  delay(10);
+}

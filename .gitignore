@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+**/build/
+.pio/
+*.bin
+*.elf
+*.map
+
+# Local device secrets & provisioning headers
+config.h
+**/config.h
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

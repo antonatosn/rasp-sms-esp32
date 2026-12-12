@@ -1,0 +1,38 @@
+name: CI — Compile ESP32 Firmware
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  esp32-build:
+    name: Arduino CLI Build (LILYGO T-Call ESP32)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 Core & Libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "ArduinoJson"
+
+      - name: Compile lilygo_tcall_relay Sketch
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs,FlashSize=4M \
+            --output-dir lilygo_tcall_relay/build \
+            lilygo_tcall_relay
+          ls -lh lilygo_tcall_relay/build/*.bin
