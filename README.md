@@ -1,5 +1,12 @@
 # RaspSMS ESP32 Firmware (`rasp-sms-esp32`)
 
+[![Firmware Build](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-esp32/ci.yml?branch=main&label=firmware%20build&logo=githubactions&logoColor=white)](https://github.com/antonatosn/rasp-sms-esp32/actions/workflows/ci.yml)
+[![CodeQL](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-esp32/codeql.yml?branch=main&label=CodeQL&logo=github&logoColor=white)](https://github.com/antonatosn/rasp-sms-esp32/actions/workflows/codeql.yml)
+[![Security](https://img.shields.io/github/actions/workflow/status/antonatosn/rasp-sms-esp32/security.yml?branch=main&label=security&logo=githubactions&logoColor=white)](https://github.com/antonatosn/rasp-sms-esp32/actions/workflows/security.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/antonatosn/rasp-sms-esp32/badge)](https://scorecard.dev/viewer/?uri=github.com/antonatosn/rasp-sms-esp32)
+![ESP32](https://img.shields.io/badge/ESP32-LILYGO_T--Call-E7352C?logo=espressif&logoColor=white)
+[![License: MIT](https://img.shields.io/github/license/antonatosn/rasp-sms-esp32)](LICENSE)
+
 Self-healing Arduino/ESP32 firmware for **LILYGO TTGO T-Call v1.3 (`IP5306`)** and **v1.4 (`AXP192`)** boards (4MB Flash + SIM800L/C). Connects a remote Nano-SIM to the central RaspSMS backend server over **WebSocket (`ws://` / `wss://`)** with **HTTP/HTTPS** fallback.
 
 ## Companion Repositories
