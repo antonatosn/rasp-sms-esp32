@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Compile ESP32 Firmware, Attest & Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid semantic version tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
+
+      - name: Install ESP32 Core & Libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "ArduinoJson"
+
+      - name: Compile LILYGO T-Call ESP32 Firmware
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs,FlashSize=4M \
+            --output-dir lilygo_tcall_relay/build \
+            lilygo_tcall_relay
+
+          mkdir -p dist "stage/rasp-sms-esp32_${TAG}"
+          cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin "dist/rasp-sms-esp32_${TAG}_ota.bin"
+          if [ -f lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin ]; then
+            cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin "dist/rasp-sms-esp32_${TAG}_merged.bin"
+          fi
+          cp lilygo_tcall_relay/build/*.bin "stage/rasp-sms-esp32_${TAG}/"
+          cp lilygo_tcall_relay/config.example.h LICENSE README.md SECURITY.md "stage/rasp-sms-esp32_${TAG}/"
+          (cd stage && zip -rq "../dist/rasp-sms-esp32_${TAG}_firmware.zip" "rasp-sms-esp32_${TAG}")
+          ls -lh dist/
+
+      - name: Generate SPDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Finalize SBOM and SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mv dist/sbom.spdx.json "dist/rasp-sms-esp32_${TAG}.spdx.json"
+          (cd dist && sha256sum rasp-sms-esp32* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/rasp-sms-esp32_*.bin
+            dist/rasp-sms-esp32_*_firmware.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "RaspSMS ESP32 Firmware ${TAG}" \
+              --generate-notes \
+              --verify-tag
+          fi
