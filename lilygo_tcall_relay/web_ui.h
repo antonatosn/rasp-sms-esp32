@@ -424,6 +424,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <dl class="kv">
                   <dt>Wi-Fi / RSSI</dt><dd class="mono" id="st_wifi">—</dd>
                   <dt>LAN IP</dt><dd class="mono" id="st_ip">—</dd>
+                  <dt>IPv6</dt><dd class="mono" id="st_ipv6">—</dd>
                   <dt>Gateway / mask</dt><dd class="mono" id="st_gw">—</dd>
                   <dt>Active DNS</dt><dd class="mono" id="st_dns">—</dd>
                   <dt>WS endpoint</dt><dd class="mono" id="st_ws_url">—</dd>
@@ -691,6 +692,13 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <div class="field"><label for="cf_subnet">Subnet mask</label><input class="input mono" id="cf_subnet" placeholder="255.255.255.0"></div>
                 <div class="field"><label for="cf_dns1">Primary DNS</label><input class="input mono" id="cf_dns1" placeholder="Blank = DHCP (e.g. 1.1.1.1)"></div>
                 <div class="field"><label for="cf_dns2">Secondary DNS</label><input class="input mono" id="cf_dns2" placeholder="Blank = DHCP (e.g. 8.8.8.8)"></div>
+                <div class="field span-2">
+                  <label for="cf_ipv6">IPv6 dual-stack (SLAAC)</label>
+                  <select class="select" id="cf_ipv6">
+                    <option value="1">Enabled (prefer IPv6 AAAA with automatic IPv4 fallback)</option>
+                    <option value="0">Disabled (IPv4 only)</option>
+                  </select>
+                </div>
               </div>
             </div>
           </section>
@@ -1006,9 +1014,10 @@ async function loadStatus() {
 
     setText('st_wifi', d.wifi_connected ? ((d.wifi_ssid || 'Wi-Fi') + ' · ' + d.wifi_rssi + ' dBm') : 'Not connected');
     setText('st_ip', d.wifi_connected ? (d.ip || '—') : '—');
+    setText('st_ipv6', !d.ipv6_enabled ? 'Disabled (IPv4 only)' : (d.wifi_connected ? (d.ipv6_global || d.ipv6_link_local || 'Pending SLAAC') : '—'));
     setText('st_gw', d.wifi_connected ? ((d.gateway_ip || '—') + ' / ' + (d.subnet_mask || '—')) : '—');
     setText('st_dns', d.wifi_connected ? [d.dns1 || d.dns_ip, d.dns2].filter(Boolean).join(', ') || '—' : '—');
-    setText('st_ws_url', (d.ws_url || '—') + ' (' + (d.ws_connect_count ?? 0) + ' conn)');
+    setText('st_ws_url', (d.ws_url || '—') + (d.ws_remote_ip ? (' [' + d.ws_remote_ip + ']') : '') + ' (' + (d.ws_connect_count ?? 0) + ' conn)');
     setText('st_tls', (d.tls_insecure ? 'INSECURE' : 'STRICT_CA') + ' · ' + (d.builtin_ca_count || 5) + ' built-in' + (d.has_custom_ca ? ' + custom' : ''));
     setText('st_ws_err', d.last_ws_error || 'None');
     setText('st_time', (d.time_local || '—') + (d.ntp_synced ? ' · NTP synced' : ' · NTP pending'));
@@ -1037,6 +1046,7 @@ async function loadStatus() {
       $('cf_subnet').value = d.cfg_subnet || '';
       $('cf_dns1').value = d.cfg_dns1 || '';
       $('cf_dns2').value = d.cfg_dns2 || '';
+      $('cf_ipv6').value = d.ipv6_enabled === false ? '0' : '1';
       $('cf_ws').value = d.ws_url || '';
       $('cf_http').value = d.http_base || '';
       $('cf_node').value = d.node_id || 'tcall01';
@@ -1321,6 +1331,7 @@ async function saveConfig() {
     subnet: $('cf_subnet').value.trim(),
     dns1: $('cf_dns1').value.trim(),
     dns2: $('cf_dns2').value.trim(),
+    ipv6_enabled: $('cf_ipv6').value === '1',
     ws_url: $('cf_ws').value.trim(),
     http_base: $('cf_http').value.trim(),
     node_id: $('cf_node').value.trim(),

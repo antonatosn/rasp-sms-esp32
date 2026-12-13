@@ -56,7 +56,7 @@
   #include "config.example.h"
 #endif
 
-#define FIRMWARE_VERSION     "2.6.1-locate-led"
+#define FIRMWARE_VERSION     "2.7.0-ipv6"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -234,6 +234,7 @@ struct RuntimeConfig {
   String ntpTz;
   String customCaPem;
   bool   tlsInsecure;
+  bool   enableIpv6;
   int    boardRev;
 };
 
@@ -308,6 +309,8 @@ static WiFiClientSecure g_wsSecureClient;
 static Client*          g_wsStream               = nullptr;
 static bool             g_wsIsSecure             = false;
 static bool             g_wsConnected            = false;
+static String           g_wsRemoteIp             = "";
+static bool             g_gotGlobalIpv6Logged    = false;
 
 static unsigned long    g_lastWsAttemptMs        = 0;
 static unsigned long    g_lastHeartbeatMs        = 0;
@@ -481,6 +484,7 @@ static void loadRuntimeConfig() {
   g_cfg.ntpServer2     = g_prefs.getString("ntp_2",     NTP_SERVER_2);
   g_cfg.ntpTz          = g_prefs.getString("ntp_tz",    NTP_TZ_STRING);
   g_cfg.tlsInsecure    = g_prefs.getBool("tls_insec",   TLS_INSECURE_SKIP_VERIFY != 0);
+  g_cfg.enableIpv6     = g_prefs.getBool("ipv6_en",     true);
   g_cfg.boardRev       = g_prefs.getInt("board_rev",    TCALL_BOARD_REV);
   g_cachedHostSuffix   = g_prefs.getString("host_sfx",  "");
   g_prefs.end();
@@ -517,6 +521,7 @@ static void saveRuntimeConfig() {
   g_prefs.putString("ntp_2",     g_cfg.ntpServer2);
   g_prefs.putString("ntp_tz",    g_cfg.ntpTz);
   g_prefs.putBool("tls_insec",   g_cfg.tlsInsecure);
+  g_prefs.putBool("ipv6_en",     g_cfg.enableIpv6);
   g_prefs.putInt("board_rev",    g_cfg.boardRev);
   if (g_cachedHostSuffix.length() == 4) {
     g_prefs.putString("host_sfx", g_cachedHostSuffix);
@@ -601,8 +606,129 @@ static void applyDhcpHostname(bool allowReconnect = false) {
   }
 }
 
+static String getGlobalIpv6Str() {
+#if CONFIG_LWIP_IPV6
+  if (!g_cfg.enableIpv6 || WiFi.status() != WL_CONNECTED) return "";
+  IPAddress ip = WiFi.globalIPv6();
+  if (ip.type() != IPv6) return "";
+  String s = ip.toString();
+  if (s.length() <= 2 || s == "::" || s == "::0" || s == "0.0.0.0" || s.startsWith("fe80:") || s.startsWith("FE80:")) {
+    return "";
+  }
+  return s;
+#else
+  return "";
+#endif
+}
+
+static String getLinkLocalIpv6Str() {
+#if CONFIG_LWIP_IPV6
+  if (!g_cfg.enableIpv6 || WiFi.status() != WL_CONNECTED) return "";
+  IPAddress ip = WiFi.linkLocalIPv6();
+  if (ip.type() != IPv6) return "";
+  String s = ip.toString();
+  if (s.length() <= 2 || s == "::" || s == "::0" || s == "0.0.0.0") return "";
+  return s;
+#else
+  return "";
+#endif
+}
+
+static bool hasGlobalIpv6() {
+  return getGlobalIpv6Str().length() > 0;
+}
+
+static bool resolveHostFamily(const String& host, int af, IPAddress& outIp) {
+  if (host.isEmpty()) return false;
+  if (af == AF_INET && host.indexOf(':') < 0) {
+    IPAddress lit;
+    if (lit.fromString(host) && lit.type() == IPv4) {
+      outIp = lit;
+      return true;
+    }
+  }
+#if CONFIG_LWIP_IPV6
+  if (af == AF_INET6 && host.indexOf(':') >= 0) {
+    IPAddress lit;
+    if (lit.fromString(host) && lit.type() == IPv6) {
+      outIp = lit;
+      return true;
+    }
+  }
+#endif
+  struct addrinfo hints = {};
+  hints.ai_family = af;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* res = nullptr;
+  int err = lwip_getaddrinfo(host.c_str(), nullptr, &hints, &res);
+  if (err != 0 || !res) {
+    return false;
+  }
+  bool ok = false;
+  if (res->ai_family == AF_INET && res->ai_addr) {
+    struct sockaddr_in* ipv4 = (struct sockaddr_in*)res->ai_addr;
+    outIp = IPAddress(ipv4->sin_addr.s_addr);
+    ok = true;
+  }
+#if CONFIG_LWIP_IPV6
+  else if (res->ai_family == AF_INET6 && res->ai_addr) {
+    struct sockaddr_in6* ipv6 = (struct sockaddr_in6*)res->ai_addr;
+    outIp = IPAddress(IPv6, ipv6->sin6_addr.s6_addr);
+    ok = true;
+  }
+#endif
+  lwip_freeaddrinfo(res);
+  return ok;
+}
+
+static bool resolveHostDualStack(const String& host, IPAddress& outPrimary, IPAddress& outFallback, bool& hasFallback) {
+  hasFallback = false;
+#if CONFIG_LWIP_IPV6
+  if (host.indexOf(':') >= 0) {
+    return resolveHostFamily(host, AF_INET6, outPrimary);
+  }
+  if (g_cfg.enableIpv6 && hasGlobalIpv6()) {
+    IPAddress v6, v4;
+    bool ok6 = resolveHostFamily(host, AF_INET6, v6);
+    bool ok4 = resolveHostFamily(host, AF_INET, v4);
+    if (ok6) {
+      outPrimary = v6;
+      if (ok4) {
+        outFallback = v4;
+        hasFallback = true;
+      }
+      return true;
+    }
+    if (ok4) {
+      outPrimary = v4;
+      return true;
+    }
+    return false;
+  }
+#endif
+  return resolveHostFamily(host, AF_INET, outPrimary);
+}
+
+static bool connectTlsToIp(WiFiClientSecure& client, const IPAddress& ip, uint16_t port,
+                           const String& sniHost, bool insecure, uint32_t timeoutMs) {
+  client.setTimeout(timeoutMs);
+  client.setHandshakeTimeout(10);
+  const char* caPtr = nullptr;
+  if (insecure) {
+    client.setInsecure();
+  } else {
+    if (g_activeCaPemBundle.isEmpty()) rebuildActiveCaBundle();
+    client.setCACert(g_activeCaPemBundle.c_str());
+    caPtr = g_activeCaPemBundle.c_str();
+  }
+  return client.connect(ip, port, sniHost.c_str(), caPtr, nullptr, nullptr) != 0;
+}
+
 static void applyWifiStationConfig() {
   applyDhcpHostname(false);
+#if CONFIG_LWIP_IPV6
+  WiFi.enableIPv6(g_cfg.enableIpv6);
+#endif
   IPAddress ip(0, 0, 0, 0), gw(0, 0, 0, 0), sn(0, 0, 0, 0), d1(0, 0, 0, 0), d2(0, 0, 0, 0);
   bool hasStatic = (g_cfg.staticIp.length() > 0 && ip.fromString(g_cfg.staticIp) &&
                     g_cfg.gateway.length() > 0  && gw.fromString(g_cfg.gateway));
@@ -1794,6 +1920,7 @@ static void wsStopClient() {
   g_wsPlainClient.stop();
   g_wsSecureClient.stop();
   g_wsConnected = false;
+  g_wsRemoteIp = "";
 }
 
 static bool wsIsUnderlyingConnected() {
@@ -1817,12 +1944,21 @@ static bool parseWsUrl(const String& url, bool& isSecure, String& host, uint16_t
   int slash = rest.indexOf('/');
   String hostPort = (slash >= 0) ? rest.substring(0, slash) : rest;
   path = (slash >= 0) ? rest.substring(slash) : "/";
-  int colon = hostPort.indexOf(':');
-  if (colon >= 0) {
-    host = hostPort.substring(0, colon);
-    port = (uint16_t)hostPort.substring(colon + 1).toInt();
+  if (hostPort.startsWith("[")) {
+    int closeBracket = hostPort.indexOf(']');
+    if (closeBracket < 0) return false;
+    host = hostPort.substring(1, closeBracket);
+    if (closeBracket + 1 < (int)hostPort.length() && hostPort.charAt(closeBracket + 1) == ':') {
+      port = (uint16_t)hostPort.substring(closeBracket + 2).toInt();
+    }
   } else {
-    host = hostPort;
+    int colon = hostPort.indexOf(':');
+    if (colon >= 0) {
+      host = hostPort.substring(0, colon);
+      port = (uint16_t)hostPort.substring(colon + 1).toInt();
+    } else {
+      host = hostPort;
+    }
   }
   return host.length() > 0;
 }
@@ -1849,8 +1985,9 @@ static bool wsConnect() {
   feedWatchdog();
 
   unsigned long dnsStart = millis();
-  IPAddress resolvedIp;
-  if (!WiFi.hostByName(host.c_str(), resolvedIp)) {
+  IPAddress resolvedIp, fallbackIp;
+  bool hasFallback = false;
+  if (!resolveHostDualStack(host, resolvedIp, fallbackIp, hasFallback)) {
     g_lastWsError = "DNS lookup failed for " + host;
     logEvent("DNS", "Failed to resolve '%s' (DNS1=%s)", host.c_str(), WiFi.dnsIP(0).toString().c_str());
     g_lastWsAttemptMs = millis();
@@ -1859,30 +1996,44 @@ static bool wsConnect() {
   unsigned long dnsMs = millis() - dnsStart;
 
   g_wsIsSecure = isSecure;
+  IPAddress connectedIp = resolvedIp;
   bool tcpOk = false;
   unsigned long connStart = millis();
-  if (isSecure) {
-    if (!g_cfg.tlsInsecure && !isSystemTimeValid()) {
-      logEvent("TLS", "Warn: Strict verify enabled but clock not synced yet");
+  auto tryConnect = [&](const IPAddress& targetIp) -> bool {
+    if (isSecure) {
+      if (!g_cfg.tlsInsecure && !isSystemTimeValid()) {
+        logEvent("TLS", "Warn: Strict verify enabled but clock not synced yet");
+      }
+      g_wsStream = &g_wsSecureClient;
+      bool ok = connectTlsToIp(g_wsSecureClient, targetIp, port, host, g_cfg.tlsInsecure, 4000);
+      if (!ok) {
+        char errBuf[128] = {0};
+        int errCode = g_wsSecureClient.lastError(errBuf, sizeof(errBuf));
+        g_lastWsError = String("TLS connect failed (") + String(errCode) + "): " + String(errBuf);
+        logEvent("TLS", "Handshake to %s (%s:%u) failed [%d]: %s",
+                 host.c_str(), targetIp.toString().c_str(), port, errCode, errBuf);
+      }
+      return ok;
+    } else {
+      g_wsStream = &g_wsPlainClient;
+      bool ok = g_wsPlainClient.connect(targetIp, port, 2500) != 0;
+      if (!ok) {
+        g_lastWsError = "TCP connect failed to " + targetIp.toString() + ":" + String(port);
+        logEvent("WSS", "TCP connect to %s (%s:%u) failed", host.c_str(), targetIp.toString().c_str(), port);
+      }
+      return ok;
     }
-    configureTlsClient(g_wsSecureClient);
-    g_wsSecureClient.setTimeout(4);
-    tcpOk = g_wsSecureClient.connect(host.c_str(), port, 4000);
-    if (!tcpOk) {
-      char errBuf[128] = {0};
-      int errCode = g_wsSecureClient.lastError(errBuf, sizeof(errBuf));
-      g_lastWsError = String("TLS connect failed (") + String(errCode) + "): " + String(errBuf);
-      logEvent("TLS", "Handshake to %s (%s:%u) failed [%d]: %s",
-               host.c_str(), resolvedIp.toString().c_str(), port, errCode, errBuf);
-    }
-    g_wsStream = &g_wsSecureClient;
-  } else {
-    tcpOk = g_wsPlainClient.connect(host.c_str(), port, 2500);
-    if (!tcpOk) {
-      g_lastWsError = "TCP connect failed to " + resolvedIp.toString() + ":" + String(port);
-      logEvent("WSS", "TCP connect to %s (%s:%u) failed", host.c_str(), resolvedIp.toString().c_str(), port);
-    }
-    g_wsStream = &g_wsPlainClient;
+  };
+
+  tcpOk = tryConnect(resolvedIp);
+  if (!tcpOk && hasFallback) {
+    logEvent("WSS", "Primary %s failed; falling back to %s",
+             resolvedIp.toString().c_str(), fallbackIp.toString().c_str());
+    wsStopClient();
+    feedWatchdog();
+    connStart = millis();
+    connectedIp = fallbackIp;
+    tcpOk = tryConnect(fallbackIp);
   }
   unsigned long connMs = millis() - connStart;
   feedWatchdog();
@@ -1899,10 +2050,15 @@ static bool wsConnect() {
   size_t olen = 0;
   mbedtls_base64_encode(b64Key, sizeof(b64Key), &olen, randBytes, 16);
 
+  String hostHeader = (host.indexOf(':') >= 0) ? ("[" + host + "]") : host;
+  if ((isSecure && port != 443) || (!isSecure && port != 80)) {
+    hostHeader += ":" + String(port);
+  }
+
   String req;
   req.reserve(320);
   req += "GET " + path + " HTTP/1.1\r\n";
-  req += "Host: " + host + ":" + String(port) + "\r\n";
+  req += "Host: " + hostHeader + "\r\n";
   req += "Upgrade: websocket\r\n";
   req += "Connection: Upgrade\r\n";
   req += "Sec-WebSocket-Key: " + String((const char*)b64Key) + "\r\n";
@@ -1935,14 +2091,15 @@ static bool wsConnect() {
 
   if (headers.indexOf("101") >= 0) {
     g_wsConnected = true;
+    g_wsRemoteIp = connectedIp.toString();
     g_lastWsRxMs = millis();
     g_lastWsConnectMs = (uint32_t)connMs;
     g_lastWsDnsMs = (uint32_t)dnsMs;
     g_wsConnectCount++;
     if (g_bootWsReadyMs == 0) g_bootWsReadyMs = millis();
-    g_lastWsError = "None (Connected: " + statusLine + ")";
+    g_lastWsError = "None (Connected via " + g_wsRemoteIp + ": " + statusLine + ")";
     logEvent("WSS", "Connected to %s (%s:%u) in %lums (DNS %lums, TLS=%s)",
-             host.c_str(), resolvedIp.toString().c_str(), port, connMs, dnsMs,
+             host.c_str(), g_wsRemoteIp.c_str(), port, connMs, dnsMs,
              isSecure ? (g_cfg.tlsInsecure ? "insecure" : "strict-CA") : "plain");
     return true;
   }
@@ -2179,6 +2336,9 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   String lanIp            = wifiConn ? WiFi.localIP().toString() : "";
   doc["ip"]               = lanIp;
   doc["local_ip"]         = lanIp;
+  doc["ipv6_enabled"]     = g_cfg.enableIpv6;
+  doc["ipv6_global"]      = getGlobalIpv6Str();
+  doc["ipv6_link_local"]  = getLinkLocalIpv6Str();
   doc["gateway_ip"]       = wifiConn ? WiFi.gatewayIP().toString() : "";
   doc["subnet_mask"]      = wifiConn ? WiFi.subnetMask().toString() : "";
   doc["dns1"]             = wifiConn ? WiFi.dnsIP(0).toString() : "";
@@ -2192,6 +2352,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["ap_ip"]            = g_apActive ? WiFi.softAPIP().toString() : "Off (STA Stable)";
   doc["ws_connected"]     = g_wsConnected;
   doc["ws_secure"]        = g_wsIsSecure;
+  doc["ws_remote_ip"]     = g_wsRemoteIp;
   doc["ws_url"]           = g_cfg.serverWsUrl;
   doc["http_base"]        = g_cfg.serverHttpBase;
   doc["tls_insecure"]     = g_cfg.tlsInsecure;
@@ -2792,7 +2953,24 @@ static void wsPollIncoming() {
     }
 
     if (opcode == 0x8) {
-      logEvent("WSS", "Received WebSocket Close frame (0x8)");
+      uint16_t closeCode = 0;
+      String closeReason;
+      if (payload.length() >= 2) {
+        closeCode = ((uint16_t)(uint8_t)payload[0] << 8) | (uint8_t)payload[1];
+        if (payload.length() > 2) {
+          closeReason = payload.substring(2);
+          closeReason.trim();
+        }
+      }
+      if (closeCode > 0) {
+        g_lastWsError = "Server closed WS (code " + String(closeCode) +
+                        (closeReason.length() > 0 ? (": " + closeReason) : "") + ")";
+        logEvent("WSS", "Server closed WebSocket (code=%u%s%s)",
+                 closeCode, closeReason.length() > 0 ? ", reason=" : "", closeReason.c_str());
+      } else {
+        g_lastWsError = "Server closed WS (empty close frame 0x8)";
+        logEvent("WSS", "Received WebSocket Close frame (0x8, no code)");
+      }
       wsStopClient();
       return;
     } else if (opcode == 0x9) {
@@ -2975,8 +3153,8 @@ static String runIcmpPingReport(String target, int count) {
   rep.reserve(1024);
   unsigned long dnsStart = millis();
   IPAddress destIp;
-  if (!WiFi.hostByName(target.c_str(), destIp)) {
-    rep += "[DNS FAIL] Could not resolve '" + target + "' via DNS " + WiFi.dnsIP(0).toString() + "\n";
+  if (!resolveHostFamily(target, AF_INET, destIp)) {
+    rep += "[DNS FAIL] Could not resolve IPv4 for '" + target + "' via DNS " + WiFi.dnsIP(0).toString() + "\n";
     return rep;
   }
   unsigned long dnsMs = millis() - dnsStart;
@@ -3044,8 +3222,8 @@ static String runTracerouteReport(String target, int maxHops) {
   rep.reserve(1400);
   unsigned long dnsStart = millis();
   IPAddress destIp;
-  if (!WiFi.hostByName(target.c_str(), destIp)) {
-    return "[DNS FAIL] Could not resolve '" + target + "' via DNS " + WiFi.dnsIP(0).toString() + "\n";
+  if (!resolveHostFamily(target, AF_INET, destIp)) {
+    return "[DNS FAIL] Could not resolve IPv4 for '" + target + "' via DNS " + WiFi.dnsIP(0).toString() + "\n";
   }
   unsigned long dnsMs = millis() - dnsStart;
 
@@ -3093,7 +3271,7 @@ static String runTracerouteReport(String target, int maxHops) {
 static bool probeUdpNtpServer(const String& ntpHost, String& outReport) {
   unsigned long dnsStart = millis();
   IPAddress ntpIp;
-  if (!WiFi.hostByName(ntpHost.c_str(), ntpIp)) {
+  if (!resolveHostFamily(ntpHost, AF_INET, ntpIp)) {
     outReport = "[FAIL] DNS lookup failed for NTP server '" + ntpHost + "'";
     return false;
   }
@@ -3173,8 +3351,14 @@ static String runServerConnectionDiag() {
   IPAddress gwIp = WiFi.gatewayIP();
   IPAddress dns1 = WiFi.dnsIP(0);
   IPAddress dns2 = WiFi.dnsIP(1);
+  String v6Global = getGlobalIpv6Str();
+  String v6Link   = getLinkLocalIpv6Str();
   rep += "   - SSID / RSSI    : " + g_cfg.wifiSsid + " (" + String(WiFi.RSSI()) + " dBm, Ch " + String(WiFi.channel()) + ")\n";
   rep += "   - Local IP / Mask: " + WiFi.localIP().toString() + " / " + WiFi.subnetMask().toString() + "\n";
+  rep += "   - IPv6 Global    : " + (g_cfg.enableIpv6 ? (v6Global.length() ? v6Global : String("(none via SLAAC)")) : String("Disabled")) + "\n";
+  if (g_cfg.enableIpv6 && v6Link.length()) {
+    rep += "   - IPv6 Link-Local: " + v6Link + "\n";
+  }
   rep += "   - Gateway IP     : " + gwIp.toString() + "\n";
   rep += "   - DNS Servers    : Primary=" + dns1.toString() + ", Secondary=" + dns2.toString() + "\n\n";
 
@@ -3190,7 +3374,7 @@ static String runServerConnectionDiag() {
     rep += "[WARN] No ICMP Echo reply from gateway (ICMP may be disabled on router)\n\n";
   }
 
-  // Step 3: Parse Server URL & DNS Resolution
+  // Step 3: Parse Server URL & Dual-Stack DNS Resolution
   String wsHost, wsPath;
   uint16_t wsPort = 443;
   bool wsSecure = true;
@@ -3201,43 +3385,61 @@ static String runServerConnectionDiag() {
     return rep;
   }
   unsigned long dnsStart = millis();
-  IPAddress srvIp;
-  bool dnsOk = WiFi.hostByName(wsHost.c_str(), srvIp);
+  IPAddress srvIp, fallbackIp;
+  bool hasFallback = false;
+  bool dnsOk = resolveHostDualStack(wsHost, srvIp, fallbackIp, hasFallback);
   unsigned long dnsMs = millis() - dnsStart;
   if (!dnsOk) {
     rep += "[FAIL] DNS resolution failed via " + dns1.toString() + " (" + String(dnsMs) + " ms)\n";
     rep += "   -> Hint: Check if UDP/TCP Port 53 to " + dns1.toString() + " is allowed on MikroTik, or use Server IP in URL.\n";
     return rep;
   }
-  rep += "[PASS] Resolved " + wsHost + " -> " + srvIp.toString() + " in " + String(dnsMs) + " ms\n\n";
+  rep += "[PASS] Resolved " + wsHost + " -> " + srvIp.toString() +
+         (srvIp.type() == IPv6 ? " [IPv6]" : " [IPv4]") +
+         (hasFallback ? (" (fallback: " + fallbackIp.toString() + ")") : "") +
+         " in " + String(dnsMs) + " ms\n\n";
 
-  // Step 4: Server ICMP Ping
-  float srvPingRtt = 0.0f;
-  bool srvPingOk = sendIcmpEchoProbe(srvIp, 0x4202, 1, 64, 1200, fromIp, icmpType, replyTtl, srvPingRtt);
-  rep += "4. Server ICMP Ping (" + srvIp.toString() + ") : ";
-  if (srvPingOk && icmpType == 0) {
-    rep += "[PASS] RTT = " + String(srvPingRtt, 2) + " ms (TTL=" + String(replyTtl) + ")\n\n";
+  // Step 4: Server ICMP Ping (raw IPv4 ICMP)
+  IPAddress pingIp = (srvIp.type() == IPv4) ? srvIp : (hasFallback ? fallbackIp : IPAddress());
+  if (pingIp.type() == IPv4 && (uint32_t)pingIp != 0) {
+    float srvPingRtt = 0.0f;
+    bool srvPingOk = sendIcmpEchoProbe(pingIp, 0x4202, 1, 64, 1200, fromIp, icmpType, replyTtl, srvPingRtt);
+    rep += "4. Server ICMP Ping (" + pingIp.toString() + ") : ";
+    if (srvPingOk && icmpType == 0) {
+      rep += "[PASS] RTT = " + String(srvPingRtt, 2) + " ms (TTL=" + String(replyTtl) + ")\n\n";
+    } else {
+      rep += "[INFO] No ICMP Echo reply (ICMP may be blocked on MikroTik; testing TCP next...)\n\n";
+    }
   } else {
-    rep += "[INFO] No ICMP Echo reply (ICMP may be blocked on MikroTik; testing TCP next...)\n\n";
+    rep += "4. Server ICMP Ping : [INFO] IPv6-only target (raw ICMPv4 skipped; testing TCP next...)\n\n";
   }
 
-  // Step 5: TCP Port Reachability
-  rep += "5. TCP Port Reachability (" + srvIp.toString() + ":" + String(wsPort) + ") : ";
+  // Step 5: TCP Port Reachability (active primary IP, falling back to secondary if needed)
+  IPAddress activeIp = srvIp;
+  rep += "5. TCP Port Reachability (" + activeIp.toString() + ":" + String(wsPort) + ") : ";
   WiFiClient tcpTest;
   unsigned long tcpStart = millis();
-  bool tcpOk = tcpTest.connect(srvIp, wsPort, 3000);
+  bool tcpOk = tcpTest.connect(activeIp, wsPort, 3000);
   unsigned long tcpMs = millis() - tcpStart;
   tcpTest.stop();
+  if (!tcpOk && hasFallback) {
+    rep += "[WARN] Primary timed out (" + String(tcpMs) + " ms); trying fallback " + fallbackIp.toString() + "... ";
+    activeIp = fallbackIp;
+    tcpStart = millis();
+    tcpOk = tcpTest.connect(activeIp, wsPort, 3000);
+    tcpMs = millis() - tcpStart;
+    tcpTest.stop();
+  }
   if (!tcpOk) {
     rep += "[FAIL] TCP connection timed out / refused (" + String(tcpMs) + " ms)\n";
-    rep += "   -> Hint: Verify MikroTik firewall allows TCP port " + String(wsPort) + " from " + WiFi.localIP().toString() + " to " + srvIp.toString() + "\n";
+    rep += "   -> Hint: Verify MikroTik firewall allows TCP port " + String(wsPort) + " from " + WiFi.localIP().toString() + " to " + activeIp.toString() + "\n";
     return rep;
   }
   rep += "[PASS] 3-way TCP handshake succeeded in " + String(tcpMs) + " ms\n\n";
 
   // Step 6: TLS Handshake & Certificate Inspection
   if (wsSecure) {
-    rep += "6. TLS / X.509 Certificate Verification :\n";
+    rep += "6. TLS / X.509 Certificate Verification (" + activeIp.toString() + ") :\n";
     rep += "   - Configured Mode : " + String(g_cfg.tlsInsecure ? "Allow Self-Signed / Insecure" : "Strict CA Verify") + "\n";
     rep += "   - CA Store Loaded : 5 Built-in Root CAs (ISRG X1/X2/YE, GTS R1, DigiCert G2) + " +
            String(g_cfg.customCaPem.length() > 32 ? ("Custom CA (" + String(g_cfg.customCaPem.length()) + " B)") : "No Custom CA") + "\n";
@@ -3245,11 +3447,8 @@ static String runServerConnectionDiag() {
     // Test 6A: Strict CA Verification Probe
     {
       WiFiClientSecure strictClient;
-      if (g_activeCaPemBundle.isEmpty()) rebuildActiveCaBundle();
-      strictClient.setCACert(g_activeCaPemBundle.c_str());
-      strictClient.setTimeout(4);
       unsigned long tlsStart = millis();
-      bool strictOk = strictClient.connect(wsHost.c_str(), wsPort, 4000);
+      bool strictOk = connectTlsToIp(strictClient, activeIp, wsPort, wsHost, false, 4000);
       unsigned long tlsMs = millis() - tlsStart;
       if (strictOk) {
         rep += "   - Strict CA Check : [PASS] Verified chain & hostname '" + wsHost + "' in " + String(tlsMs) + " ms!\n";
@@ -3270,9 +3469,7 @@ static String runServerConnectionDiag() {
     // Test 6B: Inspect Server Peer Certificate
     {
       WiFiClientSecure inspectClient;
-      inspectClient.setInsecure();
-      inspectClient.setTimeout(4);
-      if (inspectClient.connect(wsHost.c_str(), wsPort, 4000)) {
+      if (connectTlsToIp(inspectClient, activeIp, wsPort, wsHost, true, 4000)) {
         const mbedtls_x509_crt* peer = inspectClient.getPeerCertificate();
         if (peer) {
           char crtInfo[512] = {0};
@@ -3301,7 +3498,7 @@ static String runServerConnectionDiag() {
 
   // Step 7: WebSocket Session Status
   rep += "7. Live WebSocket Session (" + g_cfg.serverWsUrl + ") :\n";
-  rep += "   - Status        : " + String(g_wsConnected ? "[PASS] CONNECTED" : "[WARN] DISCONNECTED") + "\n";
+  rep += "   - Status        : " + String(g_wsConnected ? ("[PASS] CONNECTED via " + g_wsRemoteIp) : "[WARN] DISCONNECTED") + "\n";
   rep += "   - Last WS Event : " + g_lastWsError + "\n";
   if (g_wsConnected) {
     rep += "   - Last RX Frame : " + String((millis() - g_lastWsRxMs) / 1000UL) + "s ago (Watchdog threshold: 65s)\n";
@@ -3505,6 +3702,7 @@ static void setupWebServer() {
     const String oldSubnet   = g_cfg.subnet;
     const String oldDns1     = g_cfg.dns1;
     const String oldDns2     = g_cfg.dns2;
+    const bool   oldIpv6     = g_cfg.enableIpv6;
     const String oldNtp1     = g_cfg.ntpServer1;
     const String oldNtp2     = g_cfg.ntpServer2;
     const String oldNtpTz    = g_cfg.ntpTz;
@@ -3526,6 +3724,7 @@ static void setupWebServer() {
     if (doc["ntp_server_2"].is<const char*>()) g_cfg.ntpServer2     = doc["ntp_server_2"].as<String>();
     if (doc["ntp_tz"].is<const char*>())       g_cfg.ntpTz          = doc["ntp_tz"].as<String>();
     if (doc["tls_insecure"].is<bool>())        g_cfg.tlsInsecure    = doc["tls_insecure"].as<bool>();
+    if (doc["ipv6_enabled"].is<bool>())        g_cfg.enableIpv6     = doc["ipv6_enabled"].as<bool>();
     if (doc["custom_ca"].is<const char*>())    g_cfg.customCaPem    = doc["custom_ca"].as<String>();
 
     String newKey = doc["api_key"] | "";
@@ -3547,6 +3746,7 @@ static void setupWebServer() {
                              (oldSubnet != g_cfg.subnet) ||
                              (oldDns1 != g_cfg.dns1) ||
                              (oldDns2 != g_cfg.dns2) ||
+                             (oldIpv6 != g_cfg.enableIpv6) ||
                              (WiFi.status() != WL_CONNECTED && g_cfg.wifiSsid.length() > 0);
     const bool ntpChanged = (oldNtp1 != g_cfg.ntpServer1) ||
                             (oldNtp2 != g_cfg.ntpServer2) ||
@@ -3910,6 +4110,7 @@ void loop() {
   }
   if (WiFi.status() != WL_CONNECTED) {
     g_wifiStaConnectedMs = 0;
+    g_gotGlobalIpv6Logged = false;
     if (g_wifiStaDisconnectedMs == 0) {
       g_wifiStaDisconnectedMs = now;
     }
@@ -3927,6 +4128,14 @@ void loop() {
       g_wifiStaConnectedMs = now;
       applyCustomDnsServers();
       initArduinoOTA();
+    }
+    if (g_cfg.enableIpv6 && !g_gotGlobalIpv6Logged && hasGlobalIpv6()) {
+      g_gotGlobalIpv6Logged = true;
+      String v6 = getGlobalIpv6Str();
+      logEvent("WIFI", "Acquired global IPv6 (SLAAC): %s", v6.c_str());
+      if (!g_wsConnected) {
+        g_lastWsAttemptMs = now - WS_RECONNECT_INTERVAL_MS - 1;
+      }
     }
     if (g_apActive && (now - g_wifiStaConnectedMs >= RESCUE_AP_IDLE_OFF_MS)) {
       if (WiFi.softAPgetStationNum() == 0) {
