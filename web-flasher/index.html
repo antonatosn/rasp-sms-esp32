@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#09090b">
+  <title>RaspSMS — ESP32 USB Web Flasher & Firmware Hub</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #09090b;
+      --bg-raised: #0e0e11;
+      --bg-subtle: #121216;
+      --bg-hover: #18181b;
+      --border: #232327;
+      --border-strong: #323238;
+      --fg: #e4e4e7;
+      --fg-strong: #fafafa;
+      --fg-muted: #a1a1aa;
+      --fg-subtle: #71717a;
+      --primary-bg: #fafafa;
+      --primary-fg: #09090b;
+      --primary-hover: #d4d4d8;
+      --ok: #10b981;
+      --ok-bg: rgba(16, 185, 129, 0.10);
+      --ok-border: rgba(16, 185, 129, 0.30);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.10);
+      --warn-border: rgba(245, 158, 11, 0.32);
+      --err: #ef4444;
+      --err-bg: rgba(239, 68, 68, 0.10);
+      --err-border: rgba(239, 68, 68, 0.32);
+      --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      --radius: 8px;
+      --radius-sm: 6px;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--fg);
+      font-family: var(--font-sans); font-size: 14px; line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--fg-strong); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .mono { font-family: var(--font-mono); }
+    .muted { color: var(--fg-muted); }
+    .subtle { color: var(--fg-subtle); }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
+
+    header.topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding-bottom: 18px; margin-bottom: 20px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 600; color: var(--fg-strong); letter-spacing: -0.01em; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      background: var(--bg-subtle); border: 1px solid var(--border-strong); color: var(--fg);
+    }
+    .badge.ok { background: var(--ok-bg); border-color: var(--ok-border); color: #34d399; }
+    .badge.warn { background: var(--warn-bg); border-color: var(--warn-border); color: #fbbf24; }
+    .badge.err { background: var(--err-bg); border-color: var(--err-border); color: #f87171; }
+
+    .banner {
+      padding: 12px 14px; border-radius: var(--radius); margin-bottom: 18px;
+      border: 1px solid var(--warn-border); background: var(--warn-bg); color: #fde68a; font-size: 13px;
+    }
+    .banner.hidden { display: none; }
+
+    .card {
+      background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 18px; margin-bottom: 16px;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .card-head h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--fg-strong); }
+
+    .url-row {
+      display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .input, .select {
+      background: var(--bg); color: var(--fg-strong); border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm); padding: 8px 11px; font-size: 13px; outline: none;
+    }
+    .input:focus, .select:focus { border-color: #71717a; }
+    .url-row .input { flex: 1 1 320px; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      padding: 8px 13px; border-radius: var(--radius-sm); font-size: 13px; font-weight: 500;
+      cursor: pointer; border: 1px solid var(--border-strong);
+      background: var(--bg-subtle); color: var(--fg-strong); transition: background 0.12s, border-color 0.12s;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-hover); border-color: #52525b; text-decoration: none; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--primary-bg); color: var(--primary-fg); border-color: var(--primary-bg); }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+    .btn-danger { border-color: var(--err-border); color: #f87171; }
+    .btn-danger:hover:not(:disabled) { background: var(--err-bg); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    .btn-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+    .meta-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 10px 16px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    .meta-item .k { color: var(--fg-subtle); display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .meta-item .v { color: var(--fg); word-break: break-all; }
+
+    details.parts { margin-top: 12px; font-size: 12.5px; }
+    details.parts summary { cursor: pointer; color: var(--fg-muted); user-select: none; }
+    table.part-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }
+    table.part-table th, table.part-table td {
+      text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border);
+    }
+    table.part-table th { color: var(--fg-subtle); font-weight: 500; }
+
+    .form-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px; margin-bottom: 14px;
+    }
+    .field label { display: block; font-size: 12px; color: var(--fg-muted); margin-bottom: 5px; }
+    .field .select, .field .input { width: 100%; }
+    .custom-box {
+      padding: 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius-sm);
+      margin-bottom: 14px; background: var(--bg);
+    }
+    .custom-box.hidden { display: none; }
+
+    .note {
+      font-size: 12.5px; color: var(--fg-muted); padding: 9px 12px; border-radius: var(--radius-sm);
+      background: var(--bg); border: 1px solid var(--border); margin-bottom: 14px;
+    }
+    .note strong { color: var(--fg-strong); }
+
+    .progress-wrap { margin-top: 14px; }
+    .progress-wrap.hidden { display: none; }
+    .progress-meta { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 6px; color: var(--fg-muted); }
+    .progress-track {
+      height: 8px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%; width: 0%; background: var(--ok); transition: width 0.12s linear;
+    }
+
+    pre.console {
+      margin: 12px 0 0; padding: 12px; height: 240px; overflow: auto;
+      background: #050507; border: 1px solid var(--border); border-radius: var(--radius-sm);
+      font-family: var(--font-mono); font-size: 12px; line-height: 1.45; color: #d4d4d8;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    pre.console.tall { height: 280px; }
+
+    .toast {
+      position: fixed; right: 16px; bottom: 16px; z-index: 99;
+      padding: 10px 14px; border-radius: var(--radius-sm);
+      background: var(--fg-strong); color: var(--bg); font-size: 13px; font-weight: 500;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+      opacity: 0; transform: translateY(8px); pointer-events: none;
+      transition: opacity 0.16s, transform 0.16s;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    footer { margin-top: 24px; font-size: 12px; color: var(--fg-subtle); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <h1>ESP32 USB Web Flasher</h1>
+        <span class="badge mono" id="fw_badge">Loading…</span>
+      </div>
+      <div class="btn-group">
+        <a class="btn btn-sm" href="/">← Back to SMS Gateway</a>
+      </div>
+    </header>
+
+    <div id="browser_warn" class="banner hidden">
+      <strong>Web Serial API not detected.</strong> Direct USB flashing requires a desktop Chromium browser
+      (<strong>Google Chrome</strong>, <strong>Microsoft Edge</strong>, or <strong>Brave</strong>) over HTTPS.
+      You can still copy the OTA URL or download the <code>.bin</code> files below.
+    </div>
+
+    <!-- Section 1: Handy Firmware URL & Direct Downloads -->
+    <section class="card">
+      <div class="card-head">
+        <h2>Firmware Downloads &amp; OTA URL</h2>
+        <span class="badge ok mono" id="target_badge">LILYGO T-Call ESP32 · 4 MB</span>
+      </div>
+
+      <label for="ota_url_input" class="muted" style="display:block;font-size:12px;margin-bottom:5px;">
+        Direct HTTPS OTA Pull URL (paste into ESP32 Web UI → Firmware → Pull URL, or SMS Gateway → OTA Pull)
+      </label>
+      <div class="url-row">
+        <input id="ota_url_input" class="input mono" type="text" readonly value="">
+        <button id="btn_copy_url" class="btn btn-primary" type="button">Copy OTA URL</button>
+      </div>
+
+      <div class="btn-group">
+        <a id="dl_app" class="btn" href="/firmware/lilygo_tcall_relay.bin" download>Download App .bin (OTA)</a>
+        <a id="dl_merged" class="btn" href="/firmware/lilygo_tcall_relay.merged.bin" download>Download Merged .bin (4 MB)</a>
+        <button id="btn_copy_sha" class="btn btn-sm" type="button">Copy App SHA-256</button>
+      </div>
+
+      <div class="meta-grid">
+        <div class="meta-item"><span class="k">Version</span><span class="v mono" id="meta_ver">—</span></div>
+        <div class="meta-item"><span class="k">Built (UTC)</span><span class="v mono" id="meta_built">—</span></div>
+        <div class="meta-item"><span class="k">App Binary Size</span><span class="v mono" id="meta_size">—</span></div>
+        <div class="meta-item"><span class="k">App SHA-256</span><span class="v mono" id="meta_sha">—</span></div>
+      </div>
+
+      <details class="parts">
+        <summary>Flash partition layout (NVS at 0x9000 is preserved on upgrade)</summary>
+        <table class="part-table mono">
+          <thead>
+            <tr><th>Offset</th><th>Region</th><th>File</th><th>Size</th></tr>
+          </thead>
+          <tbody id="part_tbody"></tbody>
+        </table>
+      </details>
+    </section>
+
+    <!-- Section 2: Chrome WebSerial Flasher -->
+    <section class="card">
+      <div class="card-head">
+        <h2>Flash via USB (Chrome WebSerial)</h2>
+        <span class="badge mono" id="chip_badge">No device connected</span>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="flash_mode">Flash Mode</label>
+          <select id="flash_mode" class="select">
+            <option value="upgrade" selected>Upgrade (Preserve NVS — keeps Wi-Fi, Node ID &amp; API Key)</option>
+            <option value="clean">Clean Install (Erase entire flash — resets NVS)</option>
+            <option value="custom">Custom local .bin file from this PC</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="baud_rate">Upload Baud Rate</label>
+          <select id="baud_rate" class="select mono">
+            <option value="460800" selected>460800 bps (Fast, ~25s)</option>
+            <option value="230400">230400 bps (Balanced)</option>
+            <option value="115200">115200 bps (Safe fallback)</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="custom_box" class="custom-box hidden">
+        <div class="form-grid" style="margin-bottom:0;">
+          <div class="field">
+            <label for="custom_file">Select local .bin firmware</label>
+            <input id="custom_file" class="input" type="file" accept=".bin">
+          </div>
+          <div class="field">
+            <label for="custom_offset">Flash Offset</label>
+            <select id="custom_offset" class="select mono">
+              <option value="0x10000" selected>0x10000 — App partition (OTA .bin, preserves NVS)</option>
+              <option value="0x0">0x0 — Full merged flash image (.merged.bin)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="note" id="mode_hint">
+        <strong>Upgrade mode:</strong> writes bootloader (<code>0x1000</code>), partition table (<code>0x8000</code>),
+        <code>boot_app0</code> (<code>0xE000</code>), and app firmware (<code>0x10000</code>) with full MD5 verification.
+        Your saved NVS Wi-Fi credentials, Node ID, and Server API Key at <code>0x9000</code> remain untouched.
+        Close Arduino IDE / PuTTY if they are holding the COM port.
+      </div>
+
+      <div class="btn-group">
+        <button id="btn_flash" class="btn btn-primary" type="button">Connect USB &amp; Flash</button>
+        <button id="btn_clear_flash_log" class="btn btn-sm" type="button">Clear Log</button>
+      </div>
+
+      <div id="progress_wrap" class="progress-wrap hidden">
+        <div class="progress-meta">
+          <span id="progress_label">Preparing…</span>
+          <span class="mono" id="progress_pct">0%</span>
+        </div>
+        <div class="progress-track"><div id="progress_fill" class="progress-fill"></div></div>
+      </div>
+
+      <pre id="flash_log" class="console">Ready. Plug your LILYGO T-Call ESP32 into USB (CP210x / CH340) and click "Connect USB &amp; Flash".</pre>
+    </section>
+
+    <!-- Section 3: Built-in 115200-baud Serial Monitor -->
+    <section class="card">
+      <div class="card-head">
+        <h2>USB Serial Monitor (115200 baud)</h2>
+        <span class="badge mono" id="mon_badge">Disconnected</span>
+      </div>
+      <div class="btn-group">
+        <button id="btn_mon_start" class="btn" type="button">Connect Serial Monitor</button>
+        <button id="btn_mon_reset" class="btn" type="button" disabled>Reset Board (RTS)</button>
+        <button id="btn_mon_stop" class="btn btn-danger" type="button" disabled>Disconnect</button>
+        <button id="btn_mon_copy" class="btn btn-sm" type="button">Copy Output</button>
+        <button id="btn_mon_clear" class="btn btn-sm" type="button">Clear</button>
+      </div>
+      <pre id="mon_log" class="console tall">Click "Connect Serial Monitor" after flashing to inspect ESP32 boot logs, Wi-Fi / IPv6 SLAAC status, and WSS connection.</pre>
+    </section>
+
+    <footer>
+      <span>Powered by self-hosted <code>esptool-js</code> (zero external CDNs · Web Serial API)</span>
+      <a href="/firmware/manifest.json" class="mono">manifest.json</a>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
