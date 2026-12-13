@@ -56,7 +56,7 @@
   #include "config.example.h"
 #endif
 
-#define FIRMWARE_VERSION     "2.7.1-sms-fix"
+#define FIRMWARE_VERSION     "2.7.2-pwr-fix"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -319,6 +319,8 @@ static unsigned long    g_lastPmuPollMs          = 0;
 static bool             g_prevPowerStateInit     = false;
 static bool             g_prevUsbPower           = true;
 static bool             g_prevCharging           = false;
+static uint8_t          g_adcUsbLowStreak        = 0;
+static uint8_t          g_adcUsbHighStreak       = 0;
 static unsigned long    g_lastWsRxMs             = 0;
 static unsigned long    g_lastWifiRetryMs        = 0;
 static unsigned long    g_wifiStaConnectedMs     = 0;
@@ -970,15 +972,51 @@ static bool configureIP5306Ups() {
 static int readBatteryAdcMv() {
   analogReadResolution(12);
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
-  uint32_t sum = 0;
-  constexpr int kSamples = 32;
+  constexpr int kSamples = 15;
+  int samples[kSamples];
   for (int i = 0; i < kSamples; i++) {
-    sum += analogReadMilliVolts(BAT_ADC_PIN);
-    delay(1);
+    samples[i] = (int)analogReadMilliVolts(BAT_ADC_PIN);
+    delay(2);
   }
-  int pinMv = (int)(sum / kSamples);
+  // Insertion sort and average the middle 5 samples (trimmed median rejects 577us GSM TX dips)
+  for (int i = 1; i < kSamples; i++) {
+    int key = samples[i];
+    int j = i - 1;
+    while (j >= 0 && samples[j] > key) {
+      samples[j + 1] = samples[j];
+      j--;
+    }
+    samples[j + 1] = key;
+  }
+  uint32_t midSum = 0;
+  for (int i = 5; i < 10; i++) {
+    midSum += samples[i];
+  }
+  int pinMv = (int)(midSum / 5);
   // Standard T-Call 1:2 resistive divider (100k/100k) -> battery mV = pinMv * 2
   return pinMv * 2;
+}
+
+static void recoverI2CBus() {
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, INPUT_PULLUP);
+  delayMicroseconds(10);
+  if (digitalRead(I2C_SDA) == LOW) {
+    pinMode(I2C_SCL, OUTPUT);
+    for (int i = 0; i < 9; i++) {
+      digitalWrite(I2C_SCL, LOW);
+      delayMicroseconds(10);
+      digitalWrite(I2C_SCL, HIGH);
+      delayMicroseconds(10);
+    }
+    pinMode(I2C_SDA, OUTPUT);
+    digitalWrite(I2C_SDA, LOW);
+    delayMicroseconds(10);
+    digitalWrite(I2C_SCL, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(I2C_SDA, HIGH);
+    delayMicroseconds(10);
+  }
 }
 
 static String scanI2CBus() {
@@ -997,6 +1035,7 @@ static String scanI2CBus() {
 static bool readPMUBattery(bool trackTransitions = true);
 
 static void initPMU() {
+  recoverI2CBus();
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000); // 100 kHz recommended for IP5306-I2C stability
   delay(50);
@@ -1115,25 +1154,7 @@ static bool readPMUBattery(bool trackTransitions) {
         g_state.powerSource = "Battery";
       }
     }
-  } else if (g_state.adcBatValid) {
-    int adcMv = readBatteryAdcMv();
-    if (adcMv >= 2600 && adcMv <= 4500) {
-      readOk = true;
-      g_state.adcBatMv = adcMv;
-      g_state.batteryMv = adcMv;
-      g_state.batteryPct = lipoMvToPct(adcMv);
-      g_state.batteryPresent = true;
-      // Apply 45 mV hysteresis around 4.18 V to avoid flicker when battery sits near full charge
-      if (!g_state.usbPower && adcMv >= 4185) {
-        g_state.usbPower = true;
-      } else if (g_state.usbPower && adcMv < 4140) {
-        g_state.usbPower = false;
-      }
-      g_state.batteryFull = g_state.usbPower && (adcMv >= 4210);
-      g_state.charging = g_state.usbPower && !g_state.batteryFull;
-      g_state.powerSource = g_state.batteryFull ? "USB (Full)" : (g_state.usbPower ? "USB / Charged" : "Battery / Direct");
-    }
-  } else if (g_state.pmuType.startsWith("IP5306")) {
+  } else if (g_state.pmuType.startsWith("IP5306 (v1.3)")) {
     uint8_t r70 = 0, r71 = 0, r78 = 0;
     if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, r70) &&
         readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ1, r71) &&
@@ -1173,6 +1194,15 @@ static bool readPMUBattery(bool trackTransitions) {
       g_state.batteryPct     = pct;
       g_state.batteryPresent = (!chgEn) || (pct > 0) || chgFull;
 
+      // Also sample trimmed-median GPIO35 ADC for millivolt telemetry if divider is populated
+      if (g_state.adcBatValid) {
+        int adcMv = readBatteryAdcMv();
+        if (adcMv >= 2600 && adcMv <= 4500) {
+          g_state.adcBatMv = adcMv;
+          g_state.batteryMv = adcMv;
+        }
+      }
+
       if (g_state.charging) {
         g_state.powerSource = "USB (Charging)";
       } else if (g_state.usbPower && g_state.batteryFull) {
@@ -1193,15 +1223,34 @@ static bool readPMUBattery(bool trackTransitions) {
       g_state.batteryMv = adcMv;
       g_state.batteryPct = lipoMvToPct(adcMv);
       g_state.batteryPresent = true;
-      // Apply 45 mV hysteresis around 4.18 V to avoid flicker when battery sits near full charge
-      if (!g_state.usbPower && adcMv >= 4185) {
-        g_state.usbPower = true;
-      } else if (g_state.usbPower && adcMv < 4140) {
-        g_state.usbPower = false;
+      // Debounce USB loss/restore across 3 consecutive polls (~6s) to ignore GSM TX spikes
+      if (adcMv >= 4180) {
+        g_adcUsbLowStreak = 0;
+        if (!g_state.usbPower) {
+          g_adcUsbHighStreak++;
+          if (g_adcUsbHighStreak >= 2) {
+            g_state.usbPower = true;
+            g_adcUsbHighStreak = 0;
+          }
+        }
+      } else if (adcMv < 4120) {
+        g_adcUsbHighStreak = 0;
+        if (g_state.usbPower) {
+          g_adcUsbLowStreak++;
+          if (g_adcUsbLowStreak >= 3) {
+            g_state.usbPower = false;
+            g_adcUsbLowStreak = 0;
+          }
+        }
+      } else {
+        g_adcUsbLowStreak = 0;
+        g_adcUsbHighStreak = 0;
       }
-      g_state.batteryFull = g_state.usbPower && (adcMv >= 4210);
+      g_state.batteryFull = g_state.usbPower && (adcMv >= 4205);
       g_state.charging = g_state.usbPower && !g_state.batteryFull;
-      g_state.powerSource = g_state.batteryFull ? "USB (Full)" : (g_state.usbPower ? "USB / Charged" : "Battery / Direct");
+      g_state.powerSource = g_state.batteryFull
+          ? "USB (Full)"
+          : (g_state.usbPower ? "USB (Charging)" : "Battery / Direct");
     }
   }
 
