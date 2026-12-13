@@ -56,7 +56,7 @@
   #include "config.example.h"
 #endif
 
-#define FIRMWARE_VERSION     "2.7.0-ipv6"
+#define FIRMWARE_VERSION     "2.7.1-sms-fix"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -332,6 +332,11 @@ static bool             g_sntpConfigured         = false;
 static bool             g_simSmsConfigured       = false;
 static String           g_cachedHostSuffix       = "";
 static uint8_t          g_multipartRef           = 1;
+static String           g_pendingSmsAckId        = "";
+static bool             g_pendingSmsAcked        = false;
+static bool             g_pendingSmsAckOk        = false;
+static uint32_t         g_smsEventSeq            = 0;
+static bool             g_pollingSms             = false;
 
 // Watchdog counters & timestamps
 static int              g_atFailStreak           = 0;
@@ -374,6 +379,7 @@ void configureNtpTime(bool waitForSync = false);
 bool performHttpUrlOta(const String& binUrl, String& outError);
 static bool isSystemTimeValid();
 static void logEvent(const char* tag, const char* fmt, ...);
+static void wsPollIncoming();
 
 // ============================================================================
 // Circular Event Logger Implementation
@@ -1652,16 +1658,91 @@ static String decodeBcdPhone(const String& hexDigits, uint8_t toa) {
   return out;
 }
 
-static void utf16ToUtf8(uint16_t codepoint, String& out) {
+static void appendUtf8Codepoint(uint32_t codepoint, String& out) {
+  if (codepoint == 0 || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) {
+    return;
+  }
   if (codepoint < 0x80) {
     out += (char)codepoint;
   } else if (codepoint < 0x800) {
     out += (char)(0xC0 | (codepoint >> 6));
     out += (char)(0x80 | (codepoint & 0x3F));
-  } else {
+  } else if (codepoint < 0x10000) {
     out += (char)(0xE0 | (codepoint >> 12));
     out += (char)(0x80 | ((codepoint >> 6) & 0x3F));
     out += (char)(0x80 | (codepoint & 0x3F));
+  } else {
+    out += (char)(0xF0 | (codepoint >> 18));
+    out += (char)(0x80 | ((codepoint >> 12) & 0x3F));
+    out += (char)(0x80 | ((codepoint >> 6) & 0x3F));
+    out += (char)(0x80 | (codepoint & 0x3F));
+  }
+}
+
+static void utf16ToUtf8(uint16_t codepoint, String& out) {
+  appendUtf8Codepoint((uint32_t)codepoint, out);
+}
+
+// 3GPP TS 23.038 GSM 7-bit default alphabet -> Unicode code points
+static const uint16_t GSM7_BASIC_CP[128] = {
+  0x0040, 0x00A3, 0x0024, 0x00A5, 0x00E8, 0x00E9, 0x00F9, 0x00EC,
+  0x00F2, 0x00C7, 0x000A, 0x00D8, 0x00F8, 0x000D, 0x00C5, 0x00E5,
+  0x0394, 0x005F, 0x03A6, 0x0393, 0x039B, 0x03A9, 0x03A0, 0x03A8,
+  0x03A3, 0x0398, 0x039E, 0x001B, 0x00C6, 0x00E6, 0x00DF, 0x00C9,
+  0x0020, 0x0021, 0x0022, 0x0023, 0x00A4, 0x0025, 0x0026, 0x0027,
+  0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,
+  0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
+  0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
+  0x00A1, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047,
+  0x0048, 0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F,
+  0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
+  0x0058, 0x0059, 0x005A, 0x00C4, 0x00D6, 0x00D1, 0x00DC, 0x00A7,
+  0x00BF, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067,
+  0x0068, 0x0069, 0x006A, 0x006B, 0x006C, 0x006D, 0x006E, 0x006F,
+  0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077,
+  0x0078, 0x0079, 0x007A, 0x00E4, 0x00F6, 0x00F1, 0x00FC, 0x00E0
+};
+
+static uint16_t mapGsm7ExtensionCp(uint8_t ext) {
+  switch (ext) {
+    case 0x0A: return 0x000C; // Form feed
+    case 0x14: return 0x005E; // ^
+    case 0x28: return 0x007B; // {
+    case 0x29: return 0x007D; // }
+    case 0x2F: return 0x005C; // '\'
+    case 0x3C: return 0x005B; // [
+    case 0x3D: return 0x007E; // ~
+    case 0x3E: return 0x005D; // ]
+    case 0x40: return 0x007C; // |
+    case 0x65: return 0x20AC; // €
+    default:   return (ext < 128) ? GSM7_BASIC_CP[ext] : 0x0020;
+  }
+}
+
+static void decodeGsm7Packed(const String& pdu, int hexStart, int totalSeptets, int skipSeptets,
+                             bool trimTrailingZeroPad, String& out) {
+  int maxBytes = ((int)pdu.length() - hexStart) / 2;
+  int byteCount = min(maxBytes, (totalSeptets * 7 + 7) / 8);
+  bool escaped = false;
+  for (int s = skipSeptets; s < totalSeptets; s++) {
+    int bitIndex = s * 7;
+    int byteIndex = bitIndex / 8;
+    int shift = bitIndex % 8;
+    if (byteIndex >= byteCount) break;
+    uint8_t b0 = hexByte(pdu, hexStart + byteIndex * 2);
+    uint8_t b1 = (byteIndex + 1 < byteCount) ? hexByte(pdu, hexStart + (byteIndex + 1) * 2) : 0;
+    uint8_t septet = ((b0 >> shift) | (b1 << (8 - shift))) & 0x7F;
+    if (trimTrailingZeroPad && s == totalSeptets - 1 && septet == 0x00 && !escaped) {
+      break;
+    }
+    if (escaped) {
+      appendUtf8Codepoint(mapGsm7ExtensionCp(septet), out);
+      escaped = false;
+    } else if (septet == 0x1B) {
+      escaped = true;
+    } else {
+      appendUtf8Codepoint(GSM7_BASIC_CP[septet], out);
+    }
   }
 }
 
@@ -1836,10 +1917,19 @@ bool sendSmsPdu(const String& recipient, const String& text, String& outError, J
   return true;
 }
 
-static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outText) {
+static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outText,
+                             String& outUdh, String& outSmsc) {
+  outSender = "";
+  outText = "";
+  outUdh = "";
+  outSmsc = "";
   if (pdu.length() < 20) return false;
   int idx = 0;
   uint8_t smscLen = hexByte(pdu, idx);
+  if (smscLen >= 2 && idx + 2 + (smscLen * 2) <= (int)pdu.length()) {
+    uint8_t smscToa = hexByte(pdu, idx + 2);
+    outSmsc = decodeBcdPhone(pdu.substring(idx + 4, idx + 2 + (smscLen * 2)), smscToa);
+  }
   idx += 2 + (smscLen * 2);
   if (idx + 6 > (int)pdu.length()) return false;
 
@@ -1854,7 +1944,15 @@ static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outTe
   int oaHexLen = (oaDigits + 1) & ~1;
   if (idx + oaHexLen > (int)pdu.length()) return false;
 
-  outSender = decodeBcdPhone(pdu.substring(idx, idx + oaHexLen), oaToa);
+  if ((oaToa & 0x70) == 0x50) {
+    // Alphanumeric GSM-7 sender ID (e.g. Viva, CUinfo, GOVGR, Vodafone)
+    int septets = ((int)oaDigits * 4) / 7;
+    bool trimPad = ((((int)oaDigits * 4) % 7) == 0 && ((oaHexLen / 2) % 7 == 0));
+    decodeGsm7Packed(pdu, idx, septets, 0, trimPad, outSender);
+    outSender.trim();
+  } else {
+    outSender = decodeBcdPhone(pdu.substring(idx, idx + oaHexLen), oaToa);
+  }
   idx += oaHexLen;
 
   idx += 2; // PID
@@ -1870,42 +1968,48 @@ static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outTe
   int udSkipBytes = 0;
   if (hasUdhi && udStart + 2 <= (int)pdu.length()) {
     uint8_t udhl = hexByte(pdu, udStart);
-    udSkipBytes = 1 + udhl;
+    int skipCandidate = 1 + udhl;
+    if (udStart + (skipCandidate * 2) <= (int)pdu.length()) {
+      udSkipBytes = skipCandidate;
+      outUdh = pdu.substring(udStart, udStart + (udSkipBytes * 2));
+      outUdh.toUpperCase();
+    }
   }
 
-  outText = "";
-  bool isUcs2 = ((dcs & 0x0C) == 0x08);
-  bool is8bit = ((dcs & 0x0C) == 0x04);
+  uint8_t dcsGroup = dcs & 0xF0;
+  bool isUcs2 = (dcsGroup != 0xF0) && ((dcs & 0x0C) == 0x08);
+  bool is8bit = (dcsGroup == 0xF0) ? ((dcs & 0x04) != 0) : ((dcs & 0x0C) == 0x04);
 
   if (isUcs2) {
     int pos = udStart + (udSkipBytes * 2);
     int endPos = min((int)pdu.length(), udStart + (udl * 2));
     while (pos + 3 < endPos) {
       uint16_t cp = ((uint16_t)hexByte(pdu, pos) << 8) | hexByte(pdu, pos + 2);
-      utf16ToUtf8(cp, outText);
       pos += 4;
+      if (cp >= 0xD800 && cp <= 0xDBFF && pos + 3 < endPos) {
+        uint16_t low = ((uint16_t)hexByte(pdu, pos) << 8) | hexByte(pdu, pos + 2);
+        if (low >= 0xDC00 && low <= 0xDFFF) {
+          pos += 4;
+          uint32_t fullCp = 0x10000UL + (((uint32_t)(cp - 0xD800) << 10) | (low - 0xDC00));
+          appendUtf8Codepoint(fullCp, outText);
+          continue;
+        }
+      }
+      appendUtf8Codepoint((uint32_t)cp, outText);
     }
   } else if (is8bit) {
     int pos = udStart + (udSkipBytes * 2);
     int endPos = min((int)pdu.length(), udStart + (udl * 2));
     while (pos + 1 < endPos) {
-      outText += (char)hexByte(pdu, pos);
+      uint8_t b = hexByte(pdu, pos);
       pos += 2;
+      if (b >= 0x20 || b == '\n' || b == '\r' || b == '\t') {
+        appendUtf8Codepoint((uint32_t)b, outText);
+      }
     }
   } else {
-    int totalSeptets = udl;
     int skipSeptets = (udSkipBytes > 0) ? ((udSkipBytes * 8 + 6) / 7) : 0;
-    int byteCount = (totalSeptets * 7 + 7) / 8;
-    for (int s = skipSeptets; s < totalSeptets; s++) {
-      int bitIndex = s * 7;
-      int byteIndex = bitIndex / 8;
-      int shift = bitIndex % 8;
-      if (byteIndex >= byteCount) break;
-      uint8_t b0 = hexByte(pdu, udStart + byteIndex * 2);
-      uint8_t b1 = (byteIndex + 1 < byteCount) ? hexByte(pdu, udStart + (byteIndex + 1) * 2) : 0;
-      uint8_t septet = ((b0 >> shift) | (b1 << (8 - shift))) & 0x7F;
-      outText += (char)(septet == 0x00 ? '@' : septet);
-    }
+    decodeGsm7Packed(pdu, udStart, (int)udl, skipSeptets, false, outText);
   }
   return true;
 }
@@ -2481,20 +2585,45 @@ static void sendHeartbeatTelemetry() {
   }
 }
 
-static bool reportInboundSmsToServer(const String& sender, const String& text) {
+static bool reportInboundSmsToServer(const String& sender, const String& text,
+                                     const String& pduHex, const String& udhHex, const String& smsc) {
+  String eventId = g_cfg.nodeId + "-" + String(millis()) + "-" + String(++g_smsEventSeq);
   JsonDocument doc;
   doc["type"]      = "sms_received";
+  doc["event_id"]  = eventId;
   doc["node_id"]   = g_cfg.nodeId;
   doc["imsi"]      = g_state.imsi;
   doc["sender"]    = sender;
   doc["text"]      = text;
+  if (udhHex.length() > 0) doc["udh"] = udhHex;
+  if (smsc.length() > 0)   doc["smsc"] = smsc;
+  if (pduHex.length() > 0) doc["pdu"] = pduHex;
   doc["timestamp"] = getIsoTimestampUtc();
 
   String json;
   serializeJson(doc, json);
 
-  if (g_wsConnected && wsSendText(json)) {
-    return true;
+  if (g_wsConnected) {
+    g_pendingSmsAckId = eventId;
+    g_pendingSmsAcked = false;
+    g_pendingSmsAckOk = false;
+    if (wsSendText(json)) {
+      unsigned long waitStart = millis();
+      while (millis() - waitStart < 4000 && g_wsConnected && !g_pendingSmsAcked) {
+        feedWatchdog();
+        wsPollIncoming();
+        delay(15);
+      }
+      bool confirmed = (g_pendingSmsAcked && g_pendingSmsAckOk);
+      g_pendingSmsAckId = "";
+      if (confirmed) {
+        return true;
+      }
+      logEvent("SMS", "WS delivery ACK missing for %s (connected=%d) -> trying HTTPS fallback",
+               eventId.c_str(), g_wsConnected ? 1 : 0);
+    } else {
+      g_pendingSmsAckId = "";
+    }
   }
   if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
     int code = httpPostJson(buildHttpEndpoint("/api/esp32/events"), json);
@@ -2529,6 +2658,15 @@ static void handleServerMessage(const String& payload) {
 
   String type = doc["type"] | "";
   String cmdId = doc["cmd_id"] | "";
+
+  if (type == "ack") {
+    String evId = doc["event_id"] | "";
+    if (evId.length() > 0 && evId == g_pendingSmsAckId) {
+      g_pendingSmsAcked = true;
+      g_pendingSmsAckOk = doc["ok"] | true;
+    }
+    return;
+  }
 
   if (type == "ping") {
     JsonDocument pong;
@@ -3013,7 +3151,9 @@ static void wsPollIncoming() {
 // Poll SIM800 Unread / Stored SMS Messages (AT+CMGL=4)
 // ============================================================================
 void pollSimSmsMessages() {
+  if (g_pollingSms) return;
   if (!g_state.modemReady || g_state.cpinStatus != "READY") return;
+  g_pollingSms = true;
   String resp = sendAT("AT+CMGL=4", 5000);
   int pos = 0;
   while (true) {
@@ -3034,16 +3174,20 @@ void pollSimSmsMessages() {
     pduLine.trim();
 
     if (pduLine.length() > 16) {
-      String sender, text;
-      if (decodeDeliverPdu(pduLine, sender, text)) {
-        logEvent("SMS", "Inbound SMS idx=%d from=%s", msgIndex, sender.c_str());
-        if (reportInboundSmsToServer(sender, text) && msgIndex >= 0) {
+      String sender, text, udh, smsc;
+      if (decodeDeliverPdu(pduLine, sender, text, udh, smsc)) {
+        logEvent("SMS", "Inbound SMS idx=%d from=%s%s", msgIndex, sender.c_str(),
+                 udh.length() > 0 ? " (multipart)" : "");
+        if (reportInboundSmsToServer(sender, text, pduLine, udh, smsc) && msgIndex >= 0) {
           sendAT(String("AT+CMGD=") + String(msgIndex), 2000);
+        } else {
+          logEvent("SMS", "Keeping SMS idx=%d on SIM (delivery not confirmed by server)", msgIndex);
         }
       }
     }
     pos = pduEnd + 1;
   }
+  g_pollingSms = false;
 }
 
 // ============================================================================
