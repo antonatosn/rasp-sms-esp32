@@ -1327,8 +1327,8 @@ async function saveConfig() {
     tls_insecure: $('cf_tls').value === '1',
     custom_ca: $('cf_ca').value.trim(),
     sim_pin: $('cf_pin').value.trim(),
-    api_key: $('cf_key').value,
-    ota_pass: $('cf_otapass').value,
+    api_key: $('cf_key').value.trim(),
+    ota_pass: $('cf_otapass').value.trim(),
     ntp_server_1: $('cf_ntp1').value.trim(),
     ntp_server_2: $('cf_ntp2').value.trim(),
     ntp_tz: $('cf_tz').value.trim(),
@@ -1339,6 +1339,9 @@ async function saveConfig() {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
     });
     const d = await r.json();
+    if (!r.ok || d.ok === false) {
+      throw new Error(d.message || ('HTTP ' + r.status));
+    }
     msg.textContent = d.message || 'Saved';
     toast(d.message || 'Configuration saved to NVS');
     $('cf_pass').value = '';

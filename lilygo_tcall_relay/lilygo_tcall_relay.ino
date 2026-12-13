@@ -56,7 +56,7 @@
   #include "config.example.h"
 #endif
 
-#define FIRMWARE_VERSION     "2.6.0-locate-led"
+#define FIRMWARE_VERSION     "2.6.1-locate-led"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -320,6 +320,8 @@ static unsigned long    g_lastWsRxMs             = 0;
 static unsigned long    g_lastWifiRetryMs        = 0;
 static unsigned long    g_wifiStaConnectedMs     = 0;
 static unsigned long    g_wifiStaDisconnectedMs  = 0;
+static bool             g_pendingWifiReconnect   = false;
+static unsigned long    g_pendingWifiReconnectAt = 0;
 static unsigned long    g_lastNtpSyncMs          = 0;
 static bool             g_ntpSynced              = false;
 static volatile bool    g_sntpSyncEvent          = false;
@@ -3495,6 +3497,18 @@ static void setupWebServer() {
       g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"Invalid JSON\"}");
       return;
     }
+
+    const String oldSsid     = g_cfg.wifiSsid;
+    const String oldPass     = g_cfg.wifiPass;
+    const String oldStaticIp = g_cfg.staticIp;
+    const String oldGateway  = g_cfg.gateway;
+    const String oldSubnet   = g_cfg.subnet;
+    const String oldDns1     = g_cfg.dns1;
+    const String oldDns2     = g_cfg.dns2;
+    const String oldNtp1     = g_cfg.ntpServer1;
+    const String oldNtp2     = g_cfg.ntpServer2;
+    const String oldNtpTz    = g_cfg.ntpTz;
+
     if (doc["wifi_ssid"].is<const char*>()) g_cfg.wifiSsid = doc["wifi_ssid"].as<String>();
     String newPass = doc["wifi_pass"] | "";
     if (newPass.length() > 0) g_cfg.wifiPass = newPass;
@@ -3515,8 +3529,10 @@ static void setupWebServer() {
     if (doc["custom_ca"].is<const char*>())    g_cfg.customCaPem    = doc["custom_ca"].as<String>();
 
     String newKey = doc["api_key"] | "";
+    newKey.trim();
     if (newKey.length() > 0) g_cfg.apiKey = newKey;
     String newOta = doc["ota_pass"] | "";
+    newOta.trim();
     if (newOta.length() > 0) g_cfg.otaPass = newOta;
     if (doc["board_rev"].is<int>()) g_cfg.boardRev = doc["board_rev"].as<int>();
 
@@ -3524,16 +3540,37 @@ static void setupWebServer() {
     logEvent("CFG", "Saved config (ws=%s, tls_insecure=%d, custom_ca=%u B)",
              g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0, (unsigned)g_cfg.customCaPem.length());
 
-    wsStopClient();
-    if (g_cfg.wifiSsid.length() > 0) {
-      applyWifiStationConfig();
-      WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
-    }
-    applyCustomDnsServers();
-    configureNtpTime();
+    const bool wifiChanged = (oldSsid != g_cfg.wifiSsid) ||
+                             (oldPass != g_cfg.wifiPass) ||
+                             (oldStaticIp != g_cfg.staticIp) ||
+                             (oldGateway != g_cfg.gateway) ||
+                             (oldSubnet != g_cfg.subnet) ||
+                             (oldDns1 != g_cfg.dns1) ||
+                             (oldDns2 != g_cfg.dns2) ||
+                             (WiFi.status() != WL_CONNECTED && g_cfg.wifiSsid.length() > 0);
+    const bool ntpChanged = (oldNtp1 != g_cfg.ntpServer1) ||
+                            (oldNtp2 != g_cfg.ntpServer2) ||
+                            (oldNtpTz != g_cfg.ntpTz);
 
+    // Send HTTP 200 BEFORE any Wi-Fi/WSS reconnection so the browser receives the response cleanly.
+    g_webServer.sendHeader("Connection", "close");
     g_webServer.send(200, "application/json",
-                     "{\"ok\":true,\"message\":\"Configuration saved to NVS! Reconnecting Wi-Fi, WSS & NTP...\"}");
+                     wifiChanged
+                       ? "{\"ok\":true,\"message\":\"Configuration saved to NVS! Reconnecting Wi-Fi & WSS...\"}"
+                       : "{\"ok\":true,\"message\":\"Configuration saved to NVS! Reconnecting WSS...\"}");
+    g_webServer.client().flush();
+
+    wsStopClient();
+    g_lastWsAttemptMs = millis() - WS_RECONNECT_INTERVAL_MS - 1;
+    if (ntpChanged) {
+      configureNtpTime(false);
+    }
+    if (wifiChanged && g_cfg.wifiSsid.length() > 0) {
+      g_pendingWifiReconnect = true;
+      g_pendingWifiReconnectAt = millis() + 400;
+    } else {
+      applyCustomDnsServers();
+    }
   });
 
   // Web UI Direct .bin Multipart Upload OTA
@@ -3845,6 +3882,16 @@ void loop() {
 
   unsigned long now = millis();
   serviceLocateBlink(now);
+
+  if (g_pendingWifiReconnect && (long)(now - g_pendingWifiReconnectAt) >= 0) {
+    g_pendingWifiReconnect = false;
+    if (g_cfg.wifiSsid.length() > 0) {
+      logEvent("WIFI", "Applying updated Wi-Fi configuration for '%s'...", g_cfg.wifiSsid.c_str());
+      applyWifiStationConfig();
+      WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
+      applyCustomDnsServers();
+    }
+  }
 
   // 3. Layer 4 Wi-Fi STA non-blocking reconnect + NTP sync
   if (g_sntpSyncEvent) {
