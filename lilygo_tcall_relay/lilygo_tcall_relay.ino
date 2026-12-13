@@ -2594,13 +2594,16 @@ static void handleServerMessage(const String& payload) {
     int beforeUsed = g_state.simUsed;
     sendAT("AT+CMGD=1,4", 5000);
     refreshModemTelemetry();
+    int deleted = max(0, beforeUsed - g_state.simUsed);
     JsonDocument ack;
     ack["type"]     = "cmd_result";
     ack["cmd_id"]   = cmdId;
     ack["ok"]       = true;
-    ack["deleted"]  = max(0, beforeUsed - g_state.simUsed);
+    ack["deleted"]  = deleted;
     ack["sim_used"] = g_state.simUsed;
     ack["sim_size"] = g_state.simTotal;
+    ack["report"]   = "Flushed SIM SMS storage. Deleted: " + String(deleted) +
+                      " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
     sendCmdAckToServer(ack);
     return;
   }
@@ -2611,6 +2614,7 @@ static void handleServerMessage(const String& payload) {
     ack["type"]   = "cmd_result";
     ack["cmd_id"] = cmdId;
     ack["ok"]     = g_state.modemReady;
+    ack["report"] = "SIM800 hardware reset completed. Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
     sendCmdAckToServer(ack);
     sendHeartbeatTelemetry();
     return;
@@ -2621,6 +2625,7 @@ static void handleServerMessage(const String& payload) {
     ack["type"]   = "cmd_result";
     ack["cmd_id"] = cmdId;
     ack["ok"]     = true;
+    ack["report"] = "ESP32 rebooting now...";
     sendCmdAckToServer(ack);
     delay(300);
     ESP.restart();
@@ -2899,6 +2904,26 @@ static void handleServerMessage(const String& payload) {
       ack["locating"] = g_locateActive;
       ack["locate_remaining_sec"] = getLocateRemainingSec();
       ack["led_gpio"] = LED_GPIO;
+    } else if (action == "flush_sim") {
+      int beforeUsed = g_state.simUsed;
+      sendAT("AT+CMGD=1,4", 5000);
+      refreshModemTelemetry();
+      int deleted = max(0, beforeUsed - g_state.simUsed);
+      ack["deleted"]  = deleted;
+      ack["sim_used"] = g_state.simUsed;
+      ack["sim_size"] = g_state.simTotal;
+      ack["report"]   = "Flushed SIM SMS storage. Deleted: " + String(deleted) +
+                        " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+    } else if (action == "hard_reset" || action == "reset_modem" || action == "reinit") {
+      hardResetSim800("Remote Server Diag Reset");
+      ack["ok"]     = g_state.modemReady;
+      ack["report"] = "SIM800 hardware reset completed. Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+    } else if (action == "reboot_esp32" || action == "reboot_esp") {
+      ack["report"] = "ESP32 rebooting now...";
+      sendCmdAckToServer(ack);
+      delay(300);
+      ESP.restart();
+      return;
     } else {
       ack["ok"] = false;
       ack["error"] = "Unknown diag action: " + action;
