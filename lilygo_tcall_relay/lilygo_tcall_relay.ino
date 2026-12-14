@@ -52,6 +52,14 @@
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/error.h"
 
+#if defined(UPDATE_SIGN) && __has_include("ota_public_key.h")
+  #include <SHA2Builder.h>
+  #include "ota_public_key.h"
+  #define SIGNED_OTA_ENABLED 1
+#else
+  #define SIGNED_OTA_ENABLED 0
+#endif
+
 #if __has_include("config.h")
   #include "config.h"
 #else
@@ -62,7 +70,7 @@
   #define WEB_ADMIN_PASSWORD ""
 #endif
 
-#define FIRMWARE_VERSION     "2.7.5-reliability"
+#define FIRMWARE_VERSION     "2.8.0-sec-hardening"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -240,6 +248,7 @@ struct RuntimeConfig {
   String apiKey;
   String otaPass;
   String webPass;
+  String apPass;
   String simPin;
   String ntpServer1;
   String ntpServer2;
@@ -256,6 +265,7 @@ static String           g_activeCaPemBundle;
 static WebServer        g_webServer(80);
 static DNSServer        g_dnsServer;
 static bool             g_apActive = false;
+static bool             g_arduinoOtaActive = false;
 static bool             g_otaInProgress = false;
 static bool             g_otaUploadAuthed = false;
 static String           g_otaUploadError = "";
@@ -490,6 +500,18 @@ static inline void feedWatchdog() {
 // ============================================================================
 // NVS Configuration Load / Save
 // ============================================================================
+static String generateRandomApPass() {
+  // 12-char unambiguous alphanumeric WPA2-PSK passphrase (~70 bits entropy)
+  static const char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  constexpr size_t kAlphaLen = sizeof(kAlphabet) - 1;
+  String out;
+  out.reserve(12);
+  for (int i = 0; i < 12; i++) {
+    out += kAlphabet[esp_random() % kAlphaLen];
+  }
+  return out;
+}
+
 static void loadRuntimeConfig() {
   g_prefs.begin("tcall_cfg", true);
   g_cfg.wifiSsid       = g_prefs.getString("wifi_ssid", WIFI_SSID);
@@ -505,6 +527,7 @@ static void loadRuntimeConfig() {
   g_cfg.apiKey         = g_prefs.getString("api_key",   TCALL_API_KEY);
   g_cfg.otaPass        = g_prefs.getString("ota_pass",  OTA_ADMIN_PASSWORD);
   g_cfg.webPass        = g_prefs.getString("web_pass",  WEB_ADMIN_PASSWORD);
+  g_cfg.apPass         = g_prefs.getString("ap_pass",   "");
   g_cfg.simPin         = g_prefs.getString("sim_pin",   SIM_PIN_CODE);
   g_cfg.ntpServer1     = g_prefs.getString("ntp_1",     NTP_SERVER_1);
   g_cfg.ntpServer2     = g_prefs.getString("ntp_2",     NTP_SERVER_2);
@@ -525,6 +548,13 @@ static void loadRuntimeConfig() {
   if (g_cfg.ntpServer2.isEmpty())         g_cfg.ntpServer2 = "time.cloudflare.com";
   if (g_cfg.ntpTz.isEmpty())              g_cfg.ntpTz = "UTC0";
 
+  if (g_cfg.apPass.length() < 8) {
+    g_cfg.apPass = generateRandomApPass();
+    g_prefs.begin("tcall_cfg", false);
+    g_prefs.putString("ap_pass", g_cfg.apPass);
+    g_prefs.end();
+  }
+
   rebuildActiveCaBundle();
 }
 
@@ -543,6 +573,7 @@ static void saveRuntimeConfig() {
   g_prefs.putString("api_key",   g_cfg.apiKey);
   g_prefs.putString("ota_pass",  g_cfg.otaPass);
   g_prefs.putString("web_pass",  g_cfg.webPass);
+  g_prefs.putString("ap_pass",   g_cfg.apPass);
   g_prefs.putString("sim_pin",   g_cfg.simPin);
   g_prefs.putString("ntp_1",     g_cfg.ntpServer1);
   g_prefs.putString("ntp_2",     g_cfg.ntpServer2);
@@ -2444,6 +2475,13 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
 // ============================================================================
 // OTA Firmware Update Engine (HTTP/HTTPS URL Pull + ArduinoOTA)
 // ============================================================================
+#if SIGNED_OTA_ENABLED
+static UpdaterECDSAVerifier& otaSignatureVerifier() {
+  static UpdaterECDSAVerifier verifier(PUBLIC_KEY, PUBLIC_KEY_LEN, HASH_SHA256);
+  return verifier;
+}
+#endif
+
 bool performHttpUrlOta(const String& binUrl, String& outError, const String& expectedSha256) {
   if (WiFi.status() != WL_CONNECTED) {
     outError = "Wi-Fi not connected";
@@ -2514,6 +2552,21 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
     g_otaInProgress = false;
     return false;
   }
+
+#if SIGNED_OTA_ENABLED
+  if (contentLen <= 512) {
+    outError = "Signed OTA required: firmware image missing 512-byte signature trailer";
+    http.end();
+    g_otaInProgress = false;
+    return false;
+  }
+  if (!Update.installSignature(&otaSignatureVerifier())) {
+    outError = "Failed to install OTA ECDSA signature verifier";
+    http.end();
+    g_otaInProgress = false;
+    return false;
+  }
+#endif
 
   if (!Update.begin((size_t)contentLen, U_FLASH)) {
     outError = String("Update.begin failed: ") + Update.errorString();
@@ -2586,8 +2639,15 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
   }
 
   if (ok) {
-    if (!Update.end(true)) {
-      outError = String("Update.end failed: ") + Update.errorString();
+    if (!Update.end(false)) {
+#if SIGNED_OTA_ENABLED
+      if (Update.getError() == UPDATE_ERROR_SIGN) {
+        outError = "OTA signature verification failed (unsigned or wrong signing key)";
+      } else
+#endif
+      {
+        outError = String("Update.end failed: ") + Update.errorString();
+      }
       ok = false;
     }
   } else {
@@ -2608,31 +2668,49 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
 }
 
 static void initArduinoOTA() {
-  static bool s_otaStarted = false;
+  static bool s_otaCallbacksBound = false;
+  if (g_cfg.otaPass.isEmpty()) {
+    if (g_arduinoOtaActive) {
+      ArduinoOTA.end();
+      g_arduinoOtaActive = false;
+    }
+    Serial.println("[ArduinoOTA] Disabled (no OTA password configured)");
+    logEvent("OTA", "ArduinoOTA disabled (set ota_pass to enable port 3232)");
+    return;
+  }
+
   String otaHost = getDhcpHostname();
   ArduinoOTA.setHostname(otaHost.c_str());
-  if (g_cfg.otaPass.length() > 0) {
-    ArduinoOTA.setPassword(g_cfg.otaPass.c_str());
+  ArduinoOTA.setPassword(g_cfg.otaPass.c_str());
+#if SIGNED_OTA_ENABLED
+  ArduinoOTA.setSignature(&otaSignatureVerifier());
+#endif
+  if (!s_otaCallbacksBound) {
+    ArduinoOTA.onStart([]() {
+      g_otaInProgress = true;
+      Serial.println("[ArduinoOTA] Starting wireless flash...");
+    });
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+      feedWatchdog();
+    });
+    ArduinoOTA.onEnd([]() {
+      g_otaInProgress = false;
+      Serial.println("\n[ArduinoOTA] Flash complete! Rebooting...");
+    });
+    ArduinoOTA.onError([](ota_error_t error) {
+      g_otaInProgress = false;
+      Serial.printf("[ArduinoOTA] Error[%u]\n", error);
+    });
+    s_otaCallbacksBound = true;
   }
-  if (s_otaStarted) return;
-  ArduinoOTA.onStart([]() {
-    g_otaInProgress = true;
-    Serial.println("[ArduinoOTA] Starting wireless flash...");
-  });
-  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    feedWatchdog();
-  });
-  ArduinoOTA.onEnd([]() {
-    g_otaInProgress = false;
-    Serial.println("\n[ArduinoOTA] Flash complete! Rebooting...");
-  });
-  ArduinoOTA.onError([](ota_error_t error) {
-    g_otaInProgress = false;
-    Serial.printf("[ArduinoOTA] Error[%u]\n", error);
-  });
-  ArduinoOTA.begin();
-  s_otaStarted = true;
-  Serial.printf("[ArduinoOTA] Ready on %s.local:3232\n", otaHost.c_str());
+  if (!g_arduinoOtaActive) {
+    ArduinoOTA.begin();
+    g_arduinoOtaActive = true;
+    Serial.printf("[ArduinoOTA] Ready on %s.local:3232 (password protected%s)\n",
+                  otaHost.c_str(), SIGNED_OTA_ENABLED ? ", ECDSA signed OTA" : "");
+    logEvent("OTA", "ArduinoOTA active on %s.local:3232 (signed=%d)",
+             otaHost.c_str(), SIGNED_OTA_ENABLED ? 1 : 0);
+  }
 }
 
 // ============================================================================
@@ -2747,6 +2825,14 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["locate_remaining_sec"] = getLocateRemainingSec();
   doc["has_web_pass"]       = (g_cfg.webPass.length() > 0);
   doc["web_auth_enabled"]   = (g_cfg.webPass.length() > 0);
+  doc["web_setup_required"] = (g_cfg.webPass.length() == 0);
+  doc["has_ota_pass"]       = (g_cfg.otaPass.length() > 0);
+  doc["arduino_ota_enabled"]= g_arduinoOtaActive;
+  doc["signed_ota_enforced"]= (SIGNED_OTA_ENABLED != 0);
+  doc["ap_ssid"]            = String("T-Call-Relay-") + g_cfg.nodeId;
+  if (typeVal != nullptr || g_cfg.webPass.length() > 0) {
+    doc["ap_pass"]          = g_cfg.apPass;
+  }
   doc["has_sim_pin"]        = (g_cfg.simPin.length() > 0);
 }
 
@@ -3142,7 +3228,6 @@ static void handleServerMessage(const String& payload) {
     populateStatusJson(ack, "cmd_result");
     ack["cmd_id"]        = cmdId;
     ack["ok"]            = true;
-    ack["sim_pin"]       = g_cfg.simPin;
     ack["has_sim_pin"]   = (g_cfg.simPin.length() > 0);
     ack["custom_ca"]     = g_cfg.customCaPem;
     ack["has_wifi_pass"] = (g_cfg.wifiPass.length() > 0);
@@ -3170,10 +3255,27 @@ static void handleServerMessage(const String& payload) {
       }
     }
 
+    bool clearWebPass = (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>());
+    String candidateWebPass;
+    if (!clearWebPass && doc["web_pass"].is<const char*>()) {
+      candidateWebPass = doc["web_pass"].as<String>();
+      candidateWebPass.trim();
+      if (candidateWebPass.length() > 0 && candidateWebPass.length() < 8) {
+        JsonDocument ack;
+        ack["type"]   = "cmd_result";
+        ack["cmd_id"] = cmdId;
+        ack["ok"]     = false;
+        ack["error"]  = "Web UI password must be at least 8 characters";
+        sendCmdAckToServer(ack);
+        return;
+      }
+    }
+
     bool wifiChanged = false;
     bool wsChanged   = false;
     bool ntpChanged  = false;
     bool dnsChanged  = false;
+    bool otaChanged  = false;
 
     if (doc["wifi_ssid"].is<const char*>()) {
       String v = doc["wifi_ssid"].as<String>();
@@ -3260,16 +3362,21 @@ static void handleServerMessage(const String& payload) {
       String v = doc["api_key"].as<String>();
       if (v.length() > 0 && v != g_cfg.apiKey) { g_cfg.apiKey = v; wsChanged = true; }
     }
-    if (doc["ota_pass"].is<const char*>()) {
+    if (doc["clear_ota_pass"].is<bool>() && doc["clear_ota_pass"].as<bool>()) {
+      if (g_cfg.otaPass.length() > 0) { g_cfg.otaPass = ""; otaChanged = true; }
+    } else if (doc["ota_pass"].is<const char*>()) {
       String v = doc["ota_pass"].as<String>();
-      if (v.length() > 0) g_cfg.otaPass = v;
-    }
-    if (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>()) {
-      g_cfg.webPass = "";
-    } else if (doc["web_pass"].is<const char*>()) {
-      String v = doc["web_pass"].as<String>();
       v.trim();
-      if (v.length() > 0) g_cfg.webPass = v;
+      if (v.length() > 0 && v != g_cfg.otaPass) { g_cfg.otaPass = v; otaChanged = true; }
+    }
+    if (clearWebPass) {
+      g_cfg.webPass = "";
+    } else if (candidateWebPass.length() > 0) {
+      g_cfg.webPass = candidateWebPass;
+    }
+    if (doc["rotate_ap_pass"].is<bool>() && doc["rotate_ap_pass"].as<bool>()) {
+      g_cfg.apPass = generateRandomApPass();
+      logEvent("SEC", "Rescue SoftAP passphrase rotated via Server WS");
     }
     if (doc["board_rev"].is<int>()) {
       int rev = doc["board_rev"].as<int>();
@@ -3277,6 +3384,9 @@ static void handleServerMessage(const String& payload) {
     }
 
     saveRuntimeConfig();
+    if (otaChanged && WiFi.status() == WL_CONNECTED) {
+      initArduinoOTA();
+    }
     if (dnsChanged) {
       applyCustomDnsServers();
     }
@@ -4155,6 +4265,8 @@ static String buildFullSimDiagnosticReport() {
   return rep;
 }
 
+static size_t g_otaUploadExpectedSize = UPDATE_SIZE_UNKNOWN;
+
 static void sendWebSecurityHeaders() {
   g_webServer.sendHeader("X-Frame-Options", "DENY");
   g_webServer.sendHeader("X-Content-Type-Options", "nosniff");
@@ -4167,6 +4279,28 @@ static bool isWebAuthorized() {
   return g_webServer.authenticate("admin", g_cfg.webPass.c_str());
 }
 
+static bool isSameOriginRequest(bool requireJsonContentType) {
+  if (requireJsonContentType) {
+    String ct = g_webServer.header("Content-Type");
+    ct.trim();
+    ct.toLowerCase();
+    if (!ct.startsWith("application/json")) return false;
+  }
+  String origin = g_webServer.header("Origin");
+  origin.trim();
+  if (origin.length() > 0) {
+    String host = g_webServer.hostHeader();
+    host.trim();
+    if (host.isEmpty()) return false;
+    String expHttp  = "http://" + host;
+    String expHttps = "https://" + host;
+    if (!origin.equalsIgnoreCase(expHttp) && !origin.equalsIgnoreCase(expHttps)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool requireWebAuth() {
   sendWebSecurityHeaders();
   if (isWebAuthorized()) return true;
@@ -4174,7 +4308,29 @@ static bool requireWebAuth() {
   return false;
 }
 
+static bool requireSensitiveWebAuth(bool checkCsrf, bool requireJsonContentType) {
+  sendWebSecurityHeaders();
+  if (g_cfg.webPass.isEmpty()) {
+    g_webServer.send(403, "application/json",
+                     "{\"ok\":false,\"setup_required\":true,\"message\":\"First-run security lock: set a Web UI admin password (min 8 chars) before using this endpoint.\"}");
+    return false;
+  }
+  if (!isWebAuthorized()) {
+    g_webServer.requestAuthentication(BASIC_AUTH, "T-Call Relay Admin", "Authentication required");
+    return false;
+  }
+  if (checkCsrf && !isSameOriginRequest(requireJsonContentType)) {
+    g_webServer.send(403, "application/json",
+                     "{\"ok\":false,\"message\":\"Cross-origin or non-JSON request rejected\"}");
+    return false;
+  }
+  return true;
+}
+
 static void setupWebServer() {
+  static const char* kCollectedHeaders[] = {"Origin", "Content-Type", "X-OTA-Size"};
+  g_webServer.collectHeaders(kCollectedHeaders, 3);
+
   g_webServer.on("/", HTTP_GET, []() {
     if (!requireWebAuth()) return;
     g_webServer.send_P(200, "text/html", INDEX_HTML);
@@ -4193,7 +4349,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/ca", HTTP_GET, []() {
-    if (!requireWebAuth()) return;
+    if (!requireSensitiveWebAuth(false, false)) return;
     JsonDocument doc;
     doc["ok"] = true;
     doc["builtin_ca_count"] = 5;
@@ -4207,7 +4363,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/logs", HTTP_GET, []() {
-    if (!requireWebAuth()) return;
+    if (!requireSensitiveWebAuth(false, false)) return;
     JsonDocument doc;
     doc["ok"] = true;
     doc["log_count"] = g_logCount;
@@ -4229,7 +4385,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/wifi_scan", HTTP_GET, []() {
-    if (!requireWebAuth()) return;
+    if (!requireSensitiveWebAuth(false, false)) return;
     feedWatchdog();
     int n = WiFi.scanNetworks(false, false);
     feedWatchdog();
@@ -4247,10 +4403,36 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/config", HTTP_POST, []() {
-    if (!requireWebAuth()) return;
+    sendWebSecurityHeaders();
+    const bool firstRunSetup = g_cfg.webPass.isEmpty();
+    if (!firstRunSetup && !isWebAuthorized()) {
+      g_webServer.requestAuthentication(BASIC_AUTH, "T-Call Relay Admin", "Authentication required");
+      return;
+    }
+    if (!isSameOriginRequest(true)) {
+      g_webServer.send(403, "application/json",
+                       "{\"ok\":false,\"message\":\"Cross-origin or non-JSON request rejected\"}");
+      return;
+    }
     JsonDocument doc;
     if (deserializeJson(doc, g_webServer.arg("plain"))) {
       g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"Invalid JSON\"}");
+      return;
+    }
+
+    if (firstRunSetup) {
+      String initWebPass = doc["web_pass"] | "";
+      initWebPass.trim();
+      if (initWebPass.length() < 8) {
+        g_webServer.send(403, "application/json",
+                         "{\"ok\":false,\"setup_required\":true,\"message\":\"First-run security lock: set a Web UI admin password (at least 8 characters) first.\"}");
+        return;
+      }
+      g_cfg.webPass = initWebPass;
+      saveRuntimeConfig();
+      logEvent("SEC", "Initial Web UI admin password configured via LAN UI");
+      g_webServer.send(200, "application/json",
+                       "{\"ok\":true,\"password_initialized\":true,\"message\":\"Admin password saved! Sign in as 'admin' to configure the device.\"}");
       return;
     }
 
@@ -4261,6 +4443,17 @@ static void setupWebServer() {
       newSimPin.trim();
       if (newSimPin.length() > 0 && !isValidSimPin(newSimPin)) {
         g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"SIM PIN must be 4-8 digits\"}");
+        return;
+      }
+    }
+
+    const bool clearWebPass = (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>());
+    String newWebPass;
+    if (!clearWebPass && doc["web_pass"].is<const char*>()) {
+      newWebPass = doc["web_pass"].as<String>();
+      newWebPass.trim();
+      if (newWebPass.length() > 0 && newWebPass.length() < 8) {
+        g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"Web UI password must be at least 8 characters\"}");
         return;
       }
     }
@@ -4276,6 +4469,7 @@ static void setupWebServer() {
     const String oldNtp1     = g_cfg.ntpServer1;
     const String oldNtp2     = g_cfg.ntpServer2;
     const String oldNtpTz    = g_cfg.ntpTz;
+    const String oldOtaPass  = g_cfg.otaPass;
 
     if (doc["wifi_ssid"].is<const char*>()) g_cfg.wifiSsid = doc["wifi_ssid"].as<String>();
     String newPass = doc["wifi_pass"] | "";
@@ -4304,19 +4498,30 @@ static void setupWebServer() {
     String newKey = doc["api_key"] | "";
     newKey.trim();
     if (newKey.length() > 0) g_cfg.apiKey = newKey;
-    String newOta = doc["ota_pass"] | "";
-    newOta.trim();
-    if (newOta.length() > 0) g_cfg.otaPass = newOta;
-    if (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>()) {
-      g_cfg.webPass = "";
+    if (doc["clear_ota_pass"].is<bool>() && doc["clear_ota_pass"].as<bool>()) {
+      g_cfg.otaPass = "";
     } else {
-      String newWebPass = doc["web_pass"] | "";
-      newWebPass.trim();
-      if (newWebPass.length() > 0) g_cfg.webPass = newWebPass;
+      String newOta = doc["ota_pass"] | "";
+      newOta.trim();
+      if (newOta.length() > 0) g_cfg.otaPass = newOta;
+    }
+    if (clearWebPass) {
+      g_cfg.webPass = "";
+    } else if (newWebPass.length() > 0) {
+      g_cfg.webPass = newWebPass;
+    }
+    bool apPassRotated = false;
+    if (doc["rotate_ap_pass"].is<bool>() && doc["rotate_ap_pass"].as<bool>()) {
+      g_cfg.apPass = generateRandomApPass();
+      apPassRotated = true;
+      logEvent("SEC", "Rescue SoftAP passphrase rotated via Web UI");
     }
     if (doc["board_rev"].is<int>()) g_cfg.boardRev = doc["board_rev"].as<int>();
 
     saveRuntimeConfig();
+    if (oldOtaPass != g_cfg.otaPass && WiFi.status() == WL_CONNECTED) {
+      initArduinoOTA();
+    }
     logEvent("CFG", "Saved config (ws=%s, tls_insecure=%d, web_auth=%d, custom_ca=%u B)",
              g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0,
              g_cfg.webPass.length() > 0 ? 1 : 0, (unsigned)g_cfg.customCaPem.length());
@@ -4334,12 +4539,22 @@ static void setupWebServer() {
                             (oldNtp2 != g_cfg.ntpServer2) ||
                             (oldNtpTz != g_cfg.ntpTz);
 
+    JsonDocument res;
+    res["ok"] = true;
+    res["message"] = wifiChanged
+      ? "Configuration saved to NVS! Reconnecting Wi-Fi & WSS..."
+      : (apPassRotated
+          ? "Configuration saved to NVS! Rescue AP passphrase rotated (takes effect on next AP start)."
+          : "Configuration saved to NVS! Reconnecting WSS...");
+    if (g_cfg.webPass.length() > 0) {
+      res["ap_pass"] = g_cfg.apPass;
+    }
+    String resOut;
+    serializeJson(res, resOut);
+
     // Send HTTP 200 BEFORE any Wi-Fi/WSS reconnection so the browser receives the response cleanly.
     g_webServer.sendHeader("Connection", "close");
-    g_webServer.send(200, "application/json",
-                     wifiChanged
-                       ? "{\"ok\":true,\"message\":\"Configuration saved to NVS! Reconnecting Wi-Fi & WSS...\"}"
-                       : "{\"ok\":true,\"message\":\"Configuration saved to NVS! Reconnecting WSS...\"}");
+    g_webServer.send(200, "application/json", resOut);
     g_webServer.client().flush();
 
     wsStopClient();
@@ -4360,11 +4575,14 @@ static void setupWebServer() {
   g_webServer.on(
     "/api/ota/upload", HTTP_POST,
     []() {
-      if (!requireWebAuth()) return;
+      if (!requireSensitiveWebAuth(true, false)) return;
       bool ok = g_otaUploadAuthed && !Update.hasError() && g_otaUploadError.isEmpty();
-      String msg = ok ? "{\"ok\":true,\"message\":\"OTA Flash Complete! Rebooting...\"}"
-                      : ("{\"ok\":false,\"message\":\"" + g_otaUploadError + "\"}");
-      g_webServer.send(ok ? 200 : 500, "application/json", msg);
+      JsonDocument res;
+      res["ok"] = ok;
+      res["message"] = ok ? "OTA Flash Complete! Rebooting..." : g_otaUploadError;
+      String out;
+      serializeJson(res, out);
+      g_webServer.send(ok ? 200 : 500, "application/json", out);
       if (ok) {
         delay(400);
         ESP.restart();
@@ -4374,18 +4592,55 @@ static void setupWebServer() {
       HTTPUpload& upload = g_webServer.upload();
       feedWatchdog();
       if (upload.status == UPLOAD_FILE_START) {
-        g_otaUploadAuthed = isWebAuthorized();
+        const bool hasPass = (g_cfg.webPass.length() > 0);
+        const bool authed  = hasPass && isWebAuthorized();
+        const bool sameOrg = isSameOriginRequest(false);
+        g_otaUploadAuthed = authed && sameOrg;
+        g_otaUploadExpectedSize = UPDATE_SIZE_UNKNOWN;
         if (!g_otaUploadAuthed) {
           g_otaInProgress = false;
-          g_otaUploadError = "Authentication required";
-          Serial.println("[WebOTA] Rejected unauthenticated upload attempt");
+          g_otaUploadError = !hasPass
+            ? "First-run security lock: set Web UI admin password first"
+            : (!authed ? "Authentication required" : "Cross-origin upload rejected");
+          Serial.printf("[WebOTA] Rejected upload attempt: %s\n", g_otaUploadError.c_str());
           return;
         }
-        g_otaInProgress = true;
+        String sizeHdr = g_webServer.header("X-OTA-Size");
+        sizeHdr.trim();
+        if (sizeHdr.isEmpty() && g_webServer.hasArg("size")) {
+          sizeHdr = g_webServer.arg("size");
+          sizeHdr.trim();
+        }
+        size_t otaSize = UPDATE_SIZE_UNKNOWN;
+        if (sizeHdr.length() > 0) {
+          unsigned long parsed = strtoul(sizeHdr.c_str(), nullptr, 10);
+          if (parsed > 0 && parsed <= 2000000UL) {
+            otaSize = (size_t)parsed;
+          }
+        }
         g_otaUploadError = "";
-        Serial.printf("[WebOTA] Receiving '%s'\n", upload.filename.c_str());
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+#if SIGNED_OTA_ENABLED
+        if (otaSize == UPDATE_SIZE_UNKNOWN || otaSize <= 512) {
+          g_otaInProgress = false;
+          g_otaUploadError = "Signed OTA requires exact binary size (>512 B) via X-OTA-Size header";
+          Serial.printf("[WebOTA] Rejected: %s\n", g_otaUploadError.c_str());
+          return;
+        }
+        if (!Update.installSignature(&otaSignatureVerifier())) {
+          g_otaInProgress = false;
+          g_otaUploadError = "Failed to install OTA ECDSA signature verifier";
+          Serial.printf("[WebOTA] Rejected: %s\n", g_otaUploadError.c_str());
+          return;
+        }
+#endif
+        g_otaUploadExpectedSize = otaSize;
+        g_otaInProgress = true;
+        Serial.printf("[WebOTA] Receiving '%s' (size=%s)\n",
+                      upload.filename.c_str(),
+                      otaSize == UPDATE_SIZE_UNKNOWN ? "unknown" : String((unsigned long)otaSize).c_str());
+        if (!Update.begin(otaSize, U_FLASH)) {
           g_otaUploadError = Update.errorString();
+          g_otaInProgress = false;
           Serial.printf("[WebOTA] Begin failed: %s\n", g_otaUploadError.c_str());
         }
       } else if (upload.status == UPLOAD_FILE_WRITE) {
@@ -4397,8 +4652,16 @@ static void setupWebServer() {
       } else if (upload.status == UPLOAD_FILE_END) {
         g_otaInProgress = false;
         if (g_otaUploadAuthed && g_otaUploadError.isEmpty()) {
-          if (!Update.end(true)) {
-            g_otaUploadError = Update.errorString();
+          bool allowRemaining = (g_otaUploadExpectedSize == UPDATE_SIZE_UNKNOWN);
+          if (!Update.end(allowRemaining)) {
+#if SIGNED_OTA_ENABLED
+            if (Update.getError() == UPDATE_ERROR_SIGN) {
+              g_otaUploadError = "OTA signature verification failed (unsigned or wrong signing key)";
+            } else
+#endif
+            {
+              g_otaUploadError = Update.errorString();
+            }
           } else {
             Serial.printf("[WebOTA] Success: %u bytes written\n", upload.totalSize);
           }
@@ -4409,6 +4672,7 @@ static void setupWebServer() {
           Update.abort();
         }
         g_otaUploadAuthed = false;
+        g_otaUploadExpectedSize = UPDATE_SIZE_UNKNOWN;
         g_otaUploadError = "Upload aborted";
       }
     }
@@ -4416,25 +4680,28 @@ static void setupWebServer() {
 
   // HTTP / HTTPS URL Pull OTA
   g_webServer.on("/api/ota/pull", HTTP_POST, []() {
-    if (!requireWebAuth()) return;
+    if (!requireSensitiveWebAuth(true, true)) return;
     JsonDocument req;
     deserializeJson(req, g_webServer.arg("plain"));
     String url = req["url"] | "";
     String sha = req["sha256"] | "";
     String err;
     bool ok = performHttpUrlOta(url, err, sha);
+    JsonDocument res;
+    res["ok"] = ok;
+    res["message"] = ok ? "OTA Updated! Rebooting..." : err;
+    String out;
+    serializeJson(res, out);
+    g_webServer.send(ok ? 200 : 500, "application/json", out);
     if (ok) {
-      g_webServer.send(200, "application/json", "{\"ok\":true,\"message\":\"OTA Updated! Rebooting...\"}");
       delay(400);
       ESP.restart();
-    } else {
-      g_webServer.send(500, "application/json", "{\"ok\":false,\"message\":\"" + err + "\"}");
     }
   });
 
   // Interactive Diagnostics, Network Troubleshooter & Recovery Endpoint
   g_webServer.on("/api/diag", HTTP_POST, []() {
-    if (!requireWebAuth()) return;
+    if (!requireSensitiveWebAuth(true, true)) return;
     JsonDocument req;
     deserializeJson(req, g_webServer.arg("plain"));
     String action = req["action"] | "full_diag";
@@ -4530,7 +4797,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/locate", HTTP_POST, []() {
-    if (!requireWebAuth()) return;
+    if (!requireSensitiveWebAuth(true, true)) return;
     JsonDocument req;
     deserializeJson(req, g_webServer.arg("plain"));
     uint32_t dur = req["duration_sec"].is<int>() ? (uint32_t)max(0, (int)req["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
@@ -4561,16 +4828,20 @@ static void setupWebServer() {
 // ============================================================================
 static void startRescueAP() {
   if (g_apActive) return;
+  if (g_cfg.apPass.length() < 8) {
+    g_cfg.apPass = generateRandomApPass();
+    saveRuntimeConfig();
+  }
   WiFi.mode(WIFI_AP_STA);
   WiFi.setSleep(false);
   applyDhcpHostname(false);
   String apName = "T-Call-Relay-" + g_cfg.nodeId;
-  WiFi.softAP(apName.c_str());
+  WiFi.softAP(apName.c_str(), g_cfg.apPass.c_str());
   g_dnsServer.start(53, "*", WiFi.softAPIP());
   g_apActive = true;
-  Serial.printf("[WIFI-AP] Rescue portal active! SSID='%s' -> http://%s/\n",
-                apName.c_str(), WiFi.softAPIP().toString().c_str());
-  logEvent("WIFI", "Rescue SoftAP enabled: SSID='%s' IP=%s",
+  Serial.printf("[WIFI-AP] Rescue portal active (WPA2-PSK)! SSID='%s' Pass='%s' -> http://%s/\n",
+                apName.c_str(), g_cfg.apPass.c_str(), WiFi.softAPIP().toString().c_str());
+  logEvent("WIFI", "Rescue SoftAP enabled (WPA2-PSK): SSID='%s' IP=%s",
            apName.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
@@ -4653,6 +4924,11 @@ void setup() {
 
   initHardwareWatchdog();
   loadRuntimeConfig();
+  Serial.printf("[SEC] Rescue SoftAP SSID='T-Call-Relay-%s' WPA2 Pass='%s' | TLS=%s | WebAuth=%s | SignedOTA=%s\n",
+                g_cfg.nodeId.c_str(), g_cfg.apPass.c_str(),
+                g_cfg.tlsInsecure ? "INSECURE" : "STRICT",
+                g_cfg.webPass.length() > 0 ? "ENABLED" : "FIRST_RUN_LOCK",
+                SIGNED_OTA_ENABLED ? "ENFORCED" : "OPTIONAL");
   logEvent("BOOT", "Node '%s' booted (FW %s, reason: %s, CA bundle: %u B)",
            g_cfg.nodeId.c_str(), FIRMWARE_VERSION, g_bootResetReason.c_str(),
            (unsigned)g_activeCaPemBundle.length());
@@ -4684,7 +4960,7 @@ void loop() {
     g_dnsServer.processNextRequest();
   }
   g_webServer.handleClient();
-  if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED && g_arduinoOtaActive) {
     ArduinoOTA.handle();
   }
 

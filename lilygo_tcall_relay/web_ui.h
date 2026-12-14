@@ -362,6 +362,18 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
       <span><span class="k">UP</span><span id="sl_up">—</span></span>
     </div>
 
+    <div id="setup_lock_banner" class="banner" hidden style="margin:12px 16px 0;border-color:var(--warn,#d97706);flex-wrap:wrap;gap:10px">
+      <svg class="ic" width="16" height="16"><use href="#i-info"/></svg>
+      <div class="grow sm">
+        <strong>First-run security lock:</strong> Set a Web UI admin password (user <code>admin</code>, min 8 characters) to unlock Config, Console, Logs, and OTA updates.
+      </div>
+      <form class="row wrap gap-6" onsubmit="event.preventDefault();initFirstRunPassword()" style="align-items:center">
+        <input class="input mono" id="setup_webpass" type="password" minlength="8" autocomplete="new-password" placeholder="Admin password (min 8 chars)" style="min-width:210px">
+        <button type="submit" class="btn btn-sm btn-primary" id="btn_setup_pass">Set password &amp; unlock</button>
+        <span class="xs mono muted" id="setup_pass_msg"></span>
+      </form>
+    </div>
+
     <!-- OVERVIEW -->
     <section class="view" id="view-overview">
       <div class="page-body">
@@ -752,16 +764,33 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                     <option value="14">v1.4 (AXP192 PMU)</option>
                   </select>
                 </div>
-                <div class="field"><label for="cf_otapass">OTA password</label><input class="input" id="cf_otapass" type="password" placeholder="Leave blank to keep"></div>
                 <div class="field">
-                  <label for="cf_webpass">Web UI password <span class="xs subtle" id="cf_webpass_state">(open)</span></label>
-                  <input class="input" id="cf_webpass" type="password" placeholder="User: admin (blank = keep)">
+                  <label for="cf_otapass">ArduinoOTA password <span class="xs subtle" id="cf_otapass_state">(disabled)</span></label>
+                  <input class="input" id="cf_otapass" type="password" placeholder="Required to enable :3232 (blank = keep)">
+                </div>
+                <div class="field" id="cf_clear_otapass_wrap" hidden>
+                  <label for="cf_clear_otapass">Disable ArduinoOTA</label>
+                  <label class="row" style="gap:6px;align-items:center;min-height:32px;cursor:pointer">
+                    <input type="checkbox" id="cf_clear_otapass">
+                    <span class="sm">Clear OTA password (disable port 3232)</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label for="cf_webpass">Web UI password <span class="xs subtle" id="cf_webpass_state">(locked)</span></label>
+                  <input class="input" id="cf_webpass" type="password" minlength="8" placeholder="User: admin, min 8 chars (blank = keep)">
                 </div>
                 <div class="field" id="cf_clear_webpass_wrap" hidden>
-                  <label for="cf_clear_webpass">Disable Web UI auth</label>
+                  <label for="cf_clear_webpass">Lock / clear Web UI password</label>
                   <label class="row" style="gap:6px;align-items:center;min-height:32px;cursor:pointer">
                     <input type="checkbox" id="cf_clear_webpass">
-                    <span class="sm">Clear Web UI password on save</span>
+                    <span class="sm">Clear Web UI password (re-locks LAN UI)</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label for="cf_rotate_ap_pass">Rescue AP WPA2 key <span class="xs subtle mono" id="cf_ap_pass_state"></span></label>
+                  <label class="row" style="gap:6px;align-items:center;min-height:32px;cursor:pointer">
+                    <input type="checkbox" id="cf_rotate_ap_pass">
+                    <span class="sm">Generate new random WPA2 passphrase on save</span>
                   </label>
                 </div>
               </div>
@@ -789,6 +818,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <dt>Version</dt><dd class="mono" id="fw_v">—</dd>
                 <dt>Node ID</dt><dd class="mono" id="fw_node">—</dd>
                 <dt>Board / PMU</dt><dd class="mono" id="fw_board">—</dd>
+                <dt>OTA security</dt><dd class="mono" id="fw_sec">—</dd>
                 <dt>Free / min heap</dt><dd class="mono" id="fw_heap">—</dd>
                 <dt>Uptime</dt><dd class="mono" id="fw_up">—</dd>
               </dl>
@@ -1031,7 +1061,10 @@ async function loadStatus() {
     }
     setText('st_host', d.hostname || '—');
     setText('st_mac', d.mac_address || '—');
-    setText('st_ap', d.ap_ip || '—');
+    const apParts = [d.ap_ip || '—'];
+    if (d.ap_ssid) apParts.push(d.ap_ssid);
+    if (d.ap_pass) apParts.push('WPA2: ' + d.ap_pass);
+    setText('st_ap', apParts.join(' · '));
 
     setText('st_wifi', d.wifi_connected ? ((d.wifi_ssid || 'Wi-Fi') + ' · ' + d.wifi_rssi + ' dBm') : 'Not connected');
     setText('st_ip', d.wifi_connected ? (d.ip || '—') : '—');
@@ -1056,13 +1089,23 @@ async function loadStatus() {
     setText('fw_v', fw);
     setText('fw_node', nodeId);
     setText('fw_board', rev + ' · ' + (d.pmu_type || 'Unknown'));
+    setText('fw_sec', (d.signed_ota_enforced ? 'ECDSA-P256 Signed OTA ENFORCED' : 'Unsigned OTA allowed') +
+      ' · ArduinoOTA ' + (d.arduino_ota_enabled ? 'active (:3232)' : 'disabled'));
     setText('fw_heap', fmtKb(d.free_heap) + ' / ' + fmtKb(d.min_free_heap));
     setText('fw_up', fmtUptime(d.uptime_s));
 
     const webAuthOn = Boolean(d.web_auth_enabled || d.has_web_pass);
-    setText('cf_webpass_state', webAuthOn ? '(Basic Auth: admin)' : '(open on LAN)');
+    const setupLocked = Boolean(d.web_setup_required) || !webAuthOn;
+    const setupBanner = $('setup_lock_banner');
+    if (setupBanner) setupBanner.hidden = !setupLocked;
+    setText('cf_webpass_state', webAuthOn ? '(Basic Auth: admin)' : '(LOCKED — set min 8 chars)');
     const clrWrap = $('cf_clear_webpass_wrap');
     if (clrWrap) clrWrap.hidden = !webAuthOn;
+    const hasOtaPass = Boolean(d.has_ota_pass);
+    setText('cf_otapass_state', d.arduino_ota_enabled ? '(active :3232)' : (hasOtaPass ? '(saved)' : '(disabled)'));
+    const clrOtaWrap = $('cf_clear_otapass_wrap');
+    if (clrOtaWrap) clrOtaWrap.hidden = !hasOtaPass;
+    setText('cf_ap_pass_state', d.ap_pass ? '(' + d.ap_pass + ')' : '(set Web UI password to view)');
     const hasSimPin = Boolean(d.has_sim_pin);
     setText('cf_pin_state', hasSimPin ? '(saved)' : '(none)');
     const clrPinWrap = $('cf_clear_pin_wrap');
@@ -1085,11 +1128,15 @@ async function loadStatus() {
       $('cf_ntp2').value = d.ntp_server_2 || '';
       $('cf_tz').value = d.ntp_tz || 'UTC0';
       $('cf_rev').value = String(d.board_rev || 13);
-      try {
-        const caRes = await fetch('/api/ca');
-        const caData = await caRes.json();
-        $('cf_ca').value = caData.custom_ca || '';
-      } catch (e) {}
+      if (webAuthOn) {
+        try {
+          const caRes = await fetch('/api/ca');
+          if (caRes.ok) {
+            const caData = await caRes.json();
+            $('cf_ca').value = caData.custom_ca || '';
+          }
+        } catch (e) {}
+      }
     }
   } catch (e) {}
 }
@@ -1104,9 +1151,59 @@ function parseReportFallback(report) {
   return out;
 }
 
+async function initFirstRunPassword() {
+  const inp = $('setup_webpass');
+  const btn = $('btn_setup_pass');
+  const msg = $('setup_pass_msg');
+  const pw = (inp && inp.value || '').trim();
+  if (pw.length < 8) {
+    if (msg) msg.textContent = 'Minimum 8 characters required.';
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = 'Saving admin password...';
+  try {
+    const r = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ web_pass: pw })
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok === false) {
+      throw new Error(d.message || ('HTTP ' + r.status));
+    }
+    if (inp) inp.value = '';
+    if (msg) msg.textContent = d.message || 'Saved! Reloading...';
+    toast('Admin password set — sign in as admin');
+    setTimeout(() => location.reload(), 900);
+  } catch (e) {
+    if (msg) msg.textContent = 'Failed: ' + e.message;
+    toast('Failed to set admin password');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function loadLogs() {
   try {
     const r = await fetch('/api/logs');
+    if (r.status === 403) {
+      state.logs = [];
+      setText('nav_log_count', '0');
+      const tb = $('log_tbody');
+      if (tb) {
+        tb.textContent = '';
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 4;
+        td.className = 'empty';
+        td.textContent = 'First-run lock: set a Web UI admin password above to view device logs.';
+        tr.appendChild(td);
+        tb.appendChild(tr);
+      }
+      return;
+    }
+    if (!r.ok) return;
     const d = await r.json();
     state.lastWsError = d.last_ws_error || state.lastWsError;
     const raw = Array.isArray(d.entries) ? d.entries : parseReportFallback(d.report);
@@ -1351,6 +1448,13 @@ function reloadConfig() {
 async function saveConfig() {
   const msg = $('cfg_msg');
   const btn = $('btn_save_cfg');
+  const newWebPass = $('cf_webpass').value.trim();
+  const clearWebPass = Boolean($('cf_clear_webpass') && $('cf_clear_webpass').checked);
+  if (!clearWebPass && newWebPass.length > 0 && newWebPass.length < 8) {
+    msg.textContent = 'Save failed: Web UI password must be at least 8 characters.';
+    toast('Web UI password must be at least 8 characters');
+    return;
+  }
   btn.disabled = true;
   msg.textContent = 'Saving to NVS...';
   const body = {
@@ -1370,8 +1474,10 @@ async function saveConfig() {
     clear_sim_pin: Boolean($('cf_clear_pin') && $('cf_clear_pin').checked),
     api_key: $('cf_key').value.trim(),
     ota_pass: $('cf_otapass').value.trim(),
-    web_pass: $('cf_webpass').value.trim(),
-    clear_web_pass: Boolean($('cf_clear_webpass') && $('cf_clear_webpass').checked),
+    clear_ota_pass: Boolean($('cf_clear_otapass') && $('cf_clear_otapass').checked),
+    web_pass: newWebPass,
+    clear_web_pass: clearWebPass,
+    rotate_ap_pass: Boolean($('cf_rotate_ap_pass') && $('cf_rotate_ap_pass').checked),
     ntp_server_1: $('cf_ntp1').value.trim(),
     ntp_server_2: $('cf_ntp2').value.trim(),
     ntp_tz: $('cf_tz').value.trim(),
@@ -1394,8 +1500,14 @@ async function saveConfig() {
     $('cf_pass').value = '';
     $('cf_key').value = '';
     $('cf_otapass').value = '';
+    if ($('cf_clear_otapass')) $('cf_clear_otapass').checked = false;
     $('cf_webpass').value = '';
     if ($('cf_clear_webpass')) $('cf_clear_webpass').checked = false;
+    if ($('cf_rotate_ap_pass')) $('cf_rotate_ap_pass').checked = false;
+    if (d.password_initialized) {
+      setTimeout(() => location.reload(), 900);
+      return;
+    }
     setTimeout(loadStatus, 2500);
   } catch (e) {
     msg.textContent = 'Save failed: ' + e;
@@ -1421,6 +1533,7 @@ function uploadOtaBin() {
   fd.append('update', f, f.name);
   const xhr = new XMLHttpRequest();
   xhr.open('POST', '/api/ota/upload', true);
+  xhr.setRequestHeader('X-OTA-Size', String(f.size));
   xhr.upload.onprogress = (e) => {
     if (e.lengthComputable) {
       const pct = Math.round((e.loaded / e.total) * 100);

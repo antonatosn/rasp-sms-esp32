@@ -6,9 +6,15 @@ build/
 *.elf
 *.map
 
-# Local device secrets & provisioning headers
+# Local device secrets, OTA signing keys & provisioning headers
 config.h
 **/config.h
+build_opt.h
+**/build_opt.h
+ota_public_key.h
+**/ota_public_key.h
+*.pem
+review/
 
 # OS & Editor
 .DS_Store

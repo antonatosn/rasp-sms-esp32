@@ -6,20 +6,21 @@
 //  persisted in ESP32 NVS Flash without reflashing!)
 // ============================================================================
 
-// 1. Wi-Fi Credentials (if blank or unreachable, SoftAP "LILYGO-TCALL-<node_id>" starts at 192.168.4.1)
+// 1. Wi-Fi Credentials (if blank or unreachable, WPA2 SoftAP "T-Call-Relay-<node_id>" starts at 192.168.4.1;
+//    random per-device passphrase is generated on first boot, stored in NVS, and printed on Serial)
 #define WIFI_SSID                ""
 #define WIFI_PASSWORD            ""
 
 // 2. Central FastAPI Server Endpoints (Supports ws://, wss://, http://, and https://)
 #define SERVER_WS_URL            "wss://your-server.example.com/api/esp32/ws"
 #define SERVER_HTTP_BASE         "https://your-server.example.com"
-#define TLS_INSECURE_SKIP_VERIFY 1   // 1 = allow self-signed / any TLS cert, 0 = strict verify
+#define TLS_INSECURE_SKIP_VERIFY 0   // 0 = strict CA verification (default), 1 = allow self-signed certs
 
 // 3. Node Identity & Shared Secret
 #define TCALL_NODE_ID            "tcall-1"
 #define TCALL_API_KEY            ""
-#define OTA_ADMIN_PASSWORD       ""  // Optional password for ArduinoOTA
-#define WEB_ADMIN_PASSWORD       ""  // Optional HTTP Basic Auth password for LAN Web UI (username: admin; blank = open)
+#define OTA_ADMIN_PASSWORD       ""  // Required to enable ArduinoOTA (port 3232 stays disabled if blank)
+#define WEB_ADMIN_PASSWORD       ""  // HTTP Basic Auth password (user: admin, min 8 chars; sensitive LAN actions locked until set)
 
 // 4. Optional SIM Card PIN (leave empty "" if SIM has no PIN)
 #define SIM_PIN_CODE             ""

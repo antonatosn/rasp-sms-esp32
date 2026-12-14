@@ -60,15 +60,52 @@ jobs:
       - name: Compile LILYGO T-Call ESP32 Firmware
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          OTA_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.OTA_SIGNING_PRIVATE_KEY_PEM }}
         run: |
           set -euo pipefail
+          KEY_PATH="$RUNNER_TEMP/ota_private_key.pem"
+          PUB_PEM="$RUNNER_TEMP/ota_public_key.pem"
+          PUB_HDR="$RUNNER_TEMP/ota_public_key.h"
+          cleanup() {
+            rm -f "$KEY_PATH" "$PUB_PEM" "$PUB_HDR" \
+              lilygo_tcall_relay/ota_public_key.h \
+              lilygo_tcall_relay/build_opt.h
+          }
+          trap cleanup EXIT
+
+          SIGNED_OTA=false
+          SIGN_TOOL="$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/bin_signing.py"
+          if [[ -n "${OTA_SIGNING_PRIVATE_KEY_PEM:-}" ]]; then
+            echo "OTA_SIGNING_PRIVATE_KEY_PEM secret present — enabling ECDSA-P256 Signed OTA."
+            python3 -c 'import cryptography' 2>/dev/null || python3 -m pip install --quiet cryptography
+            umask 077
+            printf '%s\n' "$OTA_SIGNING_PRIVATE_KEY_PEM" > "$KEY_PATH"
+            python3 "$SIGN_TOOL" --extract-pubkey "$KEY_PATH" --out "$PUB_PEM"
+            cp "$PUB_HDR" lilygo_tcall_relay/ota_public_key.h
+            printf '%s\n' '-DUPDATE_SIGN' > lilygo_tcall_relay/build_opt.h
+            SIGNED_OTA=true
+          else
+            echo "OTA_SIGNING_PRIVATE_KEY_PEM not set — building unsigned OTA artifact (signed_ota=false)."
+          fi
+
           arduino-cli compile \
             --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs,FlashSize=4M \
             --output-dir lilygo_tcall_relay/build \
             lilygo_tcall_relay
 
           mkdir -p dist "stage/rasp-sms-esp32_${TAG}"
-          cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin "dist/rasp-sms-esp32_${TAG}_ota.bin"
+          if [[ "$SIGNED_OTA" == "true" ]]; then
+            python3 "$SIGN_TOOL" \
+              --bin lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin \
+              --key "$KEY_PATH" \
+              --out "dist/rasp-sms-esp32_${TAG}_ota.bin"
+            python3 "$SIGN_TOOL" \
+              --verify "dist/rasp-sms-esp32_${TAG}_ota.bin" \
+              --pubkey "$PUB_PEM"
+            cp "$PUB_PEM" "dist/rasp-sms-esp32_${TAG}_ota_public_key.pem"
+          else
+            cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin "dist/rasp-sms-esp32_${TAG}_ota.bin"
+          fi
           if [ -f lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin ]; then
             cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin "dist/rasp-sms-esp32_${TAG}_merged.bin"
           fi
@@ -85,12 +122,16 @@ jobs:
             --arg app_bin "rasp-sms-esp32_${TAG}_ota.bin" \
             --arg app_sha256 "$app_sha" \
             --argjson app_size "$app_size" \
+            --argjson signed_ota "$SIGNED_OTA" \
             --arg merged_bin "rasp-sms-esp32_${TAG}_merged.bin" \
             --arg merged_sha256 "$merged_sha" \
             --argjson merged_size "$merged_size" \
-            '{version: $version, app_bin: $app_bin, app_size: $app_size, app_sha256: $app_sha256, merged_bin: $merged_bin, merged_size: $merged_size, merged_sha256: $merged_sha256}' \
+            '{version: $version, signed_ota: $signed_ota, app_bin: $app_bin, app_size: $app_size, app_sha256: $app_sha256, merged_bin: $merged_bin, merged_size: $merged_size, merged_sha256: $merged_sha256}' \
             > "dist/rasp-sms-esp32_${TAG}_manifest.json"
           cp lilygo_tcall_relay/build/*.bin "stage/rasp-sms-esp32_${TAG}/"
+          if [[ "$SIGNED_OTA" == "true" ]]; then
+            cp "dist/rasp-sms-esp32_${TAG}_ota.bin" "stage/rasp-sms-esp32_${TAG}/"
+          fi
           cp lilygo_tcall_relay/config.example.h LICENSE README.md SECURITY.md "stage/rasp-sms-esp32_${TAG}/"
           (cd stage && zip -rq "../dist/rasp-sms-esp32_${TAG}_firmware.zip" "rasp-sms-esp32_${TAG}")
           ls -lh dist/
