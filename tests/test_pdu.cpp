@@ -138,8 +138,9 @@ int main() {
     }
     assert(reassembled == msg161);
 
-    // GSM-7 extension char '€' (2 septets: 0x1B 0x65) right on septet 153 boundary must NOT split across parts
-    std::string msgEuro = std::string(152, 'A') + std::string("\xE2\x82\xAC") + "Z";
+    // GSM-7 extension char '€' (2 septets: 0x1B 0x65) right on septet 153 boundary (>160 total so multipart)
+    // must NOT split 0x1B and 0x65 across parts (part 1 holds 152 septets, part 2 starts with '€')
+    std::string msgEuro = std::string(152, 'A') + std::string("\xE2\x82\xAC") + std::string(15, 'Z');
     assert(pdu_core::buildSubmitPdus("+3069000000", msgEuro, 0x11, b));
     assert(b.useGsm7 && b.fullPdus.size() == 2);
     std::string reassembledEuro;

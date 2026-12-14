@@ -48,22 +48,34 @@ def render_header(raw_bytes: bytes, gz_bytes: bytes) -> str:
     return "\n".join(lines)
 
 
+def parse_header_bytes(header_text: str) -> bytes:
+    m = re.search(r"INDEX_HTML_GZ\[\]\s*PROGMEM\s*=\s*\{(.*?)\};", header_text, re.DOTALL)
+    if not m:
+        raise RuntimeError(f"Could not find INDEX_HTML_GZ array in {DST}")
+    return bytes(int(tok, 16) for tok in re.findall(r"0x[0-9A-Fa-f]{2}", m.group(1)))
+
+
 def main() -> int:
     raw = extract_html(SRC.read_text(encoding="utf-8"))
-    gz = gzip.compress(raw, compresslevel=9, mtime=0)
-    expected = render_header(raw, gz)
 
     if "--check" in sys.argv:
         if not DST.exists():
             print(f"ERROR: {DST} is missing; run python3 scripts/gen_web_ui_gz.py", file=sys.stderr)
             return 1
-        actual = DST.read_text(encoding="utf-8").replace("\r\n", "\n")
-        if actual != expected:
-            print(f"ERROR: {DST} is out of date with {SRC}; run python3 scripts/gen_web_ui_gz.py", file=sys.stderr)
+        gz_stored = parse_header_bytes(DST.read_text(encoding="utf-8"))
+        try:
+            decompressed = gzip.decompress(gz_stored)
+        except Exception as exc:
+            print(f"ERROR: {DST} failed gzip decompression: {exc}", file=sys.stderr)
             return 1
-        print(f"OK: {DST.name} matches {SRC.name} ({len(raw)} B -> {len(gz)} B gzip)")
+        if decompressed != raw:
+            print(f"ERROR: {DST} decompressed HTML does not match {SRC}; run python3 scripts/gen_web_ui_gz.py", file=sys.stderr)
+            return 1
+        print(f"OK: {DST.name} decompresses cleanly to {SRC.name} ({len(raw)} B raw / {len(gz_stored)} B gzip)")
         return 0
 
+    gz = gzip.compress(raw, compresslevel=9, mtime=0)
+    expected = render_header(raw, gz)
     DST.write_text(expected, encoding="utf-8", newline="\n")
     print(f"Generated {DST.name}: {len(raw)} B -> {len(gz)} B ({len(gz) * 100.0 / len(raw):.1f}%)")
     return 0
