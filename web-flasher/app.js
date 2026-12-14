@@ -185,7 +185,8 @@ function updateModeUI() {
   } else if (mode === "clean") {
     hint.innerHTML =
       "<strong>Clean install mode:</strong> erases the entire 4 MB flash first (including NVS Wi-Fi/Node/API Key) " +
-      "and flashes all 4 partitions fresh. After reboot, connect to the Rescue AP <code>T-Call-Relay-tcall-1</code> at <code>http://192.168.4.1/</code>.";
+      "and flashes all 4 partitions fresh. After reboot, connect to the WPA2 Rescue AP <code>T-Call-Relay-&lt;node_id&gt;</code> " +
+      "(passphrase printed on the serial monitor) at <code>http://192.168.4.1/</code>.";
   } else {
     hint.innerHTML =
       "<strong>Custom .bin mode:</strong> flashes a local <code>.bin</code> from your PC without uploading it to the server. " +
@@ -348,18 +349,23 @@ async function runFlash() {
       labels.push(customFile.name + " @ 0x" + customOffset.toString(16).toUpperCase());
     } else {
       for (const part of manifest.parts) {
+        const expectedSha = String(part.sha256 || "").trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+          throw new Error(
+            "Refusing to flash unverified manifest part " + part.path +
+            ": missing valid 64-char SHA-256 checksum in /firmware/manifest.json"
+          );
+        }
         appendLog(logEl, "[FETCH] " + part.path + " (" + fmtBytes(part.size) + ")…");
         const data = await fetchBinary(part.path);
-        if (part.sha256) {
-          const actual = await sha256Hex(data);
-          if (actual !== String(part.sha256).toLowerCase()) {
-            throw new Error(
-              "SHA-256 mismatch for " + part.path +
-              " (expected " + part.sha256 + ", got " + actual + ")"
-            );
-          }
-          appendLog(logEl, "[VERIFY] SHA-256 OK (" + actual.slice(0, 16) + "…)");
+        const actual = await sha256Hex(data);
+        if (actual !== expectedSha) {
+          throw new Error(
+            "SHA-256 mismatch for " + part.path +
+            " (expected " + expectedSha + ", got " + actual + ")"
+          );
         }
+        appendLog(logEl, "[VERIFY] SHA-256 OK (" + actual.slice(0, 16) + "…)");
         fileArray.push({ data, address: part.offset });
         labels.push(part.label + " @ 0x" + part.offset.toString(16).toUpperCase());
       }

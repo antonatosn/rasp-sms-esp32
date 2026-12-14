@@ -90,9 +90,32 @@ jobs:
             --bin lilygo_tcall_relay/build_signed/lilygo_tcall_relay.ino.bin \
             --key "$KEY_PATH" \
             --out "$RUNNER_TEMP/ci_signed_ota.bin"
-          python3 "$SIGN_TOOL" \
-            --verify "$RUNNER_TEMP/ci_signed_ota.bin" \
-            --pubkey "$PUB_PEM"
+          # R2: Core bin_signing.py --verify ignores verification failures (exits 0) and strips
+          # trailing 0x00 bytes from DER signatures. Verify the exact ASN.1 DER length with OpenSSL
+          # (matching Updater_Signing.cpp) plus a mandatory negative 1-byte tamper check.
+          python3 - "$RUNNER_TEMP/ci_signed_ota.bin" "$RUNNER_TEMP" <<'EOF'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          out_dir = pathlib.Path(sys.argv[2])
+          if len(data) <= 512:
+              sys.exit("signed image too small")
+          sig = data[-512:]
+          if sig[0] != 0x30 or sig[1] >= 0x80 or (sig[1] + 2) > len(sig):
+              sys.exit("trailer does not contain a valid short-form DER ECDSA signature")
+          body = bytearray(data[:-512])
+          (out_dir / "sig.der").write_bytes(sig[:sig[1] + 2])
+          (out_dir / "body.bin").write_bytes(body)
+          body[4096] ^= 0xFF
+          (out_dir / "bad.bin").write_bytes(body)
+          EOF
+          openssl dgst -sha256 -verify "$PUB_PEM" \
+            -signature "$RUNNER_TEMP/sig.der" "$RUNNER_TEMP/body.bin"
+          if openssl dgst -sha256 -verify "$PUB_PEM" \
+            -signature "$RUNNER_TEMP/sig.der" "$RUNNER_TEMP/bad.bin" 2>/dev/null; then
+            echo "ERROR: tampered image unexpectedly verified!" >&2
+            exit 1
+          fi
+          echo "OpenSSL ECDSA-P256 verification passed (valid OK, 1-byte tamper rejected)."
 
   host-tests-and-fuzz:
     name: Host C++17 Unit Tests & libFuzzer (ASan/UBSan)
@@ -106,16 +129,24 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run C++17 PDU/Validator Unit Tests (ASan + UBSan)
+      - name: Run C++17 PDU/Validator Unit & Property Tests (ASan + fatal UBSan)
         run: |
+          set -euo pipefail
           clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
-            -fsanitize=address,undefined \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
             tests/test_pdu.cpp -o /tmp/test_pdu
           /tmp/test_pdu
+          # R13: Verify CHECK() assertions remain active even under -DNDEBUG
+          clang++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Werror \
+            tests/test_pdu.cpp -o /tmp/test_pdu_ndebug
+          /tmp/test_pdu_ndebug
 
-      - name: Run libFuzzer on PDU & Validation Parsers (15s)
+      - name: Run libFuzzer on PDU & Validation Parsers (15s, seeded, fatal UBSan)
         run: |
+          set -euo pipefail
           clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
-            -fsanitize=fuzzer,address,undefined \
+            -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
             fuzz/fuzz_pdu.cpp -o /tmp/fuzz_pdu
-          /tmp/fuzz_pdu -max_total_time=15 -max_len=1024
+          rm -rf /tmp/fuzz_corpus
+          cp -r fuzz/corpus /tmp/fuzz_corpus
+          /tmp/fuzz_pdu /tmp/fuzz_corpus -max_total_time=15 -max_len=1024

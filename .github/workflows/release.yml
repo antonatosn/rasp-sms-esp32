@@ -100,9 +100,14 @@ jobs:
           fi
 
           arduino-cli compile \
+            --warnings all \
             --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs,FlashSize=4M \
             --output-dir lilygo_tcall_relay/build \
-            lilygo_tcall_relay
+            lilygo_tcall_relay 2>&1 | tee /tmp/compile_release.log
+          if grep -E "lilygo_tcall_relay.*\bwarning:" /tmp/compile_release.log; then
+            echo "ERROR: Release sketch compiled with warnings!" >&2
+            exit 1
+          fi
 
           mkdir -p dist "stage/rasp-sms-esp32_${TAG}"
           if [[ "$SIGNED_OTA" == "true" ]]; then
@@ -110,9 +115,29 @@ jobs:
               --bin lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin \
               --key "$KEY_PATH" \
               --out "dist/rasp-sms-esp32_${TAG}_ota.bin"
-            python3 "$SIGN_TOOL" \
-              --verify "dist/rasp-sms-esp32_${TAG}_ota.bin" \
-              --pubkey "$PUB_PEM"
+            # R2: Verify exact ASN.1 DER signature length with OpenSSL + negative tamper check
+            python3 - "dist/rasp-sms-esp32_${TAG}_ota.bin" "$RUNNER_TEMP" <<'EOF'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          out_dir = pathlib.Path(sys.argv[2])
+          if len(data) <= 512:
+              sys.exit("signed image too small")
+          sig = data[-512:]
+          if sig[0] != 0x30 or sig[1] >= 0x80 or (sig[1] + 2) > len(sig):
+              sys.exit("trailer does not contain a valid short-form DER ECDSA signature")
+          body = bytearray(data[:-512])
+          (out_dir / "sig.der").write_bytes(sig[:sig[1] + 2])
+          (out_dir / "body.bin").write_bytes(body)
+          body[4096] ^= 0xFF
+          (out_dir / "bad.bin").write_bytes(body)
+          EOF
+            openssl dgst -sha256 -verify "$PUB_PEM" \
+              -signature "$RUNNER_TEMP/sig.der" "$RUNNER_TEMP/body.bin"
+            if openssl dgst -sha256 -verify "$PUB_PEM" \
+              -signature "$RUNNER_TEMP/sig.der" "$RUNNER_TEMP/bad.bin" 2>/dev/null; then
+              echo "ERROR: tampered release image unexpectedly verified!" >&2
+              exit 1
+            fi
             cp "$PUB_PEM" "dist/rasp-sms-esp32_${TAG}_ota_public_key.pem"
           else
             cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin "dist/rasp-sms-esp32_${TAG}_ota.bin"

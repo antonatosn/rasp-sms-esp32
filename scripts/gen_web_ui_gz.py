@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import pathlib
 import re
 import sys
@@ -28,6 +29,7 @@ def extract_html(src_text: str) -> bytes:
 
 
 def render_header(raw_bytes: bytes, gz_bytes: bytes) -> str:
+    etag = hashlib.sha256(gz_bytes).hexdigest()[:16]
     lines = [
         "#pragma once",
         "// Auto-generated from web_ui.h by scripts/gen_web_ui_gz.py (gzip level 9, mtime=0).",
@@ -36,6 +38,7 @@ def render_header(raw_bytes: bytes, gz_bytes: bytes) -> str:
         "#include <stddef.h>",
         "#include <stdint.h>",
         "",
+        f'#define INDEX_HTML_GZ_ETAG "\\"{etag}\\""',
         f"static const size_t INDEX_HTML_GZ_LEN = {len(gz_bytes)}U;",
         "static const uint8_t INDEX_HTML_GZ[] PROGMEM = {",
     ]
@@ -48,11 +51,14 @@ def render_header(raw_bytes: bytes, gz_bytes: bytes) -> str:
     return "\n".join(lines)
 
 
-def parse_header_bytes(header_text: str) -> bytes:
+def parse_header_bytes(header_text: str) -> tuple[bytes, str]:
     m = re.search(r"INDEX_HTML_GZ\[\]\s*PROGMEM\s*=\s*\{(.*?)\};", header_text, re.DOTALL)
     if not m:
         raise RuntimeError(f"Could not find INDEX_HTML_GZ array in {DST}")
-    return bytes(int(tok, 16) for tok in re.findall(r"0x[0-9A-Fa-f]{2}", m.group(1)))
+    gz_bytes = bytes(int(tok, 16) for tok in re.findall(r"0x[0-9A-Fa-f]{2}", m.group(1)))
+    m_etag = re.search(r'#define\s+INDEX_HTML_GZ_ETAG\s+"\\"([0-9a-fA-F]{16})\\""', header_text)
+    etag = m_etag.group(1).lower() if m_etag else ""
+    return gz_bytes, etag
 
 
 def main() -> int:
@@ -62,7 +68,7 @@ def main() -> int:
         if not DST.exists():
             print(f"ERROR: {DST} is missing; run python3 scripts/gen_web_ui_gz.py", file=sys.stderr)
             return 1
-        gz_stored = parse_header_bytes(DST.read_text(encoding="utf-8"))
+        gz_stored, etag_stored = parse_header_bytes(DST.read_text(encoding="utf-8"))
         try:
             decompressed = gzip.decompress(gz_stored)
         except Exception as exc:
@@ -71,7 +77,15 @@ def main() -> int:
         if decompressed != raw:
             print(f"ERROR: {DST} decompressed HTML does not match {SRC}; run python3 scripts/gen_web_ui_gz.py", file=sys.stderr)
             return 1
-        print(f"OK: {DST.name} decompresses cleanly to {SRC.name} ({len(raw)} B raw / {len(gz_stored)} B gzip)")
+        expected_etag = hashlib.sha256(gz_stored).hexdigest()[:16]
+        if etag_stored != expected_etag:
+            print(
+                f"ERROR: {DST} INDEX_HTML_GZ_ETAG ({etag_stored!r}) does not match stored gzip SHA-256 ({expected_etag!r}); "
+                "run python3 scripts/gen_web_ui_gz.py",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"OK: {DST.name} decompresses cleanly to {SRC.name} ({len(raw)} B raw / {len(gz_stored)} B gzip, ETag={etag_stored})")
         return 0
 
     gz = gzip.compress(raw, compresslevel=9, mtime=0)

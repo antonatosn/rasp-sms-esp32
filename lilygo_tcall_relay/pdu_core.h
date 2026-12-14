@@ -163,45 +163,101 @@ inline void decodeGsm7Packed(const std::string& pdu, size_t hexStart, int totalS
   }
 }
 
+inline uint32_t fnv1a32(const char* data, size_t len) {
+  uint32_t h = 2166136261UL;
+  if (!data) return h;
+  for (size_t i = 0; i < len; i++) {
+    h ^= static_cast<uint8_t>(data[i]);
+    h *= 16777619UL;
+  }
+  return h;
+}
+
+// R11: Mask numeric phone numbers in logs (preserve last 4 digits and alphanumeric sender names).
+inline std::string maskPhoneForLog(const std::string& s) {
+  if (s.size() <= 4) return s;
+  for (char c : s) {
+    if (std::isalpha(static_cast<unsigned char>(c))) return s;
+  }
+  std::string prefix = (!s.empty() && s[0] == '+') ? "+" : "";
+  return prefix + "***" + s.substr(s.size() - 4);
+}
+
+// R11: Strict UTF-8 decoder validating continuation bytes (0x80..0xBF), overlongs, and surrogates.
+// Returns true on a valid code point; on invalid sequence sets outCp = '?' and advances i by 1.
+inline bool nextUtf8Codepoint(const std::string& utf8, size_t& i, uint32_t& outCp) {
+  const size_t len = utf8.size();
+  if (i >= len) {
+    outCp = 0;
+    return false;
+  }
+  const uint8_t c = static_cast<uint8_t>(utf8[i]);
+  if (c < 0x80) {
+    outCp = c;
+    i += 1;
+    return true;
+  }
+  if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+    const uint8_t c1 = static_cast<uint8_t>(utf8[i + 1]);
+    if ((c1 & 0xC0) == 0x80) {
+      const uint32_t cp = (static_cast<uint32_t>(c & 0x1F) << 6) | (c1 & 0x3F);
+      if (cp >= 0x80) {
+        outCp = cp;
+        i += 2;
+        return true;
+      }
+    }
+  } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+    const uint8_t c1 = static_cast<uint8_t>(utf8[i + 1]);
+    const uint8_t c2 = static_cast<uint8_t>(utf8[i + 2]);
+    if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+      const uint32_t cp = (static_cast<uint32_t>(c & 0x0F) << 12) |
+                          (static_cast<uint32_t>(c1 & 0x3F) << 6) |
+                          (c2 & 0x3F);
+      if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+        outCp = cp;
+        i += 3;
+        return true;
+      }
+    }
+  } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+    const uint8_t c1 = static_cast<uint8_t>(utf8[i + 1]);
+    const uint8_t c2 = static_cast<uint8_t>(utf8[i + 2]);
+    const uint8_t c3 = static_cast<uint8_t>(utf8[i + 3]);
+    if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+      const uint32_t cp = (static_cast<uint32_t>(c & 0x07) << 18) |
+                          (static_cast<uint32_t>(c1 & 0x3F) << 12) |
+                          (static_cast<uint32_t>(c2 & 0x3F) << 6) |
+                          (c3 & 0x3F);
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        outCp = cp;
+        i += 4;
+        return true;
+      }
+    }
+  }
+  outCp = '?';
+  i += 1;
+  return false;
+}
+
 inline int utf8ToUcs2BeHex(const std::string& utf8, std::string& outHex) {
   size_t i = 0;
   const size_t len = utf8.size();
   int units = 0;
   while (i < len) {
-    uint8_t c = static_cast<uint8_t>(utf8[i]);
     uint32_t cp = 0;
-    if (c < 0x80) {
-      cp = c;
-      i += 1;
-    } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
-      cp = ((c & 0x1F) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3F);
-      i += 2;
-    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
-      cp = ((c & 0x0F) << 12) |
-           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 6) |
-           (static_cast<uint8_t>(utf8[i + 2]) & 0x3F);
-      i += 3;
-    } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
-      cp = ((c & 0x07) << 18) |
-           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 12) |
-           ((static_cast<uint8_t>(utf8[i + 2]) & 0x3F) << 6) |
-           (static_cast<uint8_t>(utf8[i + 3]) & 0x3F);
-      i += 4;
-      if (cp >= 0x10000 && cp <= 0x10FFFF) {
-        cp -= 0x10000;
-        uint16_t high = static_cast<uint16_t>(0xD800 | ((cp >> 10) & 0x3FF));
-        uint16_t low  = static_cast<uint16_t>(0xDC00 | (cp & 0x3FF));
-        outHex += byteToHex(static_cast<uint8_t>(high >> 8));
-        outHex += byteToHex(static_cast<uint8_t>(high & 0xFF));
-        outHex += byteToHex(static_cast<uint8_t>(low >> 8));
-        outHex += byteToHex(static_cast<uint8_t>(low & 0xFF));
-        units += 2;
-        continue;
-      }
-      cp = '?';
-    } else {
-      cp = '?';
-      i += 1;
+    nextUtf8Codepoint(utf8, i, cp);
+    if (cp >= 0x10000 && cp <= 0x10FFFF) {
+      cp -= 0x10000;
+      uint16_t high = static_cast<uint16_t>(0xD800 | ((cp >> 10) & 0x3FF));
+      uint16_t low  = static_cast<uint16_t>(0xDC00 | (cp & 0x3FF));
+      outHex += byteToHex(static_cast<uint8_t>(high >> 8));
+      outHex += byteToHex(static_cast<uint8_t>(high & 0xFF));
+      outHex += byteToHex(static_cast<uint8_t>(low >> 8));
+      outHex += byteToHex(static_cast<uint8_t>(low & 0xFF));
+      units += 2;
+      continue;
     }
     outHex += byteToHex(static_cast<uint8_t>((cp >> 8) & 0xFF));
     outHex += byteToHex(static_cast<uint8_t>(cp & 0xFF));
@@ -210,6 +266,7 @@ inline int utf8ToUcs2BeHex(const std::string& utf8, std::string& outHex) {
   return units;
 }
 
+// R11: 3GPP TS 23.040 TP-DA allows at most 20 semi-octets (digits).
 inline std::string encodeRecipientBcd(const std::string& recipient, uint8_t& outDigits, uint8_t& outToa) {
   std::string clean;
   bool plus = false;
@@ -218,8 +275,12 @@ inline std::string encodeRecipientBcd(const std::string& recipient, uint8_t& out
     if (c == '+' && i == 0) plus = true;
     else if (c >= '0' && c <= '9') clean.push_back(c);
   }
-  outDigits = static_cast<uint8_t>(std::min<size_t>(clean.size(), 255));
   outToa = plus ? 0x91 : 0x81;
+  if (clean.empty() || clean.size() > 20) {
+    outDigits = 0;
+    return "";
+  }
+  outDigits = static_cast<uint8_t>(clean.size());
   if (clean.size() % 2 == 1) clean.push_back('F');
   std::string swapped;
   swapped.reserve(clean.size());
@@ -428,15 +489,17 @@ inline std::string decodeUssdReply(const std::string& body, int dcs) {
   if (!isUssdDcsUcs2(dcs) || !isPureUcs2Hex(body)) {
     return body;
   }
+  if (dcs == 0x11 && body.size() >= 8) {
+    // R6: Accept both layouts for DCS 0x11:
+    //   - "00xx00yy..." (2-char ISO-639 language code encoded as UCS-2 letters)
+    //   - 3GPP TS 23.038 §5: 2 GSM-7 language chars packed into 2 octets (4 hex chars), then UCS-2
+    const bool ucs2Lang = (body.compare(0, 2, "00") == 0 && body.compare(4, 2, "00") == 0);
+    std::string text = decodeUcs2BeHex(body.substr(ucs2Lang ? 8 : 4));
+    trimInPlace(text);
+    if (!text.empty()) return text;
+  }
   std::string decoded = decodeUcs2BeHex(body);
   if (decoded.empty()) return body;
-  // DCS 0x11 prefixes the message with a 2-character ISO-639 language code
-  if (dcs == 0x11 && decoded.size() > 2 &&
-      std::isalpha(static_cast<unsigned char>(decoded[0])) &&
-      std::isalpha(static_cast<unsigned char>(decoded[1]))) {
-    decoded = decoded.substr(2);
-    trimInPlace(decoded);
-  }
   return decoded;
 }
 
@@ -515,9 +578,13 @@ inline bool isValidNtpTz(const std::string& s) {
   return true;
 }
 
+// R8: min_spiffs NVS partition is 20 KB (5 pages, 1 reserved for GC, shared with Wi-Fi & keys).
+// Cap custom CA PEM to 8192 bytes so saving or replacing a CA blob fits cleanly inside NVS.
+static constexpr size_t MAX_CUSTOM_CA_PEM_BYTES = 8192;
+
 inline bool isValidCustomCaPem(const std::string& s) {
   if (s.empty()) return true;
-  if (s.size() > 16384) return false;
+  if (s.size() > MAX_CUSTOM_CA_PEM_BYTES) return false;
   return (s.find("-----BEGIN CERTIFICATE-----") != std::string::npos) &&
          (s.find("-----END CERTIFICATE-----") != std::string::npos);
 }
@@ -554,21 +621,12 @@ inline bool utf8ToGsm7Septets(const std::string& utf8, std::vector<uint8_t>& out
   size_t i = 0;
   const size_t len = utf8.size();
   while (i < len) {
-    uint8_t c = static_cast<uint8_t>(utf8[i]);
     uint32_t cp = 0;
-    if (c < 0x80) {
-      cp = c;
-      i += 1;
-    } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
-      cp = ((c & 0x1F) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3F);
-      i += 2;
-    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
-      cp = ((c & 0x0F) << 12) |
-           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 6) |
-           (static_cast<uint8_t>(utf8[i + 2]) & 0x3F);
-      i += 3;
-    } else {
-      return false; // 4-byte UTF-8 (emoji) or invalid sequence -> UCS-2
+    if (!nextUtf8Codepoint(utf8, i, cp)) {
+      return false; // Invalid UTF-8 byte sequence -> fall back to UCS-2 replacement
+    }
+    if (cp >= 0x10000) {
+      return false; // 4-byte UTF-8 (emoji) -> UCS-2
     }
     int basicIdx = -1;
     for (int k = 0; k < 128; k++) {
@@ -621,35 +679,13 @@ inline void utf8ToUcs2Units(const std::string& utf8, std::vector<uint16_t>& outU
   size_t i = 0;
   const size_t len = utf8.size();
   while (i < len) {
-    uint8_t c = static_cast<uint8_t>(utf8[i]);
     uint32_t cp = 0;
-    if (c < 0x80) {
-      cp = c;
-      i += 1;
-    } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
-      cp = ((c & 0x1F) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3F);
-      i += 2;
-    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
-      cp = ((c & 0x0F) << 12) |
-           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 6) |
-           (static_cast<uint8_t>(utf8[i + 2]) & 0x3F);
-      i += 3;
-    } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
-      cp = ((c & 0x07) << 18) |
-           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 12) |
-           ((static_cast<uint8_t>(utf8[i + 2]) & 0x3F) << 6) |
-           (static_cast<uint8_t>(utf8[i + 3]) & 0x3F);
-      i += 4;
-      if (cp >= 0x10000 && cp <= 0x10FFFF) {
-        cp -= 0x10000;
-        outUnits.push_back(static_cast<uint16_t>(0xD800 | ((cp >> 10) & 0x3FF)));
-        outUnits.push_back(static_cast<uint16_t>(0xDC00 | (cp & 0x3FF)));
-        continue;
-      }
-      cp = '?';
-    } else {
-      cp = '?';
-      i += 1;
+    nextUtf8Codepoint(utf8, i, cp);
+    if (cp >= 0x10000 && cp <= 0x10FFFF) {
+      cp -= 0x10000;
+      outUnits.push_back(static_cast<uint16_t>(0xD800 | ((cp >> 10) & 0x3FF)));
+      outUnits.push_back(static_cast<uint16_t>(0xDC00 | (cp & 0x3FF)));
+      continue;
     }
     outUnits.push_back(static_cast<uint16_t>(cp & 0xFFFF));
   }

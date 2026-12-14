@@ -1,12 +1,217 @@
-// Host-side C++17 unit tests for lilygo_tcall_relay/pdu_core.h
+// Host-side C++17 unit & property tests for lilygo_tcall_relay/pdu_core.h
 // Build & run:
-//   clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_pdu.cpp -o /tmp/test_pdu && /tmp/test_pdu
+//   clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+//     -fno-sanitize-recover=all tests/test_pdu.cpp -o /tmp/test_pdu && /tmp/test_pdu
 
-#include <cassert>
+#include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <random>
 #include <string>
+#include <vector>
 
 #include "../lilygo_tcall_relay/pdu_core.h"
+
+// R13: Always-on assertion macro (never compiled out under -DNDEBUG).
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    if (!(cond)) {                                                               \
+      std::cerr << "CHECK FAILED at " << __FILE__ << ":" << __LINE__ << ": "     \
+                << #cond << "\n";                                                \
+      std::abort();                                                              \
+    }                                                                            \
+  } while (0)
+
+namespace {
+
+// Independent SMS-SUBMIT parser to round-trip verify buildSubmitPdus() output.
+std::string parseAndReassembleSubmitBatch(const pdu_core::SubmitPduBatch& batch,
+                                          uint8_t expectedRef,
+                                          bool expectedGsm7) {
+  CHECK(batch.useGsm7 == expectedGsm7);
+  CHECK(!batch.fullPdus.empty());
+  CHECK(batch.fullPdus.size() == batch.tpduByteLens.size());
+  CHECK(batch.fullPdus.size() <= 10);
+
+  const size_t totalParts = batch.fullPdus.size();
+  std::string out;
+
+  for (size_t i = 0; i < totalParts; i++) {
+    const std::string& full = batch.fullPdus[i];
+    CHECK(full.size() >= 20 && (full.size() % 2) == 0);
+    CHECK(full.compare(0, 2, "00") == 0); // SMSC len 0
+    const int tpduBytes = static_cast<int>((full.size() - 2) / 2);
+    CHECK(tpduBytes == batch.tpduByteLens[i]);
+
+    size_t idx = 2;
+    uint8_t firstOctet = pdu_core::hexByte(full, idx); idx += 2;
+    CHECK(firstOctet == (totalParts > 1 ? 0x51 : 0x11));
+    uint8_t mr = pdu_core::hexByte(full, idx); idx += 2;
+    CHECK(mr == 0x00);
+
+    uint8_t daDigits = pdu_core::hexByte(full, idx); idx += 2;
+    CHECK(daDigits >= 1 && daDigits <= 20);
+    idx += 2; // TOA
+    size_t daHexLen = static_cast<size_t>((daDigits + 1) & ~1);
+    idx += daHexLen;
+
+    uint8_t pid = pdu_core::hexByte(full, idx); idx += 2;
+    uint8_t dcs = pdu_core::hexByte(full, idx); idx += 2;
+    uint8_t vp  = pdu_core::hexByte(full, idx); idx += 2;
+    CHECK(pid == 0x00);
+    CHECK(dcs == (expectedGsm7 ? 0x00 : 0x08));
+    CHECK(vp == 0xAA);
+
+    uint8_t udl = pdu_core::hexByte(full, idx); idx += 2;
+    size_t udStart = idx;
+
+    if (totalParts > 1) {
+      CHECK(udStart + 12 <= full.size());
+      CHECK(pdu_core::hexByte(full, udStart) == 0x05);
+      CHECK(pdu_core::hexByte(full, udStart + 2) == 0x00);
+      CHECK(pdu_core::hexByte(full, udStart + 4) == 0x03);
+      CHECK(pdu_core::hexByte(full, udStart + 6) == expectedRef);
+      CHECK(pdu_core::hexByte(full, udStart + 8) == static_cast<uint8_t>(totalParts));
+      CHECK(pdu_core::hexByte(full, udStart + 10) == static_cast<uint8_t>(i + 1));
+    }
+
+    if (expectedGsm7) {
+      int maxSeptets = (totalParts > 1) ? 160 : 160;
+      CHECK(udl <= maxSeptets);
+      int expectedUdBytes = (static_cast<int>(udl) * 7 + 7) / 8;
+      CHECK(full.size() - udStart == static_cast<size_t>(expectedUdBytes) * 2);
+
+      // Verify TS 23.038 §6.1.2.1.1 CR padding when 7 spare bits exist (udl % 8 == 7)
+      // (Note: when totalParts > 1, UDH = 48 bits + 1 fill bit = 7 septets, so total bits = udl * 7)
+      if ((udl % 8) == 7 && expectedUdBytes > 0) {
+        uint8_t lastByte = pdu_core::hexByte(full, full.size() - 2);
+        CHECK((lastByte >> 1) == 0x0D);
+      }
+
+      int skipSeptets = (totalParts > 1) ? 7 : 0;
+      std::string partText;
+      pdu_core::decodeGsm7Packed(full, udStart, static_cast<int>(udl), skipSeptets, false, partText);
+      out += partText;
+    } else {
+      CHECK(udl <= 140);
+      CHECK(full.size() - udStart == static_cast<size_t>(udl) * 2);
+      size_t bodyStart = udStart + (totalParts > 1 ? 12 : 0);
+      CHECK(((full.size() - bodyStart) % 4) == 0);
+      // Verify no dangling high surrogate at end or lone low surrogate at start of a part
+      if (full.size() > bodyStart) {
+        uint16_t firstUnit = static_cast<uint16_t>(
+            (static_cast<uint16_t>(pdu_core::hexByte(full, bodyStart)) << 8) |
+            pdu_core::hexByte(full, bodyStart + 2));
+        uint16_t lastUnit = static_cast<uint16_t>(
+            (static_cast<uint16_t>(pdu_core::hexByte(full, full.size() - 4)) << 8) |
+            pdu_core::hexByte(full, full.size() - 2));
+        CHECK(!(firstUnit >= 0xDC00 && firstUnit <= 0xDFFF));
+        CHECK(!(lastUnit >= 0xD800 && lastUnit <= 0xDBFF));
+      }
+      out += pdu_core::decodeUcs2BeHex(full.substr(bodyStart));
+    }
+  }
+  return out;
+}
+
+void runPropertyTests() {
+  // Build full GSM-7 character pool (all basic + all 10 extension chars)
+  std::vector<std::string> gsm7Chars;
+  for (int i = 0; i < 128; i++) {
+    if (i == 0x1B) continue;
+    std::string s;
+    pdu_core::appendUtf8Codepoint(pdu_core::GSM7_BASIC_CP[i], s);
+    gsm7Chars.push_back(s);
+  }
+  const uint32_t extCps[] = {0x000C, 0x005E, 0x007B, 0x007D, 0x005C,
+                             0x005B, 0x007E, 0x005D, 0x007C, 0x20AC};
+  std::vector<std::string> extChars;
+  for (uint32_t cp : extCps) {
+    std::string s;
+    pdu_core::appendUtf8Codepoint(cp, s);
+    extChars.push_back(s);
+  }
+
+  // Exact CR-padding & boundary sweep for GSM-7
+  for (int len : {0, 1, 7, 8, 15, 16, 23, 152, 153, 154, 159, 160, 161, 306, 307, 1530}) {
+    std::string msg(static_cast<size_t>(len), '7');
+    pdu_core::SubmitPduBatch b;
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", msg, 0x5A, b));
+    CHECK(parseAndReassembleSubmitBatch(b, 0x5A, true) == msg);
+  }
+  // Exact 1531 septets -> refused
+  {
+    pdu_core::SubmitPduBatch b;
+    CHECK(!pdu_core::buildSubmitPdus("+3069000000", std::string(1531, 'A'), 0x5A, b));
+  }
+
+  std::mt19937 rng(0x2910C0DE);
+
+  // 1,000 random GSM-7 texts (0..1600 chars, ~15% extension chars)
+  for (int t = 0; t < 1000; t++) {
+    size_t nChars = rng() % 1601;
+    std::string msg;
+    size_t septets = 0;
+    for (size_t k = 0; k < nChars; k++) {
+      if ((rng() % 100) < 15) {
+        msg += extChars[rng() % extChars.size()];
+        septets += 2;
+      } else {
+        msg += gsm7Chars[rng() % gsm7Chars.size()];
+        septets += 1;
+      }
+    }
+    uint8_t ref = static_cast<uint8_t>(rng() & 0xFF);
+    pdu_core::SubmitPduBatch b;
+    bool ok = pdu_core::buildSubmitPdus("+306912345678", msg, ref, b);
+    if (septets <= 1520) {
+      CHECK(ok);
+      CHECK(parseAndReassembleSubmitBatch(b, ref, true) == msg);
+    } else if (ok) {
+      CHECK(parseAndReassembleSubmitBatch(b, ref, true) == msg);
+    } else {
+      CHECK(!b.error.empty());
+    }
+  }
+
+  // UCS-2 pool (Greek lowercase, Cyrillic, CJK, emoji surrogate pairs, ASCII)
+  const std::vector<std::string> ucs2Pool = {
+      "a", "Z", "\xCE\xB1", "\xCE\xB2", "\xCE\xB3", "\xCF\x89", // Greek
+      "\xD0\x94", "\xD0\xAF",                                   // Cyrillic
+      "\xE4\xB8\xAD", "\xE6\x96\x87",                           // CJK
+      "\xF0\x9F\x98\x80", "\xF0\x9F\x9A\x80", "\xF0\x9F\x87\xAC\xF0\x9F\x87\xB7" // Emojis
+  };
+
+  // Emoji boundary sweep around 66..71 and 133..136
+  for (int prefixLen = 60; prefixLen <= 75; prefixLen++) {
+    std::string msg;
+    for (int i = 0; i < prefixLen; i++) msg += "\xCE\xB1";
+    msg += "\xF0\x9F\x98\x80";
+    msg += "\xCE\xB2";
+    pdu_core::SubmitPduBatch b;
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", msg, 0x3C, b));
+    CHECK(parseAndReassembleSubmitBatch(b, 0x3C, false) == msg);
+  }
+
+  // 1,000 random UCS-2 texts (1..700 symbols)
+  for (int t = 0; t < 1000; t++) {
+    size_t nSym = 1 + (rng() % 700);
+    std::string msg = "\xCE\xB1"; // Guarantee UCS-2
+    for (size_t k = 0; k < nSym; k++) {
+      msg += ucs2Pool[rng() % ucs2Pool.size()];
+    }
+    uint8_t ref = static_cast<uint8_t>(rng() & 0xFF);
+    pdu_core::SubmitPduBatch b;
+    bool ok = pdu_core::buildSubmitPdus("+306912345678", msg, ref, b);
+    if (ok) {
+      CHECK(parseAndReassembleSubmitBatch(b, ref, false) == msg);
+    } else {
+      CHECK(!b.error.empty());
+    }
+  }
+}
+
+} // namespace
 
 int main() {
   // 1. Message-waiting DCS 0xC8 (GSM-7 voicemail) + SCTS +02:00 + standard GSM-7 vector "hellohello"
@@ -21,16 +226,16 @@ int main() {
         "62214181015080"
         "0A"
         "E8329BFD4697D9EC37";
-    assert(pdu_core::decodeDeliverPdu(pdu, d));
-    assert(d.sender == "+3069000000");
-    assert(d.text == "hellohello");
-    assert(d.sentAt == "2026-12-14T18:10:05+02:00");
+    CHECK(pdu_core::decodeDeliverPdu(pdu, d));
+    CHECK(d.sender == "+3069000000");
+    CHECK(d.text == "hellohello");
+    CHECK(d.sentAt == "2026-12-14T18:10:05+02:00");
   }
 
   // 2. Negative timezone offset in SCTS (-05:00 = 0x0A)
   {
     std::string scts = pdu_core::decodeScts("6221412100000A", 0);
-    assert(scts == "2026-12-14T12:00:00-05:00");
+    CHECK(scts == "2026-12-14T12:00:00-05:00");
   }
 
   // 3. UCS-2 message-waiting DCS 0xE0 with UTF-16BE surrogate pair emoji (U+1F600 = D83D DE00)
@@ -45,8 +250,8 @@ int main() {
         "62214181015080"
         "06"
         "0041D83DDE00";
-    assert(pdu_core::decodeDeliverPdu(pdu, d));
-    assert(d.text == std::string("A\xF0\x9F\x98\x80"));
+    CHECK(pdu_core::decodeDeliverPdu(pdu, d));
+    CHECK(d.text == std::string("A\xF0\x9F\x98\x80"));
   }
 
   // 4. UTF-8 -> UCS-2BE hex round-trip with Greek & emoji
@@ -54,135 +259,166 @@ int main() {
     std::string utf8 = std::string("Hi \xCE\x94 \xF0\x9F\x98\x80");
     std::string hex;
     int units = pdu_core::utf8ToUcs2BeHex(utf8, hex);
-    assert(units == 7);
-    assert(pdu_core::isPureUcs2Hex(hex));
-    assert(pdu_core::decodeUcs2BeHex(hex) == utf8);
+    CHECK(units == 7);
+    CHECK(pdu_core::isPureUcs2Hex(hex));
+    CHECK(pdu_core::decodeUcs2BeHex(hex) == utf8);
   }
 
   // 5. Validators (H2 SIM PIN, M2 USSD)
-  assert(pdu_core::isValidSimPin("1234"));
-  assert(pdu_core::isValidSimPin("12345678"));
-  assert(!pdu_core::isValidSimPin("123"));
-  assert(!pdu_core::isValidSimPin("123a"));
-  assert(pdu_core::isValidUssdCode("*100#"));
-  assert(pdu_core::isValidUssdCode("*123*1#"));
-  assert(!pdu_core::isValidUssdCode(""));
-  assert(!pdu_core::isValidUssdCode("*100#\"\r\nAT"));
+  CHECK(pdu_core::isValidSimPin("1234"));
+  CHECK(pdu_core::isValidSimPin("12345678"));
+  CHECK(!pdu_core::isValidSimPin("123"));
+  CHECK(!pdu_core::isValidSimPin("123a"));
+  CHECK(pdu_core::isValidUssdCode("*100#"));
+  CHECK(pdu_core::isValidUssdCode("*123*1#"));
+  CHECK(!pdu_core::isValidUssdCode(""));
+  CHECK(!pdu_core::isValidUssdCode("*100#\"\r\nAT"));
 
-  // 6. N6: Cell Broadcast / USSD DCS decoding (numeric replies on GSM-7 DCS 15 must NOT become UCS-2!)
-  assert(!pdu_core::isUssdDcsUcs2(15));
-  assert(pdu_core::isUssdDcsUcs2(72));    // 0x48 = general coding UCS-2
-  assert(pdu_core::isUssdDcsUcs2(0x11));  // language-prefixed UCS-2
-  assert(pdu_core::decodeUssdReply("1234", 15) == "1234");
-  assert(pdu_core::decodeUssdReply("20241231", 15) == "20241231");
-  assert(pdu_core::decodeUssdReply("Balance 12.50 EUR", 15) == "Balance 12.50 EUR");
-  assert(pdu_core::decodeUssdReply("00420061006C", 72) == "Bal");
-  assert(pdu_core::decodeUssdReply("0065006E004F004B", 0x11) == "OK");
+  // 6. N6 & R6: Cell Broadcast / USSD DCS decoding (numeric replies on DCS 15 stay text;
+  //    DCS 0x11 accepts both UCS-2 language prefix and TS 23.038 2-octet packed GSM-7 prefix)
+  CHECK(!pdu_core::isUssdDcsUcs2(15));
+  CHECK(pdu_core::isUssdDcsUcs2(72));    // 0x48 = general coding UCS-2
+  CHECK(pdu_core::isUssdDcsUcs2(0x11));  // language-prefixed UCS-2
+  CHECK(pdu_core::decodeUssdReply("1234", 15) == "1234");
+  CHECK(pdu_core::decodeUssdReply("20241231", 15) == "20241231");
+  CHECK(pdu_core::decodeUssdReply("Balance 12.50 EUR", 15) == "Balance 12.50 EUR");
+  CHECK(pdu_core::decodeUssdReply("00420061006C", 72) == "Bal");
+  CHECK(pdu_core::decodeUssdReply("0065006E004F004B", 0x11) == "OK");
+  CHECK(pdu_core::decodeUssdReply("6537004F004B", 0x11) == "OK");                 // R6: TS 23.038 "en" packed
+  CHECK(pdu_core::decodeUssdReply("6536004F004B", 0x11) == "OK");                 // R6: TS 23.038 "el" packed
+  CHECK(pdu_core::decodeUssdReply("6537039100200042", 0x11) == "\xCE\x91 B");     // R6: packed + Greek Alpha
 
-  // 7. M10 / L10: Configuration validators (node_id, ws_url, http_base, IPv4, NTP, custom CA)
-  assert(pdu_core::isValidNodeId("tcall-1"));
-  assert(pdu_core::isValidNodeId("node_12345678901234")); // 19 chars -> 32-byte SSID
-  assert(!pdu_core::isValidNodeId(""));
-  assert(!pdu_core::isValidNodeId("node_123456789012345")); // 20 chars -> overflows 32-byte SSID
-  assert(!pdu_core::isValidNodeId("bad id"));
-  assert(!pdu_core::isValidNodeId("bad\r\nid"));
-  assert(pdu_core::isValidWsUrl(""));
-  assert(pdu_core::isValidWsUrl("wss://sms.example.com/api/esp32/ws"));
-  assert(pdu_core::isValidWsUrl("ws://192.168.1.10:8000/ws"));
-  assert(!pdu_core::isValidWsUrl("https://sms.example.com"));
-  assert(!pdu_core::isValidWsUrl("wss://bad host/ws"));
-  assert(pdu_core::isValidHttpBase(""));
-  assert(pdu_core::isValidHttpBase("https://sms.example.com"));
-  assert(!pdu_core::isValidHttpBase("ftp://sms.example.com"));
-  assert(pdu_core::isValidIpv4(""));
-  assert(pdu_core::isValidIpv4("1.1.1.1"));
-  assert(pdu_core::isValidIpv4("192.168.4.1"));
-  assert(pdu_core::isValidIpv4("255.255.255.0"));
-  assert(!pdu_core::isValidIpv4("256.1.1.1"));
-  assert(!pdu_core::isValidIpv4("1.2.3"));
-  assert(!pdu_core::isValidIpv4("1.2.3.4.5"));
-  assert(!pdu_core::isValidIpv4("1.2.3.4 "));
-  assert(pdu_core::isValidNtpHost("pool.ntp.org"));
-  assert(!pdu_core::isValidNtpHost("pool ntp.org"));
-  assert(pdu_core::isValidNtpTz("EET-2EEST,M3.5.0/3,M10.5.0/4"));
-  assert(!pdu_core::isValidNtpTz("UTC0\nBAD"));
-  assert(pdu_core::isValidCustomCaPem(""));
-  assert(pdu_core::isValidCustomCaPem("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"));
-  assert(!pdu_core::isValidCustomCaPem("not a pem cert"));
-  assert(!pdu_core::isValidCustomCaPem(std::string(20000, 'A')));
+  // 7. M10 / L10 / R8: Configuration validators (node_id, ws_url, http_base, IPv4, NTP, custom CA)
+  CHECK(pdu_core::isValidNodeId("tcall-1"));
+  CHECK(pdu_core::isValidNodeId("node_12345678901234")); // 19 chars -> 32-byte SSID
+  CHECK(!pdu_core::isValidNodeId(""));
+  CHECK(!pdu_core::isValidNodeId("node_123456789012345")); // 20 chars -> overflows 32-byte SSID
+  CHECK(!pdu_core::isValidNodeId("bad id"));
+  CHECK(!pdu_core::isValidNodeId("bad\r\nid"));
+  CHECK(pdu_core::isValidWsUrl(""));
+  CHECK(pdu_core::isValidWsUrl("wss://sms.example.com/api/esp32/ws"));
+  CHECK(pdu_core::isValidWsUrl("ws://192.168.1.10:8000/ws"));
+  CHECK(!pdu_core::isValidWsUrl("https://sms.example.com"));
+  CHECK(!pdu_core::isValidWsUrl("wss://bad host/ws"));
+  CHECK(pdu_core::isValidHttpBase(""));
+  CHECK(pdu_core::isValidHttpBase("https://sms.example.com"));
+  CHECK(!pdu_core::isValidHttpBase("ftp://sms.example.com"));
+  CHECK(pdu_core::isValidIpv4(""));
+  CHECK(pdu_core::isValidIpv4("1.1.1.1"));
+  CHECK(pdu_core::isValidIpv4("192.168.4.1"));
+  CHECK(pdu_core::isValidIpv4("255.255.255.0"));
+  CHECK(!pdu_core::isValidIpv4("256.1.1.1"));
+  CHECK(!pdu_core::isValidIpv4("1.2.3"));
+  CHECK(!pdu_core::isValidIpv4("1.2.3.4.5"));
+  CHECK(!pdu_core::isValidIpv4("1.2.3.4 "));
+  CHECK(pdu_core::isValidNtpHost("pool.ntp.org"));
+  CHECK(!pdu_core::isValidNtpHost("pool ntp.org"));
+  CHECK(pdu_core::isValidNtpTz("EET-2EEST,M3.5.0/3,M10.5.0/4"));
+  CHECK(!pdu_core::isValidNtpTz("UTC0\nBAD"));
+  CHECK(pdu_core::isValidCustomCaPem(""));
+  CHECK(pdu_core::isValidCustomCaPem("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"));
+  CHECK(!pdu_core::isValidCustomCaPem("not a pem cert"));
+  // R8: Max custom CA PEM size capped at 8192 bytes to fit 20 KB NVS partition safely
+  {
+    std::string hdr = "-----BEGIN CERTIFICATE-----\n";
+    std::string ftr = "\n-----END CERTIFICATE-----";
+    std::string okCa = hdr + std::string(pdu_core::MAX_CUSTOM_CA_PEM_BYTES - hdr.size() - ftr.size(), 'A') + ftr;
+    std::string bigCa = hdr + std::string(pdu_core::MAX_CUSTOM_CA_PEM_BYTES - hdr.size() - ftr.size() + 1, 'A') + ftr;
+    CHECK(pdu_core::isValidCustomCaPem(okCa));
+    CHECK(!pdu_core::isValidCustomCaPem(bigCa));
+  }
 
-  // 8. I1 & M8: Outbound GSM-7 packing, multipart UDH+fill-bit round-trip, extension/surrogate boundary safety & 10-part cap
+  // 8. I1 / M8 / R11: Outbound GSM-7 packing, multipart UDH+fill-bit, strict UTF-8, recipient length cap
   {
     // Standard 3GPP TS 23.038 vector: "hellohello" -> E8329BFD4697D9EC37
     pdu_core::SubmitPduBatch b;
-    assert(pdu_core::buildSubmitPdus("+3069000000", "hellohello", 0x42, b));
-    assert(b.useGsm7);
-    assert(b.fullPdus.size() == 1);
-    assert(b.fullPdus[0].find("E8329BFD4697D9EC37") != std::string::npos);
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", "hellohello", 0x42, b));
+    CHECK(b.useGsm7);
+    CHECK(b.fullPdus.size() == 1);
+    CHECK(b.fullPdus[0].find("E8329BFD4697D9EC37") != std::string::npos);
 
-    // 160 ASCII fits in 1 GSM-7 part; 161 splits into 2 GSM-7 parts and round-trips through decodeGsm7Packed
+    // 7-char CR padding vector: "1234567" -> ends in 1A (0x0D << 1)
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", "1234567", 0x01, b));
+    CHECK(b.useGsm7 && b.fullPdus.size() == 1);
+    CHECK(b.fullPdus[0].substr(b.fullPdus[0].size() - 2) == "1A");
+
+    // 160 ASCII fits in 1 GSM-7 part; 161 splits into 2 GSM-7 parts and round-trips
     std::string msg160(160, 'A');
-    assert(pdu_core::buildSubmitPdus("+3069000000", msg160, 0x07, b));
-    assert(b.useGsm7 && b.fullPdus.size() == 1);
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", msg160, 0x07, b));
+    CHECK(b.useGsm7 && b.fullPdus.size() == 1);
 
     std::string msg161(161, 'B');
-    assert(pdu_core::buildSubmitPdus("+3069000000", msg161, 0x07, b));
-    assert(b.useGsm7 && b.fullPdus.size() == 2);
-    // Reconstruct both GSM-7 parts from their UDH+payload using decodeGsm7Packed (skip 7 septets for 6-byte UDH)
-    std::string reassembled;
-    for (const auto& full : b.fullPdus) {
-      size_t udhPos = full.find("0500030702");
-      assert(udhPos != std::string::npos);
-      uint8_t udl = pdu_core::hexByte(full, udhPos - 2);
-      pdu_core::decodeGsm7Packed(full, udhPos, static_cast<int>(udl), 7, false, reassembled);
-    }
-    assert(reassembled == msg161);
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", msg161, 0x07, b));
+    CHECK(b.useGsm7 && b.fullPdus.size() == 2);
+    CHECK(parseAndReassembleSubmitBatch(b, 0x07, true) == msg161);
 
-    // GSM-7 extension char '€' (2 septets: 0x1B 0x65) right on septet 153 boundary (>160 total so multipart)
-    // must NOT split 0x1B and 0x65 across parts (part 1 holds 152 septets, part 2 starts with '€')
+    // GSM-7 extension char '€' right on septet 153 boundary (>160 total so multipart)
     std::string msgEuro = std::string(152, 'A') + std::string("\xE2\x82\xAC") + std::string(15, 'Z');
-    assert(pdu_core::buildSubmitPdus("+3069000000", msgEuro, 0x11, b));
-    assert(b.useGsm7 && b.fullPdus.size() == 2);
-    std::string reassembledEuro;
-    for (const auto& full : b.fullPdus) {
-      size_t udhPos = full.find("0500031102");
-      assert(udhPos != std::string::npos);
-      uint8_t udl = pdu_core::hexByte(full, udhPos - 2);
-      pdu_core::decodeGsm7Packed(full, udhPos, static_cast<int>(udl), 7, false, reassembledEuro);
-    }
-    assert(reassembledEuro == msgEuro);
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", msgEuro, 0x11, b));
+    CHECK(b.useGsm7 && b.fullPdus.size() == 2);
+    CHECK(parseAndReassembleSubmitBatch(b, 0x11, true) == msgEuro);
 
-    // Greek GSM-7 uppercase capitals stay GSM-7; lowercase Greek falls back to UCS-2
+    // Greek GSM-7 uppercase capitals stay GSM-7
     std::string greekCaps = std::string("\xCE\x94\xCE\xA6\xCE\x93\xCE\x9B\xCE\xA9"); // ΔΦΓΛΩ
-    assert(pdu_core::buildSubmitPdus("+3069000000", greekCaps, 0x12, b));
-    assert(b.useGsm7 && b.fullPdus.size() == 1);
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", greekCaps, 0x12, b));
+    CHECK(b.useGsm7 && b.fullPdus.size() == 1);
 
-    // M8: Emoji surrogate pair on UCS-2 part boundary (66 UCS-2 units + emoji + 5 units = 73 > 70 -> 2 parts)
-    // must NOT split high/low surrogate across part 1 (66 units) and part 2 (starts with D83D DE00)
+    // M8: Emoji surrogate pair on UCS-2 part boundary (66 + 2 + 5 = 73 > 70 -> 2 parts)
     std::string msgEmoji;
-    for (int i = 0; i < 66; i++) msgEmoji += "\xCE\xB1"; // lowercase alpha -> forces UCS-2
-    msgEmoji += "\xF0\x9F\x98\x80";                      // 😀 (D83D DE00 = 2 UTF-16 units)
-    for (int i = 0; i < 5; i++) msgEmoji += "\xCE\xB2";  // 5 betas -> total 73 > 70
-    assert(pdu_core::buildSubmitPdus("+3069000000", msgEmoji, 0x22, b));
-    assert(!b.useGsm7 && b.fullPdus.size() == 2);
-    // Part 1 ends cleanly at 66 units (UDL = 6 + 132 = 138 = 0x8A), Part 2 contains D83DDE00 intact
-    assert(b.fullPdus[0].find("8A050003220201") != std::string::npos);
-    assert(b.fullPdus[1].find("D83DDE0003B2") != std::string::npos);
+    for (int i = 0; i < 66; i++) msgEmoji += "\xCE\xB1";
+    msgEmoji += "\xF0\x9F\x98\x80";
+    for (int i = 0; i < 5; i++) msgEmoji += "\xCE\xB2";
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", msgEmoji, 0x22, b));
+    CHECK(!b.useGsm7 && b.fullPdus.size() == 2);
+    CHECK(b.fullPdus[0].find("8A050003220201") != std::string::npos);
+    CHECK(b.fullPdus[1].find("D83DDE0003B2") != std::string::npos);
+    CHECK(parseAndReassembleSubmitBatch(b, 0x22, false) == msgEmoji);
 
     // M8: Length cap (> 10 parts rejected cleanly)
-    std::string huge(2000, 'A');
-    assert(!pdu_core::buildSubmitPdus("+3069000000", huge, 0x33, b));
-    assert(!b.error.empty());
+    CHECK(!pdu_core::buildSubmitPdus("+3069000000", std::string(2000, 'A'), 0x33, b));
+    CHECK(!b.error.empty());
+
+    // R11 (1): Invalid UTF-8 lone lead byte must NOT swallow the following ASCII character
+    std::string badUtf8 = std::string("x\xC3", 2) + "Ay"; // 78 C3 41 79
+    std::string badHex;
+    CHECK(pdu_core::utf8ToUcs2BeHex(badUtf8, badHex) == 4);
+    CHECK(badHex == "0078003F00410079"); // "x?Ay"
+    CHECK(pdu_core::buildSubmitPdus("+3069000000", badUtf8, 0x44, b));
+    CHECK(!b.useGsm7 && b.fullPdus.size() == 1);
+    CHECK(parseAndReassembleSubmitBatch(b, 0x44, false) == "x?Ay");
+
+    // Overlong 2-byte UTF-8 and lone continuation byte
+    std::string overlong = std::string("\xC0\xAF", 2) + "Z";
+    std::string overlongHex;
+    CHECK(pdu_core::utf8ToUcs2BeHex(overlong, overlongHex) == 3);
+    CHECK(overlongHex == "003F003F005A"); // "??Z"
+
+    // R11 (2): Recipient BCD max 20 digits (3GPP TS 23.040 TP-DA limit)
+    uint8_t digits = 0, toa = 0;
+    CHECK(!pdu_core::encodeRecipientBcd("+12345678901234567890", digits, toa).empty() && digits == 20);
+    CHECK(pdu_core::encodeRecipientBcd("+123456789012345678901", digits, toa).empty() && digits == 0);
+    CHECK(!pdu_core::buildSubmitPdus("+1234567890123456789012", "hi", 0x01, b));
+    CHECK(b.error == "Invalid recipient number");
+
+    // R11 (3) & R1: Phone log masking & FNV-1a PDU hash
+    CHECK(pdu_core::maskPhoneForLog("+306912345678") == "+***5678");
+    CHECK(pdu_core::maskPhoneForLog("6912345678") == "***5678");
+    CHECK(pdu_core::maskPhoneForLog("1314") == "1314");
+    CHECK(pdu_core::maskPhoneForLog("COSMOTE") == "COSMOTE");
+    CHECK(pdu_core::fnv1a32("ABC", 3) != pdu_core::fnv1a32("ABD", 3));
   }
 
   // 9. Malformed / truncated PDUs fail safely without UB or OOB reads
   {
     pdu_core::DecodedPdu d;
-    assert(!pdu_core::decodeDeliverPdu("", d));
-    assert(!pdu_core::decodeDeliverPdu("00040A", d));
-    assert(!pdu_core::decodeDeliverPdu("FF040A9103960000000000622141810150800AE8", d));
+    CHECK(!pdu_core::decodeDeliverPdu("", d));
+    CHECK(!pdu_core::decodeDeliverPdu("00040A", d));
+    CHECK(!pdu_core::decodeDeliverPdu("FF040A9103960000000000622141810150800AE8", d));
   }
 
-  std::cout << "All pdu_core host unit tests passed!\n";
+  // 10. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)
+  runPropertyTests();
+
+  std::cout << "All pdu_core host unit & property tests passed!\n";
   return 0;
 }

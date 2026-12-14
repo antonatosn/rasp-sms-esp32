@@ -696,7 +696,14 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
               <div id="wifi_aps" class="row wrap gap-4" hidden></div>
               <div class="form-grid cols-2">
                 <div class="field"><label for="cf_ssid">Wi-Fi SSID</label><input class="input" id="cf_ssid" placeholder="Network SSID"></div>
-                <div class="field"><label for="cf_pass">Wi-Fi password</label><input class="input" id="cf_pass" type="password" placeholder="Leave blank to keep existing"></div>
+                <div class="field">
+                  <label for="cf_pass">Wi-Fi password</label>
+                  <input class="input" id="cf_pass" type="password" placeholder="Leave blank to keep existing">
+                  <label class="row" style="gap:6px;align-items:center;margin-top:4px;cursor:pointer">
+                    <input type="checkbox" id="cf_clear_wifi_pass">
+                    <span class="sm">Clear Wi-Fi password (open network)</span>
+                  </label>
+                </div>
               </div>
               <div class="form-grid cols-3">
                 <div class="field"><label for="cf_static_ip">Static IP</label><input class="input mono" id="cf_static_ip" placeholder="Blank = DHCP"></div>
@@ -737,7 +744,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                     <input type="checkbox" id="cf_clear_ca">
                     <span class="sm">Clear saved custom CA on save</span>
                   </label>
-                  <span class="field-hint">Built-in bundle: ISRG Root X1/X2/YE, GTS Root R1, DigiCert Global Root G2. Stored as NVS blob (up to 16 KB).</span>
+                  <span class="field-hint">Built-in bundle: ISRG Root X1/X2/YE, GTS Root R1, DigiCert Global Root G2. Stored as NVS blob (up to 8 KB).</span>
                 </div>
               </div>
             </div>
@@ -770,7 +777,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 </div>
                 <div class="field">
                   <label for="cf_otapass">ArduinoOTA password <span class="xs subtle" id="cf_otapass_state">(disabled)</span></label>
-                  <input class="input" id="cf_otapass" type="password" placeholder="Required to enable :3232 (blank = keep)">
+                  <input class="input" id="cf_otapass" type="password" minlength="8" placeholder="Min 8 chars to enable :3232 (blank = keep)">
                 </div>
                 <div class="field" id="cf_clear_otapass_wrap" hidden>
                   <label for="cf_clear_otapass">Disable ArduinoOTA</label>
@@ -1198,11 +1205,15 @@ async function initFirstRunPassword() {
 
 async function loadLogs() {
   try {
-    const url = state.lastLogSeq > 0 ? ('/api/logs?since=' + state.lastLogSeq) : '/api/logs';
+    let url = '/api/logs';
+    if (state.lastLogSeq > 0) {
+      url += '?since=' + state.lastLogSeq + (state.bootId ? ('&boot_id=' + state.bootId) : '');
+    }
     const r = await fetch(url);
     if (r.status === 403) {
       state.logs = [];
       state.lastLogSeq = 0;
+      state.bootId = 0;
       setText('nav_log_count', '0');
       const tb = $('log_tbody');
       if (tb) {
@@ -1220,8 +1231,10 @@ async function loadLogs() {
     if (!r.ok) return;
     const d = await r.json();
     state.lastWsError = d.last_ws_error || state.lastWsError;
+    const bootChanged = Boolean(d.boot_id && state.bootId && d.boot_id !== state.bootId);
+    if (d.boot_id) state.bootId = d.boot_id;
     const raw = Array.isArray(d.entries) ? d.entries : parseReportFallback(d.report);
-    if (d.incremental && !d.reset && state.lastLogSeq > 0) {
+    if (d.incremental && !d.reset && !bootChanged && state.lastLogSeq > 0) {
       if (raw.length > 0) {
         const merged = raw.slice().reverse().concat(state.logs);
         const seen = new Set();
@@ -1488,11 +1501,19 @@ async function saveConfig() {
     toast('Web UI password must be at least 8 characters');
     return;
   }
+  const newOtaPass = $('cf_otapass').value.trim();
+  const clearOtaPass = Boolean($('cf_clear_otapass') && $('cf_clear_otapass').checked);
+  if (!clearOtaPass && newOtaPass.length > 0 && newOtaPass.length < 8) {
+    msg.textContent = 'Save failed: ArduinoOTA password must be at least 8 characters.';
+    toast('ArduinoOTA password must be at least 8 characters');
+    return;
+  }
   btn.disabled = true;
   msg.textContent = 'Saving to NVS...';
   const body = {
-    wifi_ssid: $('cf_ssid').value.trim(),
+    wifi_ssid: $('cf_ssid').value,
     wifi_pass: $('cf_pass').value,
+    clear_wifi_pass: Boolean($('cf_clear_wifi_pass') && $('cf_clear_wifi_pass').checked),
     static_ip: $('cf_static_ip').value.trim(),
     gateway: $('cf_gateway').value.trim(),
     subnet: $('cf_subnet').value.trim(),
@@ -1506,8 +1527,8 @@ async function saveConfig() {
     clear_custom_ca: Boolean($('cf_clear_ca') && $('cf_clear_ca').checked),
     clear_sim_pin: Boolean($('cf_clear_pin') && $('cf_clear_pin').checked),
     api_key: $('cf_key').value.trim(),
-    ota_pass: $('cf_otapass').value.trim(),
-    clear_ota_pass: Boolean($('cf_clear_otapass') && $('cf_clear_otapass').checked),
+    ota_pass: newOtaPass,
+    clear_ota_pass: clearOtaPass,
     web_pass: newWebPass,
     clear_web_pass: clearWebPass,
     rotate_ap_pass: Boolean($('cf_rotate_ap_pass') && $('cf_rotate_ap_pass').checked),
@@ -1535,6 +1556,7 @@ async function saveConfig() {
     $('cf_pin').value = '';
     if ($('cf_clear_pin')) $('cf_clear_pin').checked = false;
     $('cf_pass').value = '';
+    if ($('cf_clear_wifi_pass')) $('cf_clear_wifi_pass').checked = false;
     $('cf_key').value = '';
     $('cf_otapass').value = '';
     if ($('cf_clear_otapass')) $('cf_clear_otapass').checked = false;

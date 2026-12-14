@@ -44,6 +44,7 @@
 #include <esp_task_wdt.h>
 #include <esp_system.h>
 #include <bootloader_random.h>
+#include <nvs.h>
 #include <memory>
 #include <new>
 #include <lwip/sockets.h>
@@ -80,7 +81,7 @@
 #if __has_include("version.h")
   #include "version.h"
 #else
-  #define FIRMWARE_VERSION   "2.9.0-perf-gsm7"
+  #define FIRMWARE_VERSION   "2.9.1-polish"
 #endif
 
 // ============================================================================
@@ -308,6 +309,27 @@ struct ConfigChangeFlags {
   bool simPinChanged = false;
 };
 
+// R1: Per-slot SMS rejection state tied to PDU hash with hourly retry & diagnostics
+struct SlotReject {
+  uint32_t pduHash      = 0;
+  uint8_t  count        = 0;
+  uint32_t lastRejectMs = 0;
+  int      lastHttpCode = 0;
+  char     eventId[40]  = {0};
+};
+
+// R9: Cached compact cmd_result replies so retried duplicate cmd_ids get a response
+struct CachedCmdResult {
+  String cmdId;
+  String json;
+};
+
+// R11: Metadata from sendSmsPdu() for server cmd_result telemetry
+struct SmsSendMeta {
+  size_t plannedParts = 0;
+  bool   useGsm7      = false;
+};
+
 // ============================================================================
 // Modem & Watchdog Telemetry State
 // ============================================================================
@@ -392,10 +414,16 @@ static unsigned long    g_httpsCircuitOpenUntilMs= 0;
 static int              g_httpsConsecFailures    = 0;
 static uint32_t         g_undecodableSmsCount    = 0;
 
-// N1: Per-SIM-slot rejection counter so one rejected SMS never blocks subsequent messages
+// N1 & R1: Per-slot SMS rejection state (tied to PDU hash, hourly retry, cleared on config/WS reconnect)
 #define SMS_SLOT_TRACK_MAX  64
 #define SMS_REJECT_QUARANTINE_THRESH 3
-static uint8_t          g_smsRejectCounts[SMS_SLOT_TRACK_MAX] = {0};
+#define SMS_QUARANTINE_RETRY_MS 3600000UL
+static SlotReject       g_slotRejects[SMS_SLOT_TRACK_MAX];
+static String           g_lastSmsConfigError     = "";
+static int              g_lastSmsHttpCode        = 0;
+
+// P3 / Section 6: Random per-boot ID returned by /api/logs so hidden tabs reset cleanly across reboots
+static uint32_t         g_bootId                 = 1;
 
 // N3: RTC-persisted offline reboot backoff counter (survives ESP.restart())
 static const uint32_t   RTC_OFFLINE_MAGIC        = 0x0FF1A9E5u;
@@ -403,7 +431,7 @@ RTC_NOINIT_ATTR static uint32_t s_rtcOfflineMagic;
 RTC_NOINIT_ATTR static uint32_t s_rtcOfflineReboots;
 static unsigned long    g_lastWebUiRequestMs     = 0;
 
-// M4 & N14: Defer non-ACK/ping WS commands while an SMS batch is active + dedup recent cmd_ids
+// M4, N14 & R9: Defer non-ACK/ping WS commands while an SMS batch is active + dedup & reply cache
 static bool             g_deferCommands          = false;
 static String           g_deferredCmds[4];
 static String           g_deferredCmdIds[4];
@@ -411,6 +439,9 @@ static int              g_deferredCmdCount       = 0;
 #define RECENT_CMD_ID_RING 16
 static String           g_recentCmdIds[RECENT_CMD_ID_RING];
 static int              g_recentCmdHead          = 0;
+#define CACHED_CMD_RESULT_RING 8
+static CachedCmdResult  g_cachedCmdResults[CACHED_CMD_RESULT_RING];
+static uint8_t          g_cachedCmdResultPos     = 0;
 
 // M7: WebSocket fragmented-message reassembly state (capped at 8 KB)
 #define WS_MAX_MESSAGE_BYTES 8192U
@@ -431,10 +462,11 @@ static bool             g_newSmsUrcPending       = false;
 static bool             g_cpinChangedAlert       = false;
 static String           g_lastReportedCpin       = "";
 
-// N11: Rate-limiting for repeated SIM800 power/voltage URCs
-static unsigned long    g_lastPowerUrcReportMs   = 0;
-static uint32_t         g_suppressedPowerUrcs    = 0;
-static String           g_lastPowerUrcLine       = "";
+// N11 & R7: Per-kind rate-limiting for SIM800 power/voltage URCs (never suppresses POWER DOWN)
+static unsigned long    g_lastPowerUrcByKindMs[3]     = {0, 0, 0}; // 0=UNDER, 1=OVER, 2=OTHER
+static uint32_t         g_suppressedPowerUrcsByKind[3]= {0, 0, 0};
+static String           g_lastPowerUrcByKindLine[3];
+static String           g_lastPowerUrcLine            = "";
 
 // H3, N5, N17: SIM-not-READY watchdog, deterministic PWRKEY polarity, cellular backoff
 static unsigned long    g_simNotReadySinceMs     = 0;
@@ -474,13 +506,14 @@ static uint32_t         g_loopMaxMs              = 0;
 static uint32_t         g_lastLoopMs             = 0;
 
 // Forward declarations
-void initSim800Modem(bool allowAltPolarity = false);
+void initSim800Modem();
 void hardResetSim800(const String& reason);
 void pulseSim800Pwkey();
 void pulseSim800PwkeyPolarity(bool inverted);
 void refreshModemTelemetry(bool full = true);
 void pollSimSmsMessages();
-bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs = nullptr);
+bool sendSmsPdu(const String& recipient, const String& text, String& outError,
+                JsonArray* outTpmrs = nullptr, SmsSendMeta* outMeta = nullptr);
 void configureNtpTime(bool waitForSync = false);
 bool performHttpUrlOta(const String& binUrl, String& outError, const String& expectedSha256 = "");
 static bool isSystemTimeValid();
@@ -490,10 +523,18 @@ static void handleServerMessage(const String& payload);
 static void replayDeferredServerCommands();
 static void wsPollIncoming();
 
+static void clearSmsRejectState() {
+  for (int i = 0; i < SMS_SLOT_TRACK_MAX; i++) {
+    g_slotRejects[i] = SlotReject{};
+  }
+  g_lastSmsConfigError = "";
+  g_lastSmsHttpCode = 0;
+}
+
 static uint32_t countQuarantinedSms() {
   uint32_t n = 0;
   for (int i = 0; i < SMS_SLOT_TRACK_MAX; i++) {
-    if (g_smsRejectCounts[i] >= SMS_REJECT_QUARANTINE_THRESH) n++;
+    if (g_slotRejects[i].count >= SMS_REJECT_QUARANTINE_THRESH) n++;
   }
   return n;
 }
@@ -639,6 +680,8 @@ static String generateRandomApPass(bool enableBootloaderEntropy = false) {
 static void loadRuntimeConfig() {
   g_prefs.begin("tcall_cfg", true);
   bool hasStoredNodeId = g_prefs.isKey("node_id");
+  bool bootedBefore    = g_prefs.isKey("ap_pass"); // R3: present on every device that ever ran 2.8.0+
+  bool hasStoredNtp2   = g_prefs.isKey("ntp_2");
   g_cfg.wifiSsid       = g_prefs.getString("wifi_ssid", WIFI_SSID);
   g_cfg.wifiPass       = g_prefs.getString("wifi_pass", WIFI_PASSWORD);
   g_cfg.staticIp       = g_prefs.getString("static_ip", "");
@@ -676,9 +719,9 @@ static void loadRuntimeConfig() {
   g_prefs.end();
 
   if (g_cfg.wifiSsid == "YOUR_WIFI_SSID") g_cfg.wifiSsid = "";
-  // I6: On fresh unconfigured devices whose default node_id is the example "tcall-1",
-  // derive a unique MAC-based ID ("tcall-xxxxxx") so multiple fresh boards never collide.
-  if (!hasStoredNodeId && (g_cfg.nodeId.isEmpty() || g_cfg.nodeId == "tcall-1")) {
+  // I6 & R3: Derive a unique MAC-based ID ("tcall-xxxxxx") ONLY on fresh devices that have never booted
+  // 2.8.0+ before, and persist the active node_id to NVS so future OTAs can never silently rename a node.
+  if (!hasStoredNodeId && !bootedBefore && (g_cfg.nodeId.isEmpty() || g_cfg.nodeId == "tcall-1")) {
     uint64_t efuseMac = ESP.getEfuseMac();
     char macId[20];
     snprintf(macId, sizeof(macId), "tcall-%02x%02x%02x",
@@ -690,12 +733,17 @@ static void loadRuntimeConfig() {
   if (g_cfg.nodeId.isEmpty() || !pdu_core::isValidNodeId(std::string(g_cfg.nodeId.c_str(), g_cfg.nodeId.length()))) {
     g_cfg.nodeId = "tcall-1";
   }
+  if (!hasStoredNodeId) {
+    g_prefs.begin("tcall_cfg", false);
+    g_prefs.putString("node_id", g_cfg.nodeId);
+    g_prefs.end();
+  }
   if (g_cfg.boardRev != 13 && g_cfg.boardRev != 14) g_cfg.boardRev = 13;
-  // N5: Deterministic default PWRKEY polarity from board revision (both T-Call v1.3 & v1.4 use NPN inverter)
+  // N5: Deterministic PWRKEY polarity (both T-Call v1.3 & v1.4 use an NPN inverter on GPIO4)
   g_pwkeyInverted = true;
-  if (g_cfg.ntpServer1.isEmpty())         g_cfg.ntpServer1 = "pool.ntp.org";
-  if (g_cfg.ntpServer2.isEmpty())         g_cfg.ntpServer2 = "time.cloudflare.com";
-  if (g_cfg.ntpTz.isEmpty())              g_cfg.ntpTz = "UTC0";
+  if (g_cfg.ntpServer1.isEmpty())                    g_cfg.ntpServer1 = "pool.ntp.org";
+  if (!hasStoredNtp2 && g_cfg.ntpServer2.isEmpty())  g_cfg.ntpServer2 = "time.cloudflare.com";
+  if (g_cfg.ntpTz.isEmpty())                         g_cfg.ntpTz = "UTC0";
 
   if (g_cfg.apPass.length() < 8) {
     g_cfg.apPass = generateRandomApPass(true);
@@ -707,53 +755,86 @@ static void loadRuntimeConfig() {
   rebuildActiveCaBundle();
 }
 
-static bool saveRuntimeConfig() {
+static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr) {
+  // R8: Persist custom CA blob FIRST and check NVS free entries so a failed CA write
+  // never destroys an existing legacy ca_pem key or partially commits new config into NVS.
+  bool caOk = true;
+  g_prefs.begin("tcall_ca", false);
+  if (cfg.customCaPem.isEmpty()) {
+    g_prefs.remove("ca_blob");
+    g_prefs.remove("ca_pem");
+  } else {
+    size_t wantLen = cfg.customCaPem.length();
+    bool caChanged = (cfg.customCaPem != g_cfg.customCaPem) || (g_prefs.getBytesLength("ca_blob") != wantLen);
+    if (caChanged) {
+      nvs_stats_t nvsStats;
+      if (nvs_get_stats(NULL, &nvsStats) == ESP_OK) {
+        // Each NVS entry stores 32 bytes; reserve small headroom for metadata + GC safety.
+        size_t neededEntries = (wantLen + 31U) / 32U + 4U;
+        if (nvsStats.free_entries < neededEntries) {
+          caOk = false;
+          if (outErr) {
+            *outErr = String("Insufficient NVS flash space for custom CA (need ") +
+                      String((unsigned)neededEntries) + " entries, free " +
+                      String((unsigned)nvsStats.free_entries) + ")";
+          }
+          logEvent("CFG", "ERROR: NVS free_entries=%u < needed=%u for %u B CA blob",
+                   (unsigned)nvsStats.free_entries, (unsigned)neededEntries, (unsigned)wantLen);
+        }
+      }
+      if (caOk) {
+        size_t wrote = g_prefs.putBytes("ca_blob", cfg.customCaPem.c_str(), wantLen);
+        if (wrote != wantLen) {
+          caOk = false;
+          if (outErr) *outErr = "Failed to write custom CA blob to NVS flash";
+          logEvent("CFG", "ERROR: Failed to persist custom CA blob (%u/%u B) to NVS",
+                   (unsigned)wrote, (unsigned)wantLen);
+        } else {
+          // Drop legacy key ONLY after ca_blob is safely persisted
+          g_prefs.remove("ca_pem");
+        }
+      }
+    }
+  }
+  g_prefs.end();
+  if (!caOk) {
+    return false;
+  }
+
   g_prefs.begin("tcall_cfg", false);
-  g_prefs.putString("wifi_ssid", g_cfg.wifiSsid);
-  g_prefs.putString("wifi_pass", g_cfg.wifiPass);
-  g_prefs.putString("static_ip", g_cfg.staticIp);
-  g_prefs.putString("gateway",   g_cfg.gateway);
-  g_prefs.putString("subnet",    g_cfg.subnet);
-  g_prefs.putString("dns1",      g_cfg.dns1);
-  g_prefs.putString("dns2",      g_cfg.dns2);
-  g_prefs.putString("ws_url",    g_cfg.serverWsUrl);
-  g_prefs.putString("http_base", g_cfg.serverHttpBase);
-  g_prefs.putString("node_id",   g_cfg.nodeId);
-  g_prefs.putString("api_key",   g_cfg.apiKey);
-  g_prefs.putString("ota_pass",  g_cfg.otaPass);
-  g_prefs.putString("web_pass",  g_cfg.webPass);
-  g_prefs.putString("ap_pass",   g_cfg.apPass);
-  g_prefs.putString("sim_pin",   g_cfg.simPin);
-  g_prefs.putString("ntp_1",     g_cfg.ntpServer1);
-  g_prefs.putString("ntp_2",     g_cfg.ntpServer2);
-  g_prefs.putString("ntp_tz",    g_cfg.ntpTz);
-  g_prefs.putBool("tls_insec",   g_cfg.tlsInsecure);
-  g_prefs.putBool("ipv6_en",     g_cfg.enableIpv6);
-  g_prefs.putInt("board_rev",    g_cfg.boardRev);
+  g_prefs.putString("wifi_ssid", cfg.wifiSsid);
+  g_prefs.putString("wifi_pass", cfg.wifiPass);
+  g_prefs.putString("static_ip", cfg.staticIp);
+  g_prefs.putString("gateway",   cfg.gateway);
+  g_prefs.putString("subnet",    cfg.subnet);
+  g_prefs.putString("dns1",      cfg.dns1);
+  g_prefs.putString("dns2",      cfg.dns2);
+  g_prefs.putString("ws_url",    cfg.serverWsUrl);
+  g_prefs.putString("http_base", cfg.serverHttpBase);
+  g_prefs.putString("node_id",   cfg.nodeId);
+  g_prefs.putString("api_key",   cfg.apiKey);
+  g_prefs.putString("ota_pass",  cfg.otaPass);
+  g_prefs.putString("web_pass",  cfg.webPass);
+  g_prefs.putString("ap_pass",   cfg.apPass);
+  g_prefs.putString("sim_pin",   cfg.simPin);
+  g_prefs.putString("ntp_1",     cfg.ntpServer1);
+  g_prefs.putString("ntp_2",     cfg.ntpServer2);
+  g_prefs.putString("ntp_tz",    cfg.ntpTz);
+  g_prefs.putBool("tls_insec",   cfg.tlsInsecure);
+  g_prefs.putBool("ipv6_en",     cfg.enableIpv6);
+  g_prefs.putInt("board_rev",    cfg.boardRev);
   if (g_cachedHostSuffix.length() == 4) {
     g_prefs.putString("host_sfx", g_cachedHostSuffix);
   }
   g_prefs.end();
 
-  // L10: Persist custom CA as an NVS blob (handles multi-cert chains >3999 B) and check write result
-  bool caOk = true;
-  g_prefs.begin("tcall_ca", false);
-  g_prefs.remove("ca_pem");
-  if (g_cfg.customCaPem.isEmpty()) {
-    g_prefs.remove("ca_blob");
-  } else {
-    size_t wantLen = g_cfg.customCaPem.length();
-    size_t wrote = g_prefs.putBytes("ca_blob", g_cfg.customCaPem.c_str(), wantLen);
-    if (wrote != wantLen) {
-      caOk = false;
-      logEvent("CFG", "ERROR: Failed to persist custom CA blob (%u/%u B) to NVS",
-               (unsigned)wrote, (unsigned)wantLen);
-    }
-  }
-  g_prefs.end();
-
+  g_cfg = cfg;
   rebuildActiveCaBundle();
-  return caOk;
+  return true;
+}
+
+static bool saveRuntimeConfig() {
+  return saveRuntimeConfig(g_cfg, nullptr);
 }
 
 static void applyCustomDnsServers() {
@@ -1839,8 +1920,7 @@ void hardResetSim800(const String& reason) {
   delayFeedWdt(150);
 
   initPMU();
-  // N5: Modem was just power-cycled for 3.0s (guaranteed OFF), so alternate PWRKEY polarity fallback is safe here
-  initSim800Modem(true);
+  initSim800Modem();
 }
 
 // H3: Read SIM PIN1 attempts remaining via AT+SPIC (verified "+SPIC: 3,3,10,10" on SIM800L)
@@ -1901,7 +1981,7 @@ static void applySimSmsSettings() {
   }
 }
 
-void initSim800Modem(bool allowAltPolarity) {
+void initSim800Modem() {
   Serial.println("[SIM800] Powering up modem on T-Call Relay...");
   g_simSmsConfigured = false;
   pinMode(MODEM_PWKEY, OUTPUT);
@@ -1921,7 +2001,9 @@ void initSim800Modem(bool allowAltPolarity) {
     logEvent("SIM800", "Modem already awake on UART (skipped PWRKEY toggle)");
   }
 
-  // Step 1: Hardware reset + primary PWRKEY pulse + 5s AT settle wait
+  // Step 1 (N5): Hardware reset + deterministic inverted NPN PWRKEY pulse + AT settle wait.
+  // Both T-Call v1.3 & v1.4 drive PWRKEY via an NPN transistor (idle LOW -> HIGH 1.2s -> LOW),
+  // so we never flip polarity on slow boots.
   if (!synced) {
     digitalWrite(MODEM_RST, LOW);
     delayFeedWdt(260);
@@ -1929,26 +2011,10 @@ void initSim800Modem(bool allowAltPolarity) {
     delayFeedWdt(300);
     pulseSim800PwkeyPolarity(g_pwkeyInverted);
     delayFeedWdt(2500);
-    synced = probeModemAt(8, 600, 250);
+    synced = probeModemAt(10, 600, 250);
   }
 
-  // Step 2 (N5): Only try alternate PWRKEY polarity immediately after a full 3s power cut
-  // (when the modem is guaranteed OFF), never during live wakeups where double-pulsing flips polarity.
-  if (!synced && allowAltPolarity) {
-    logEvent("SIM800", "Primary PWRKEY polarity silent after power-cut -> trying alternate polarity");
-    pulseSim800PwkeyPolarity(!g_pwkeyInverted);
-    delayFeedWdt(2500);
-    if (probeModemAt(8, 600, 250)) {
-      g_pwkeyInverted = !g_pwkeyInverted;
-      synced = true;
-      logEvent("SIM800", "Modem woke on alternate PWRKEY polarity (inverted=%d)", g_pwkeyInverted ? 1 : 0);
-    } else {
-      // Restore expected idle level for primary polarity so GPIO4 never sits active
-      digitalWrite(MODEM_PWKEY, g_pwkeyInverted ? LOW : HIGH);
-    }
-  }
-
-  // Step 3: Autobaud / non-115200 recovery fallback (persists AT+IPR=115200 & AT&W only when needed)
+  // Step 2: Autobaud / non-115200 recovery fallback (persists AT+IPR=115200 & AT&W only when needed)
   if (!synced) {
     synced = tryAutobaudRecovery();
   }
@@ -1961,11 +2027,26 @@ void initSim800Modem(bool allowAltPolarity) {
     return;
   }
 
-  // N4: Configure runtime profile without wearing modem NVRAM (AT&W is issued only on autobaud recovery)
+  // N4: Configure runtime profile without wearing modem NVRAM
   sendAT("ATE0", 1000);            // Disable command echo
   sendAT("AT+CMEE=2", 1000);       // Verbose error reporting
   sendAT("AT+CLTS=1", 1000);       // Enable NITZ cellular network time sync
   sendAT("AT+CSCLK=0", 1000);      // Keep SIM800 awake (prevent IP5306 light-load shutoff)
+
+  // R10: Modems left in factory autobaud (+IPR: 0) never emit unsolicited 'RDY' on silent restart.
+  // Check once and persist fixed 115200 baud only when +IPR reports 0.
+  String iprResp = sendAT("AT+IPR?", 1000);
+  int iprPos = iprResp.indexOf("+IPR:");
+  if (iprPos >= 0) {
+    int lineEnd = iprResp.indexOf('\n', iprPos);
+    String iprVal = (lineEnd > iprPos) ? iprResp.substring(iprPos + 5, lineEnd) : iprResp.substring(iprPos + 5);
+    iprVal.trim();
+    if (iprVal == "0") {
+      sendAT("AT+IPR=115200", 1000);
+      sendAT("AT&W", 1500);
+      logEvent("SIM800", "Saved fixed 115200 baud (was autobaud) so restarts report RDY");
+    }
+  }
 
   // Check SIM PIN state (retry briefly if SIM is still warming up)
   String cpin;
@@ -2246,7 +2327,7 @@ static void runModemWatchdogSupervisor() {
     pulseSim800PwkeyPolarity(g_pwkeyInverted);
     delayFeedWdt(2500);
     if (probeModemAt(6, 600, 250)) {
-      initSim800Modem(false);
+      initSim800Modem();
       g_atFailStreak = 0;
     }
     return;
@@ -2290,7 +2371,7 @@ static void runModemWatchdogSupervisor() {
                  (unsigned long)waitedMin, (unsigned long)(g_cellResetBackoffMs / 60000UL));
         sendAT("AT+CFUN=1,1", 5000);
         delayFeedWdt(4000);
-        initSim800Modem(false);
+        initSim800Modem();
       } else {
         hardResetSim800("Cellular Unregistered >" + String(waitedMin) + "m (CREG=" + g_state.cregRaw + ")");
       }
@@ -2304,7 +2385,8 @@ static void runModemWatchdogSupervisor() {
 // I1 & M8: Outbound SMS uses GSM-7 (160/153 septets, DCS 00) whenever possible,
 // falling back safely to UCS-2 (70/67 units, DCS 08) without splitting surrogate pairs,
 // capped at 10 parts with partial TPMRs preserved on mid-batch failure.
-bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs) {
+bool sendSmsPdu(const String& recipient, const String& text, String& outError,
+                JsonArray* outTpmrs, SmsSendMeta* outMeta) {
   uint8_t refNum = g_multipartRef++;
   pdu_core::SubmitPduBatch batch;
   if (!pdu_core::buildSubmitPdus(std::string(recipient.c_str(), recipient.length()),
@@ -2315,9 +2397,14 @@ bool sendSmsPdu(const String& recipient, const String& text, String& outError, J
   }
 
   const size_t totalParts = batch.fullPdus.size();
+  if (outMeta) {
+    outMeta->plannedParts = totalParts;
+    outMeta->useGsm7      = batch.useGsm7;
+  }
+  std::string maskedRecipient = pdu_core::maskPhoneForLog(std::string(recipient.c_str(), recipient.length()));
   logEvent("SMS", "Sending %u-part %s SMS to %s (ref=%u)",
            (unsigned)totalParts, batch.useGsm7 ? "GSM-7" : "UCS-2",
-           recipient.c_str(), (unsigned)refNum);
+           maskedRecipient.c_str(), (unsigned)refNum);
 
   // Ensure PDU mode is active before transmitting
   sendAT("AT+CMGF=0", 1000);
@@ -2828,23 +2915,26 @@ static bool wsSendFrame(uint8_t finOpcode, const String& payload) {
   }
   hlen += 4;
 
-  // P5: Assemble header + masked payload into a single contiguous buffer so TLS sends
-  // one record instead of fragmenting each chunk into separate TLS records.
-  size_t total = hlen + len;
-  std::unique_ptr<uint8_t[]> frameBuf(new (std::nothrow) uint8_t[total]);
-  if (!frameBuf) {
-    logEvent("WSS", "Out of heap allocating %u B WS frame", (unsigned)total);
-    return false;
-  }
-  memcpy(frameBuf.get(), header, hlen);
-  for (size_t i = 0; i < len; i++) {
-    frameBuf[hlen + i] = ((uint8_t)payload[i]) ^ mask[i & 3];
-  }
-  feedWatchdog();
-  if (g_wsStream->write(frameBuf.get(), total) != total) {
-    wsStopClient();
-    return false;
-  }
+  // P5 & R4: Stream header + masked payload through a fixed 4 KB static buffer (0 heap allocs;
+  // matches NetworkClientSecure's internal 4096-byte TLS record split, so wire framing is identical).
+  static uint8_t s_wsTx[4096];
+  size_t fill = hlen;
+  size_t off = 0;
+  memcpy(s_wsTx, header, hlen);
+  do {
+    size_t n = min(sizeof(s_wsTx) - fill, len - off);
+    for (size_t i = 0; i < n; i++) {
+      s_wsTx[fill + i] = ((uint8_t)payload[off + i]) ^ mask[(off + i) & 3];
+    }
+    fill += n;
+    off += n;
+    feedWatchdog();
+    if (g_wsStream->write(s_wsTx, fill) != fill) {
+      wsStopClient();
+      return false;
+    }
+    fill = 0;
+  } while (off < len);
   return true;
 }
 
@@ -2912,6 +3002,9 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
   }
   if (code > 0) {
     g_lastServerContactMs = millis();
+    if (code >= 200 && code < 300) {
+      s_rtcOfflineReboots = 0;
+    }
   } else if (code < 0) {
     logEvent("HTTP", "POST %s failed: %s (%d)", fullUrl.c_str(), http.errorToString(code).c_str(), code);
   }
@@ -3289,7 +3382,28 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   }
   doc["has_sim_pin"]        = (g_cfg.simPin.length() > 0);
   doc["undecodable_sms_count"] = g_undecodableSmsCount;
-  doc["sms_quarantined_count"] = countQuarantinedSms();
+  uint32_t qCount           = countQuarantinedSms();
+  doc["sms_quarantined_count"] = qCount;
+  if (g_lastSmsConfigError.length() > 0) {
+    doc["sms_config_error"] = g_lastSmsConfigError;
+  }
+  if (qCount > 0) {
+    JsonArray qArr = doc["sms_quarantined_slots"].to<JsonArray>();
+    for (int i = 0; i < SMS_SLOT_TRACK_MAX; i++) {
+      if (g_slotRejects[i].count >= SMS_REJECT_QUARANTINE_THRESH) {
+        JsonObject qo = qArr.add<JsonObject>();
+        qo["index"]     = i;
+        qo["count"]     = g_slotRejects[i].count;
+        qo["http_code"] = g_slotRejects[i].lastHttpCode;
+        if (g_slotRejects[i].eventId[0] != '\0') {
+          qo["event_id"] = g_slotRejects[i].eventId;
+        }
+      }
+    }
+  }
+  if (g_lastPowerUrcLine.length() > 0) {
+    doc["last_power_urc"]   = g_lastPowerUrcLine;
+  }
   doc["pwkey_inverted"]     = g_pwkeyInverted;
 }
 
@@ -3355,14 +3469,42 @@ static void serviceLocateBlink(unsigned long now) {
   }
 }
 
-static void sendCmdAckToServer(JsonDocument& ack) {
-  String out;
-  serializeJson(ack, out);
+static void sendRawCmdAckToServer(const String& out) {
   if (g_wsConnected) {
     wsSendText(out);
   } else if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
     httpPostJson(buildHttpEndpoint("/api/esp32/events"), out);
   }
+}
+
+static void cacheCmdResultForDedup(const JsonDocument& ack, const String& serialized) {
+  const char* ackType = ack["type"] | "";
+  String cmdId = ack["cmd_id"] | "";
+  if (cmdId.isEmpty() || strcmp(ackType, "cmd_result") != 0) return;
+
+  String cachedJson;
+  if (serialized.length() <= 1024 && serialized.endsWith("}")) {
+    cachedJson = serialized.substring(0, serialized.length() - 1) + ",\"duplicate\":true}";
+  } else {
+    JsonDocument compact;
+    compact["type"]      = "cmd_result";
+    compact["cmd_id"]    = cmdId;
+    compact["ok"]        = ack["ok"] | true;
+    compact["duplicate"] = true;
+    if (ack["error"].is<const char*>()) {
+      compact["error"] = ack["error"].as<const char*>();
+    }
+    serializeJson(compact, cachedJson);
+  }
+  g_cachedCmdResults[g_cachedCmdResultPos % CACHED_CMD_RESULT_RING] = {cmdId, cachedJson};
+  g_cachedCmdResultPos = (uint8_t)((g_cachedCmdResultPos + 1U) % CACHED_CMD_RESULT_RING);
+}
+
+static void sendCmdAckToServer(JsonDocument& ack) {
+  String out;
+  serializeJson(ack, out);
+  cacheCmdResultForDedup(ack, out);
+  sendRawCmdAckToServer(out);
 }
 
 static void sendHeartbeatTelemetry(bool fullModem) {
@@ -3396,10 +3538,11 @@ static String smsEventId(int simIndex, const String& pduHex, const String& fallb
   return String("sms-") + out;
 }
 
-// N1: Return three distinct outcomes (DELIVERED, REJECTED, UNREACHABLE) so a single
-// server-rejected SMS never trips the HTTPS circuit breaker or stalls subsequent SMS.
+// N1 & R1: Return three distinct outcomes (DELIVERED, REJECTED, UNREACHABLE).
+// Auth/routing/config HTTP errors (401/403/404/405/407/426) do NOT quarantine individual SMS slots.
 static pdu_core::SmsDeliveryResult sendAckedSmsEvent(const String& eventId, const String& json) {
   bool wsRejected = false;
+  g_lastSmsHttpCode = 0;
   if (g_wsConnected) {
     g_pendingSmsAckId = eventId;
     g_pendingSmsAcked = false;
@@ -3417,6 +3560,7 @@ static pdu_core::SmsDeliveryResult sendAckedSmsEvent(const String& eventId, cons
       if (acked && ackOk) {
         g_httpsConsecFailures = 0;
         g_httpsCircuitOpenUntilMs = 0;
+        g_lastSmsConfigError = "";
         return pdu_core::SMS_DELIVERED;
       }
       if (acked && !ackOk) {
@@ -3438,15 +3582,24 @@ static pdu_core::SmsDeliveryResult sendAckedSmsEvent(const String& eventId, cons
   }
   if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
     int code = httpPostJson(buildHttpEndpoint("/api/esp32/events"), json);
+    g_lastSmsHttpCode = code;
     if (code >= 200 && code < 300) {
       g_httpsConsecFailures = 0;
       g_httpsCircuitOpenUntilMs = 0;
+      g_lastSmsConfigError = "";
       return pdu_core::SMS_DELIVERED;
     }
-    // 4xx (excluding 408 timeout / 429 rate-limit) means server is reachable but rejected this payload
-    if (code >= 400 && code < 500 && code != 408 && code != 429) {
+    // R1: Auth/routing/config errors reflect device setup, not a malformed SMS — do not quarantine
+    const bool configError = (code == 401 || code == 403 || code == 404 ||
+                              code == 405 || code == 407 || code == 426);
+    if (configError) {
+      g_lastSmsConfigError = String("HTTP ") + String(code);
+      logEvent("HTTP", "Server config/auth error HTTP %d for %s (not quarantining SMS)",
+               code, eventId.c_str());
+    } else if (code >= 400 && code < 500 && code != 408 && code != 429) {
       g_httpsConsecFailures = 0;
       g_httpsCircuitOpenUntilMs = 0;
+      g_lastSmsConfigError = "";
       return pdu_core::SMS_REJECTED;
     }
     g_httpsConsecFailures++;
@@ -3460,8 +3613,10 @@ static pdu_core::SmsDeliveryResult sendAckedSmsEvent(const String& eventId, cons
 
 static pdu_core::SmsDeliveryResult reportInboundSmsToServer(int msgIndex, const String& sender, const String& text,
                                                             const String& pduHex, const String& udhHex,
-                                                            const String& smsc, const String& sentAt) {
+                                                            const String& smsc, const String& sentAt,
+                                                            String* outEventId = nullptr) {
   String eventId = smsEventId(msgIndex, pduHex, sender + "|" + text);
+  if (outEventId) *outEventId = eventId;
   JsonDocument doc;
   doc["type"]      = "sms_received";
   doc["event_id"]  = eventId;
@@ -3481,8 +3636,11 @@ static pdu_core::SmsDeliveryResult reportInboundSmsToServer(int msgIndex, const 
 }
 
 // L6: Report undecodable SIM PDU to server so it can be archived and cleared from SIM storage
-static pdu_core::SmsDeliveryResult reportUndecodableSmsToServer(int msgIndex, const String& rawPdu, const String& reason) {
+static pdu_core::SmsDeliveryResult reportUndecodableSmsToServer(int msgIndex, const String& rawPdu,
+                                                                const String& reason,
+                                                                String* outEventId = nullptr) {
   String eventId = smsEventId(msgIndex, rawPdu, "undecodable:" + String(msgIndex));
+  if (outEventId) *outEventId = eventId;
   JsonDocument doc;
   doc["type"]      = "sms_undecodable";
   doc["event_id"]  = eventId;
@@ -3575,16 +3733,25 @@ static bool applyConfigJson(const JsonDocument& doc, RuntimeConfig& next,
   }
 
   if (doc["wifi_ssid"].is<const char*>()) {
+    // Preserve leading/trailing spaces (valid in 802.11 SSIDs); reject control chars and >32 bytes
     String v = doc["wifi_ssid"].as<String>();
-    v.trim();
     if (v.length() > 32) {
       err = "wifi_ssid must be at most 32 bytes";
       return false;
     }
+    for (size_t i = 0; i < v.length(); i++) {
+      uint8_t ch = (uint8_t)v[i];
+      if (ch < 0x20 || ch == 0x7F) {
+        err = "wifi_ssid cannot contain control characters";
+        return false;
+      }
+    }
     if (v != next.wifiSsid) { next.wifiSsid = v; flags.wifiChanged = true; }
   }
 
-  if (doc["wifi_pass"].is<const char*>()) {
+  if (doc["clear_wifi_pass"].is<bool>() && doc["clear_wifi_pass"].as<bool>()) {
+    if (next.wifiPass.length() > 0) { next.wifiPass = ""; flags.wifiChanged = true; }
+  } else if (doc["wifi_pass"].is<const char*>()) {
     String v = doc["wifi_pass"].as<String>();
     if (v.length() > 64) {
       err = "wifi_pass must be at most 64 chars";
@@ -3672,7 +3839,7 @@ static bool applyConfigJson(const JsonDocument& doc, RuntimeConfig& next,
     if (v != next.tlsInsecure) { next.tlsInsecure = v; flags.wsChanged = true; }
   }
 
-  // N13 & L10: Explicit clear_custom_ca flag; empty custom_ca is ignored unless clear_custom_ca is set
+  // N13, L10 & R8: Explicit clear_custom_ca flag; empty custom_ca is ignored unless clear_custom_ca is set
   const bool clearCa = (doc["clear_custom_ca"].is<bool>() && doc["clear_custom_ca"].as<bool>());
   if (clearCa) {
     if (next.customCaPem.length() > 0) { next.customCaPem = ""; flags.wsChanged = true; }
@@ -3681,7 +3848,7 @@ static bool applyConfigJson(const JsonDocument& doc, RuntimeConfig& next,
     v.trim();
     if (v.length() > 0) {
       if (!pdu_core::isValidCustomCaPem(std::string(v.c_str(), v.length()))) {
-        err = "custom_ca must be valid PEM containing BEGIN/END CERTIFICATE (<= 16384 bytes)";
+        err = "custom_ca must be valid PEM containing BEGIN/END CERTIFICATE (<= 8192 bytes)";
         return false;
       }
       if (v != next.customCaPem) { next.customCaPem = v; flags.wsChanged = true; }
@@ -3703,11 +3870,13 @@ static bool applyConfigJson(const JsonDocument& doc, RuntimeConfig& next,
   } else if (doc["ota_pass"].is<const char*>()) {
     String v = doc["ota_pass"].as<String>();
     v.trim();
-    if (v.length() > 64) {
-      err = "ota_pass too long";
-      return false;
+    if (v.length() > 0) {
+      if (v.length() < 8 || v.length() > 64) {
+        err = "ota_pass must be 8-64 characters";
+        return false;
+      }
+      if (v != next.otaPass) { next.otaPass = v; flags.otaChanged = true; }
     }
-    if (v.length() > 0 && v != next.otaPass) { next.otaPass = v; flags.otaChanged = true; }
   }
 
   const bool clearWebPass = (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>());
@@ -3764,10 +3933,25 @@ static void handleServerMessage(const String& payload) {
   String type = doc["type"] | "";
   String cmdId = doc["cmd_id"] | "";
 
-  // N14: Deduplicate retried server commands that already executed recently
+  // N14 & R9: Deduplicate retried server commands AND answer with the cached result
+  // (or a duplicate acknowledgement) so server retries do not hang waiting for a reply.
   if (cmdId.length() > 0 && type != "ack" && type != "ping" && isRecentCmdId(cmdId)) {
-    logEvent("WSS", "Ignoring duplicate server command '%s' (cmd_id=%s already executed)",
+    logEvent("WSS", "Duplicate server command '%s' (cmd_id=%s) -> replaying cached result",
              type.c_str(), cmdId.c_str());
+    for (int i = 0; i < CACHED_CMD_RESULT_RING; i++) {
+      if (g_cachedCmdResults[i].cmdId == cmdId && g_cachedCmdResults[i].json.length() > 0) {
+        sendRawCmdAckToServer(g_cachedCmdResults[i].json);
+        return;
+      }
+    }
+    JsonDocument dupAck;
+    dupAck["type"]      = "cmd_result";
+    dupAck["cmd_id"]    = cmdId;
+    dupAck["ok"]        = true;
+    dupAck["duplicate"] = true;
+    String dupOut;
+    serializeJson(dupAck, dupOut);
+    sendRawCmdAckToServer(dupOut);
     return;
   }
 
@@ -3839,13 +4023,21 @@ static void handleServerMessage(const String& payload) {
     ack["cmd_id"]  = cmdId;
     ack["udh_ref"] = usedRef;
     JsonArray tpmrs = ack["tpmrs"].to<JsonArray>();
-    bool ok = sendSmsPdu(recipient, text, err, &tpmrs);
+    SmsSendMeta meta;
+    bool ok = sendSmsPdu(recipient, text, err, &tpmrs, &meta);
+    std::string maskedRecipient = pdu_core::maskPhoneForLog(std::string(recipient.c_str(), recipient.length()));
     if (ok) {
-      logEvent("SMS", "Outbound SMS to %s sent OK", recipient.c_str());
+      logEvent("SMS", "Outbound SMS to %s sent OK (%u %s part%s)",
+               maskedRecipient.c_str(), (unsigned)meta.plannedParts,
+               meta.useGsm7 ? "GSM-7" : "UCS-2", meta.plannedParts == 1 ? "" : "s");
     } else {
-      logEvent("SMS", "Outbound SMS to %s failed: %s", recipient.c_str(), err.c_str());
+      logEvent("SMS", "Outbound SMS to %s failed: %s", maskedRecipient.c_str(), err.c_str());
     }
     ack["ok"] = ok;
+    if (meta.plannedParts > 0) {
+      ack["parts"]    = (uint32_t)meta.plannedParts;
+      ack["encoding"] = meta.useGsm7 ? "gsm7" : "ucs2";
+    }
     if (!ok) ack["error"] = err;
     sendCmdAckToServer(ack);
     return;
@@ -3899,7 +4091,7 @@ static void handleServerMessage(const String& payload) {
     int deliveredDeleted = max(0, beforeUsed - afterPollUsed);
 
     if (afterPollUsed == 0) {
-      memset(g_smsRejectCounts, 0, sizeof(g_smsRejectCounts));
+      clearSmsRejectState();
       ackOut["ok"]                  = true;
       ackOut["deleted"]             = deliveredDeleted;
       ackOut["undelivered_deleted"] = 0;
@@ -3910,7 +4102,8 @@ static void handleServerMessage(const String& payload) {
       return;
     }
 
-    // N2: Snapshot exact remaining (index, PDU) pairs; never call AT+CMGD=1,4 so newly arrived SMS survive
+    // N2 & R4: Snapshot exact remaining (index, PDU, hash) once (do not duplicate PDUs in a second array);
+    // never call AT+CMGD=1,4 so newly arrived SMS survive.
     constexpr int kMaxFlushSnap = 32;
     int snapIndices[kMaxFlushSnap];
     int snapCount = 0;
@@ -3918,7 +4111,6 @@ static void handleServerMessage(const String& payload) {
 
     String cmgl = sendAT("AT+CMGL=4", 5000);
     JsonArray remList = ackOut["remaining"].to<JsonArray>();
-    JsonArray remPdus = ackOut["remaining_pdus"].to<JsonArray>();
     int pPos = 0;
     while (true) {
       int hdr = cmgl.indexOf("+CMGL:", pPos);
@@ -3940,10 +4132,13 @@ static void handleServerMessage(const String& payload) {
       if (idx >= 0 && pduLine.length() > 0) {
         if (snapCount < kMaxFlushSnap) {
           snapIndices[snapCount++] = idx;
+          uint32_t h = pdu_core::fnv1a32(pduLine.c_str(), pduLine.length());
+          char hBuf[9];
+          snprintf(hBuf, sizeof(hBuf), "%08lx", (unsigned long)h);
           JsonObject o = remList.add<JsonObject>();
-          o["index"] = idx;
-          o["pdu"]   = pduLine;
-          remPdus.add(pduLine);
+          o["index"]    = idx;
+          o["pdu"]      = pduLine;
+          o["pdu_hash"] = hBuf;
         } else {
           hasOverflow = true;
         }
@@ -3983,7 +4178,7 @@ static void handleServerMessage(const String& payload) {
       String delResp = sendAT(String("AT+CMGD=") + String(idx), 5000);
       if (delResp.indexOf("OK") >= 0) {
         undeliveredDeleted++;
-        if (idx >= 0 && idx < SMS_SLOT_TRACK_MAX) g_smsRejectCounts[idx] = 0;
+        if (idx >= 0 && idx < SMS_SLOT_TRACK_MAX) g_slotRejects[idx] = SlotReject{};
       } else {
         allDelOk = false;
       }
@@ -4098,8 +4293,20 @@ static void handleServerMessage(const String& payload) {
       sendCmdAckToServer(ack);
       return;
     }
-    g_cfg = next;
-    bool nvsOk = saveRuntimeConfig();
+    // R8: Persist to NVS BEFORE committing to live g_cfg so a failed NVS/CA write changes nothing
+    String saveErr;
+    bool nvsOk = saveRuntimeConfig(next, &saveErr);
+    if (!nvsOk) {
+      JsonDocument ack;
+      ack["type"]   = "cmd_result";
+      ack["cmd_id"] = cmdId;
+      ack["ok"]     = false;
+      ack["error"]  = saveErr.length() ? saveErr : "Failed to persist configuration to NVS flash";
+      sendCmdAckToServer(ack);
+      return;
+    }
+    // R1: Config changes (e.g. rotated API key or URL) clear any SMS rejection quarantine immediately
+    clearSmsRejectState();
     if (flags.apPassRotated) {
       logEvent("SEC", "Rescue SoftAP passphrase rotated via Server WS");
     }
@@ -4115,16 +4322,15 @@ static void handleServerMessage(const String& payload) {
     if (flags.ntpChanged) {
       configureNtpTime();
     }
-    logEvent("CFG", "Remote config saved via Server WS (wifi=%s, dns1=%s, ntp1=%s, tz=%s, nvs_ok=%d)",
+    logEvent("CFG", "Remote config saved via Server WS (wifi=%s, dns1=%s, ntp1=%s, tz=%s)",
              g_cfg.wifiSsid.c_str(), g_cfg.dns1.c_str(), g_cfg.ntpServer1.c_str(),
-             g_cfg.ntpTz.c_str(), nvsOk ? 1 : 0);
+             g_cfg.ntpTz.c_str());
 
     JsonDocument ack;
     populateStatusJson(ack, "cmd_result");
     ack["cmd_id"]  = cmdId;
-    ack["ok"]      = nvsOk;
-    if (!nvsOk) ack["error"] = "Failed to persist custom CA blob to NVS";
-    ack["message"] = nvsOk ? "Configuration saved to ESP32 NVS and applied!" : "Config applied in RAM but NVS CA write failed";
+    ack["ok"]      = true;
+    ack["message"] = "Configuration saved to ESP32 NVS and applied!";
     sendCmdAckToServer(ack);
 
     if (flags.wifiChanged && g_cfg.wifiSsid.length() > 0) {
@@ -4488,34 +4694,44 @@ void pollSimSmsMessages() {
     pduLine.trim();
     pos = pduEnd + 1;
 
-    // N1: Skip slots quarantined after >=3 server rejections so they do not stall healthy SMS
-    if (msgIndex >= 0 && msgIndex < SMS_SLOT_TRACK_MAX &&
-        g_smsRejectCounts[msgIndex] >= SMS_REJECT_QUARANTINE_THRESH) {
-      continue;
+    // N1 & R1: Tie rejection state to (slot, PDU hash) with a 1-hour retry window so freed slots
+    // reused by SIM800 are never skipped and quarantined messages recover after server fixes.
+    const uint32_t pduHash = pdu_core::fnv1a32(pduLine.c_str(), pduLine.length());
+    if (msgIndex >= 0 && msgIndex < SMS_SLOT_TRACK_MAX) {
+      SlotReject& slot = g_slotRejects[msgIndex];
+      if (slot.pduHash != pduHash) {
+        slot = SlotReject{};
+        slot.pduHash = pduHash;
+      }
+      if (slot.count >= SMS_REJECT_QUARANTINE_THRESH &&
+          (millis() - slot.lastRejectMs < SMS_QUARANTINE_RETRY_MS)) {
+        continue;
+      }
     }
 
     processed++;
 
-    String sender, text, udh, smsc, sentAt;
+    String sender, text, udh, smsc, sentAt, eventId;
     bool decoded = (pduLine.length() > 16) && decodeDeliverPdu(pduLine, sender, text, udh, smsc, sentAt);
     pdu_core::SmsDeliveryResult res = pdu_core::SMS_UNREACHABLE;
 
     if (decoded) {
-      logEvent("SMS", "Inbound SMS idx=%d from=%s%s", msgIndex, sender.c_str(),
+      std::string maskedSender = pdu_core::maskPhoneForLog(std::string(sender.c_str(), sender.length()));
+      logEvent("SMS", "Inbound SMS idx=%d from=%s%s", msgIndex, maskedSender.c_str(),
                udh.length() > 0 ? " (multipart)" : "");
-      res = reportInboundSmsToServer(msgIndex, sender, text, pduLine, udh, smsc, sentAt);
+      res = reportInboundSmsToServer(msgIndex, sender, text, pduLine, udh, smsc, sentAt, &eventId);
     } else {
       // L6: Report undecodable PDU so it can be logged/archived and cleared instead of filling SIM forever
       g_undecodableSmsCount++;
       String reason = (pduLine.length() <= 16) ? "pdu_too_short" : "decode_deliver_pdu_failed";
       logEvent("SMS", "Undecodable SMS idx=%d (%s, len=%u) -> reporting to server",
                msgIndex, reason.c_str(), (unsigned)pduLine.length());
-      res = reportUndecodableSmsToServer(msgIndex, pduLine, reason);
+      res = reportUndecodableSmsToServer(msgIndex, pduLine, reason, &eventId);
     }
 
     if (res == pdu_core::SMS_DELIVERED && msgIndex >= 0) {
       deliveredCount++;
-      if (msgIndex < SMS_SLOT_TRACK_MAX) g_smsRejectCounts[msgIndex] = 0;
+      if (msgIndex < SMS_SLOT_TRACK_MAX) g_slotRejects[msgIndex] = SlotReject{};
       String delResp = sendAT(String("AT+CMGD=") + String(msgIndex), 5000);
       if (delResp.indexOf("OK") < 0) {
         delResp.trim();
@@ -4524,8 +4740,20 @@ void pollSimSmsMessages() {
     } else if (res == pdu_core::SMS_REJECTED) {
       uint8_t cnt = 0;
       if (msgIndex >= 0 && msgIndex < SMS_SLOT_TRACK_MAX) {
-        if (g_smsRejectCounts[msgIndex] < 255) g_smsRejectCounts[msgIndex]++;
-        cnt = g_smsRejectCounts[msgIndex];
+        SlotReject& slot = g_slotRejects[msgIndex];
+        slot.pduHash = pduHash;
+        if (slot.count < 255) slot.count++;
+        slot.lastRejectMs = millis();
+        slot.lastHttpCode = g_lastSmsHttpCode;
+        strncpy(slot.eventId, eventId.c_str(), sizeof(slot.eventId) - 1);
+        slot.eventId[sizeof(slot.eventId) - 1] = '\0';
+        cnt = slot.count;
+        if (cnt == SMS_REJECT_QUARANTINE_THRESH) {
+          reportModemEventToServer("sms_quarantined",
+                                   String("idx=") + String(msgIndex) +
+                                   " event_id=" + eventId +
+                                   " http=" + String(g_lastSmsHttpCode));
+        }
       }
       logEvent("SMS", "Server rejected idx=%d (%u/%u) -> skipping without blocking queue",
                msgIndex, (unsigned)cnt, (unsigned)SMS_REJECT_QUARANTINE_THRESH);
@@ -5265,10 +5493,10 @@ static void setupWebServer() {
   static const char* kCollectedHeaders[] = {"Origin", "Content-Type", "X-OTA-Size", "If-None-Match"};
   g_webServer.collectHeaders(kCollectedHeaders, 4);
 
-  // P1: Serve gzip-9 Web UI with ETag + Cache-Control: no-cache (304 Not Modified on reload)
+  // P1 & R5: Serve gzip-9 Web UI with content-hash ETag + Cache-Control: no-cache (304 Not Modified)
   g_webServer.on("/", HTTP_GET, []() {
     if (!requireWebAuth(false)) return;
-    static const char* kEtag = "\"" FIRMWARE_VERSION "\"";
+    static const char* kEtag = INDEX_HTML_GZ_ETAG;
     if (g_webServer.header("If-None-Match") == kEtag) {
       g_webServer.sendHeader("Cache-Control", "no-cache");
       g_webServer.sendHeader("ETag", kEtag);
@@ -5331,13 +5559,19 @@ static void setupWebServer() {
     g_webServer.send(200, "application/json", out);
   });
 
-  // P3: Omit duplicate `report` unless `?format=text`; support `?since=<seq>` incremental polling
+  // P3: Omit duplicate `report` unless `?format=text`; support `?since=<seq>&boot_id=<id>` incremental polling
   g_webServer.on("/api/logs", HTTP_GET, []() {
     if (!requireSensitiveWebAuth(false, false)) return;
     uint32_t sinceSeq = 0;
     bool incremental = false;
     bool resetClient = false;
-    if (g_webServer.hasArg("since")) {
+    if (g_webServer.hasArg("boot_id")) {
+      uint32_t clientBootId = (uint32_t)strtoul(g_webServer.arg("boot_id").c_str(), nullptr, 10);
+      if (clientBootId != 0 && clientBootId != g_bootId) {
+        resetClient = true; // Device rebooted even if seq already passed client's last value
+      }
+    }
+    if (!resetClient && g_webServer.hasArg("since")) {
       sinceSeq = (uint32_t)strtoul(g_webServer.arg("since").c_str(), nullptr, 10);
       if (sinceSeq > 0) {
         if (sinceSeq > g_logSeq) {
@@ -5350,6 +5584,7 @@ static void setupWebServer() {
     }
     JsonDocument doc;
     doc["ok"] = true;
+    doc["boot_id"] = g_bootId;
     doc["log_count"] = g_logCount;
     doc["last_seq"] = g_logSeq;
     doc["incremental"] = incremental;
@@ -5441,14 +5676,21 @@ static void setupWebServer() {
       return;
     }
 
-    g_cfg = next;
-    bool nvsOk = saveRuntimeConfig();
+    // R8: Persist to NVS BEFORE mutating live g_cfg so a failed NVS/CA write leaves live config intact
+    String saveErr;
+    bool nvsOk = saveRuntimeConfig(next, &saveErr);
     g_lastWebUiRequestMs = millis();
     if (!nvsOk) {
-      g_webServer.send(500, "application/json",
-                       "{\"ok\":false,\"message\":\"Failed to persist custom CA certificate to NVS flash\"}");
+      JsonDocument errDoc;
+      errDoc["ok"] = false;
+      errDoc["message"] = saveErr.length() ? saveErr : "Failed to persist configuration to NVS flash";
+      String errOut;
+      serializeJson(errDoc, errOut);
+      g_webServer.send(500, "application/json", errOut);
       return;
     }
+    // R1: Clear SMS rejection quarantine on config change (e.g. corrected API key or server URL)
+    clearSmsRejectState();
     if (flags.apPassRotated) {
       logEvent("SEC", "Rescue SoftAP passphrase rotated via Web UI");
     }
@@ -5873,8 +6115,10 @@ void setup() {
   }
   initSim800Modem();
   initWiFiAndPortal();
-  // M8: Seed outbound SMS concatenation reference randomly after Wi-Fi radio is up
+  // M8 & P3: Seed outbound SMS concatenation reference & per-boot log ID randomly after Wi-Fi radio is up
   g_multipartRef = (uint8_t)(esp_random() & 0xFF);
+  g_bootId = esp_random();
+  if (g_bootId == 0) g_bootId = 1;
   setupWebServer();
   g_bootHttpReadyMs = millis();
   g_lastServerContactMs = millis();
@@ -5916,22 +6160,26 @@ static void serviceQueuedUrcs() {
       g_simSmsConfigured = false;
     } else if (line.startsWith("UNDER-VOLTAGE") || line.startsWith("OVER-VOLTAGE") ||
                line.startsWith("NORMAL POWER DOWN")) {
-      // N11: Rate-limit repeated power/voltage URCs so a sagging battery does not flood log & server
+      // N11 & R7: Never suppress POWER DOWN URCs; rate-limit warnings per kind (UNDER/OVER/OTHER)
       unsigned long nowUrc = millis();
-      if (g_lastPowerUrcReportMs == 0 || (nowUrc - g_lastPowerUrcReportMs >= 60000UL)) {
+      const bool powerDown = (line.indexOf("POWER DOWN") >= 0);
+      const int kind = line.startsWith("UNDER") ? 0 : (line.startsWith("OVER") ? 1 : 2);
+      g_lastPowerUrcLine = line;
+      if (powerDown || g_lastPowerUrcByKindMs[kind] == 0 ||
+          (nowUrc - g_lastPowerUrcByKindMs[kind] >= 60000UL)) {
         String detail = line;
-        if (g_suppressedPowerUrcs > 0) {
-          detail += " (+" + String(g_suppressedPowerUrcs) + " suppressed in last 60s)";
+        if (g_suppressedPowerUrcsByKind[kind] > 0) {
+          detail += " (+" + String(g_suppressedPowerUrcsByKind[kind]) + " suppressed in last 60s)";
         }
         logEvent("PWR", "SIM800 voltage/power URC: %s", detail.c_str());
         g_lastWatchdogEvent = "SIM800 URC: " + line;
         reportModemEventToServer("sim800_power_urc", detail);
-        g_lastPowerUrcReportMs = nowUrc;
-        g_suppressedPowerUrcs = 0;
-        g_lastPowerUrcLine = line;
+        g_lastPowerUrcByKindMs[kind] = nowUrc;
+        g_suppressedPowerUrcsByKind[kind] = 0;
+        g_lastPowerUrcByKindLine[kind] = "";
       } else {
-        g_suppressedPowerUrcs++;
-        g_lastPowerUrcLine = line;
+        g_suppressedPowerUrcsByKind[kind]++;
+        g_lastPowerUrcByKindLine[kind] = line;
       }
     } else if (line.startsWith("+CPIN:")) {
       String st = line.substring(6);
@@ -5972,6 +6220,25 @@ static void serviceQueuedUrcs() {
     logEvent("CALL", "Incoming RING/+CLIP from '%s' -> hanging up (ATH)", clipCaller.c_str());
     sendAT("ATH", 1500);
     reportIncomingCallToServer(clipCaller);
+  }
+}
+
+// R7: Flush suppressed power URC summaries once their 60s rate-limit window expires
+static void flushPendingPowerUrcSummaries(unsigned long now) {
+  for (int kind = 0; kind < 3; kind++) {
+    if (g_suppressedPowerUrcsByKind[kind] > 0 &&
+        g_lastPowerUrcByKindMs[kind] != 0 &&
+        (now - g_lastPowerUrcByKindMs[kind] >= 60000UL)) {
+      String detail = g_lastPowerUrcByKindLine[kind].length()
+                          ? g_lastPowerUrcByKindLine[kind]
+                          : String("SIM800 power warning");
+      detail += " (" + String(g_suppressedPowerUrcsByKind[kind]) + " suppressed in last 60s)";
+      logEvent("PWR", "SIM800 voltage/power URC summary: %s", detail.c_str());
+      reportModemEventToServer("sim800_power_urc", detail);
+      g_lastPowerUrcByKindMs[kind] = now;
+      g_suppressedPowerUrcsByKind[kind] = 0;
+      g_lastPowerUrcByKindLine[kind] = "";
+    }
   }
 }
 
@@ -6112,6 +6379,7 @@ void loop() {
       if (wsConnect()) {
         g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
         s_rtcOfflineReboots = 0;
+        clearSmsRejectState(); // R1: Re-enable any quarantined SMS slots after fresh WS reconnect
         sendHeartbeatTelemetry();
       } else {
         uint32_t nextBackoff = (g_wsBackoffMs >= 30000UL) ? WS_BACKOFF_MAX_MS : (g_wsBackoffMs * 2UL);
@@ -6140,6 +6408,7 @@ void loop() {
 
   // 5. Process queued SIM800 Unsolicited Result Codes (M1: RING/+CLIP, +CMTI, RDY, UNDER-VOLTAGE, +CPIN)
   serviceQueuedUrcs();
+  flushPendingPowerUrcSummaries(now);
   if (g_modemRestartPending) {
     g_modemRestartPending = false;
     g_pinTriedThisEpisode = false;
