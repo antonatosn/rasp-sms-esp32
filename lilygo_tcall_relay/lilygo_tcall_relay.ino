@@ -43,6 +43,7 @@
 #include <esp_sntp.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
+#include <bootloader_random.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
 #include <lwip/dns.h>
@@ -52,7 +53,10 @@
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/error.h"
 
-#if defined(UPDATE_SIGN) && __has_include("ota_public_key.h")
+#if defined(UPDATE_SIGN)
+  #if !__has_include("ota_public_key.h")
+    #error "UPDATE_SIGN is defined but ota_public_key.h is missing"
+  #endif
   #include <SHA2Builder.h>
   #include "ota_public_key.h"
   #define SIGNED_OTA_ENABLED 1
@@ -71,7 +75,7 @@
   #define WEB_ADMIN_PASSWORD ""
 #endif
 
-#define FIRMWARE_VERSION     "2.8.1-modem-robustness"
+#define FIRMWARE_VERSION     "2.8.2-stability"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -287,6 +291,17 @@ static int              g_logCount = 0;
 static uint32_t         g_logSeq = 0;
 static String           g_lastWsError = "None";
 
+// M10: Change flags returned by unified applyConfigJson() (defined before first function for arduino-builder)
+struct ConfigChangeFlags {
+  bool wifiChanged   = false;
+  bool wsChanged     = false;
+  bool ntpChanged    = false;
+  bool dnsChanged    = false;
+  bool otaChanged    = false;
+  bool apPassRotated = false;
+  bool simPinChanged = false;
+};
+
 // ============================================================================
 // Modem & Watchdog Telemetry State
 // ============================================================================
@@ -365,34 +380,62 @@ static uint8_t          g_multipartRef           = 1;
 static String           g_pendingSmsAckId        = "";
 static bool             g_pendingSmsAcked        = false;
 static bool             g_pendingSmsAckOk        = false;
-static uint32_t         g_smsEventSeq            = 0;
 static bool             g_pollingSms             = false;
 static uint32_t         g_smsPollBackoffMs       = SMS_POLL_INTERVAL_MS;
 static unsigned long    g_httpsCircuitOpenUntilMs= 0;
 static int              g_httpsConsecFailures    = 0;
 static uint32_t         g_undecodableSmsCount    = 0;
 
-// M4: Defer non-ACK/ping WS commands while an SMS batch is active
+// N1: Per-SIM-slot rejection counter so one rejected SMS never blocks subsequent messages
+#define SMS_SLOT_TRACK_MAX  64
+#define SMS_REJECT_QUARANTINE_THRESH 3
+static uint8_t          g_smsRejectCounts[SMS_SLOT_TRACK_MAX] = {0};
+
+// N3: RTC-persisted offline reboot backoff counter (survives ESP.restart())
+static const uint32_t   RTC_OFFLINE_MAGIC        = 0x0FF1A9E5u;
+RTC_NOINIT_ATTR static uint32_t s_rtcOfflineMagic;
+RTC_NOINIT_ATTR static uint32_t s_rtcOfflineReboots;
+static unsigned long    g_lastWebUiRequestMs     = 0;
+
+// M4 & N14: Defer non-ACK/ping WS commands while an SMS batch is active + dedup recent cmd_ids
 static bool             g_deferCommands          = false;
 static String           g_deferredCmds[4];
+static String           g_deferredCmdIds[4];
 static int              g_deferredCmdCount       = 0;
+#define RECENT_CMD_ID_RING 16
+static String           g_recentCmdIds[RECENT_CMD_ID_RING];
+static int              g_recentCmdHead          = 0;
 
-// M1: Line-based URC queue (URCs never discarded by sendAT)
+// M7: WebSocket fragmented-message reassembly state (capped at 8 KB)
+#define WS_MAX_MESSAGE_BYTES 8192U
+static String           g_wsFragBuf              = "";
+static uint8_t          g_wsFragOpcode           = 0;
+static bool             g_wsFragActive           = false;
+
+// M1 & N7: Line-based URC queue + timeout resynchronization
 #define URC_QUEUE_SIZE  16
 static String           g_urcQueue[URC_QUEUE_SIZE];
 static int              g_urcHead                = 0;
 static int              g_urcCount               = 0;
 static String           g_urcPartialLine         = "";
+static bool             g_atDesynced             = false;
 static bool             g_modemRestartPending    = false;
+static unsigned long    g_lastModemInitDoneMs    = 0;
 static bool             g_newSmsUrcPending       = false;
 static bool             g_cpinChangedAlert       = false;
 static String           g_lastReportedCpin       = "";
 
-// H3 & L3: SIM-not-READY watchdog & adaptive PWRKEY polarity
+// N11: Rate-limiting for repeated SIM800 power/voltage URCs
+static unsigned long    g_lastPowerUrcReportMs   = 0;
+static uint32_t         g_suppressedPowerUrcs    = 0;
+static String           g_lastPowerUrcLine       = "";
+
+// H3, N5, N17: SIM-not-READY watchdog, deterministic PWRKEY polarity, cellular backoff
 static unsigned long    g_simNotReadySinceMs     = 0;
 static uint32_t         g_simResetBackoffMs      = 180000UL;
+static uint32_t         g_cellResetBackoffMs     = CELL_UNREG_RESET_MS;
 static bool             g_pinTriedThisEpisode    = false;
-static bool             g_pwkeyInverted          = true;   // true = LOW->HIGH->LOW (NPN); false = HIGH->LOW->HIGH (direct)
+static bool             g_pwkeyInverted          = true;   // T-Call v1.3/v1.4 NPN inverter: LOW->HIGH->LOW
 
 // Watchdog counters & timestamps
 static int              g_atFailStreak           = 0;
@@ -425,7 +468,7 @@ static uint32_t         g_loopMaxMs              = 0;
 static uint32_t         g_lastLoopMs             = 0;
 
 // Forward declarations
-void initSim800Modem();
+void initSim800Modem(bool allowAltPolarity = false);
 void hardResetSim800(const String& reason);
 void pulseSim800Pwkey();
 void pulseSim800PwkeyPolarity(bool inverted);
@@ -440,6 +483,36 @@ static void reportModemEventToServer(const String& eventName, const String& deta
 static void handleServerMessage(const String& payload);
 static void replayDeferredServerCommands();
 static void wsPollIncoming();
+
+static uint32_t countQuarantinedSms() {
+  uint32_t n = 0;
+  for (int i = 0; i < SMS_SLOT_TRACK_MAX; i++) {
+    if (g_smsRejectCounts[i] >= SMS_REJECT_QUARANTINE_THRESH) n++;
+  }
+  return n;
+}
+
+static void initRtcOfflineBackoff() {
+  if (s_rtcOfflineMagic != RTC_OFFLINE_MAGIC) {
+    s_rtcOfflineMagic = RTC_OFFLINE_MAGIC;
+    s_rtcOfflineReboots = 0;
+  }
+}
+
+static uint32_t offlineRebootDelayMs(uint32_t baseMs) {
+  initRtcOfflineBackoff();
+  static const uint8_t kFactor[] = {1, 3, 6, 12}; // e.g. Wi-Fi: 5, 15, 30, 60m; Server: 10, 30, 60, 120m
+  uint32_t idx = (s_rtcOfflineReboots < 3u) ? s_rtcOfflineReboots : 3u;
+  return baseMs * (uint32_t)kFactor[idx];
+}
+
+static String sha256HexStr(const String& input) {
+  unsigned char h[32];
+  mbedtls_sha256((const unsigned char*)input.c_str(), input.length(), h, 0);
+  char out[65];
+  for (int i = 0; i < 32; i++) snprintf(out + i * 2, 3, "%02x", h[i]);
+  return String(out);
+}
 
 // ============================================================================
 // Circular Event Logger Implementation
@@ -531,14 +604,21 @@ static inline void feedWatchdog() {
 // ============================================================================
 // NVS Configuration Load / Save
 // ============================================================================
-static String generateRandomApPass() {
-  // 12-char unambiguous alphanumeric WPA2-PSK passphrase (~70 bits entropy)
+static String generateRandomApPass(bool enableBootloaderEntropy = false) {
+  // 12-char unambiguous alphanumeric WPA2-PSK passphrase (~70 bits entropy).
+  // N8: When called at first boot before Wi-Fi starts, enable hardware SAR-ADC entropy.
   static const char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
   constexpr size_t kAlphaLen = sizeof(kAlphabet) - 1;
+  if (enableBootloaderEntropy) {
+    bootloader_random_enable();
+  }
   String out;
   out.reserve(12);
   for (int i = 0; i < 12; i++) {
     out += kAlphabet[esp_random() % kAlphaLen];
+  }
+  if (enableBootloaderEntropy) {
+    bootloader_random_disable();
   }
   return out;
 }
@@ -569,18 +649,31 @@ static void loadRuntimeConfig() {
   g_cachedHostSuffix   = g_prefs.getString("host_sfx",  "");
   g_prefs.end();
 
+  // L10: Load custom CA from NVS blob (supports multi-cert PEM > 4000 B), falling back to legacy ca_pem string
   g_prefs.begin("tcall_ca", true);
-  g_cfg.customCaPem    = g_prefs.getString("ca_pem", "");
+  size_t blobLen = g_prefs.getBytesLength("ca_blob");
+  if (blobLen > 0 && blobLen <= 16384) {
+    std::string tmp(blobLen, '\0');
+    size_t got = g_prefs.getBytes("ca_blob", &tmp[0], blobLen);
+    g_cfg.customCaPem = (got > 0) ? String(tmp.c_str()) : "";
+  } else {
+    g_cfg.customCaPem = g_prefs.getString("ca_pem", "");
+  }
   g_prefs.end();
 
   if (g_cfg.wifiSsid == "YOUR_WIFI_SSID") g_cfg.wifiSsid = "";
-  if (g_cfg.nodeId.isEmpty())             g_cfg.nodeId = "tcall-1";
+  if (g_cfg.nodeId.isEmpty() || !pdu_core::isValidNodeId(std::string(g_cfg.nodeId.c_str(), g_cfg.nodeId.length()))) {
+    g_cfg.nodeId = "tcall-1";
+  }
+  if (g_cfg.boardRev != 13 && g_cfg.boardRev != 14) g_cfg.boardRev = 13;
+  // N5: Deterministic default PWRKEY polarity from board revision (both T-Call v1.3 & v1.4 use NPN inverter)
+  g_pwkeyInverted = true;
   if (g_cfg.ntpServer1.isEmpty())         g_cfg.ntpServer1 = "pool.ntp.org";
   if (g_cfg.ntpServer2.isEmpty())         g_cfg.ntpServer2 = "time.cloudflare.com";
   if (g_cfg.ntpTz.isEmpty())              g_cfg.ntpTz = "UTC0";
 
   if (g_cfg.apPass.length() < 8) {
-    g_cfg.apPass = generateRandomApPass();
+    g_cfg.apPass = generateRandomApPass(true);
     g_prefs.begin("tcall_cfg", false);
     g_prefs.putString("ap_pass", g_cfg.apPass);
     g_prefs.end();
@@ -589,7 +682,7 @@ static void loadRuntimeConfig() {
   rebuildActiveCaBundle();
 }
 
-static void saveRuntimeConfig() {
+static bool saveRuntimeConfig() {
   g_prefs.begin("tcall_cfg", false);
   g_prefs.putString("wifi_ssid", g_cfg.wifiSsid);
   g_prefs.putString("wifi_pass", g_cfg.wifiPass);
@@ -617,11 +710,25 @@ static void saveRuntimeConfig() {
   }
   g_prefs.end();
 
+  // L10: Persist custom CA as an NVS blob (handles multi-cert chains >3999 B) and check write result
+  bool caOk = true;
   g_prefs.begin("tcall_ca", false);
-  g_prefs.putString("ca_pem", g_cfg.customCaPem);
+  g_prefs.remove("ca_pem");
+  if (g_cfg.customCaPem.isEmpty()) {
+    g_prefs.remove("ca_blob");
+  } else {
+    size_t wantLen = g_cfg.customCaPem.length();
+    size_t wrote = g_prefs.putBytes("ca_blob", g_cfg.customCaPem.c_str(), wantLen);
+    if (wrote != wantLen) {
+      caOk = false;
+      logEvent("CFG", "ERROR: Failed to persist custom CA blob (%u/%u B) to NVS",
+               (unsigned)wrote, (unsigned)wantLen);
+    }
+  }
   g_prefs.end();
 
   rebuildActiveCaBundle();
+  return caOk;
 }
 
 static void applyCustomDnsServers() {
@@ -642,6 +749,23 @@ static void applyCustomDnsServers() {
       dns_setserver(1, &addr);
       logEvent("DNS", "Applied custom Secondary DNS: %s", d2.toString().c_str());
     }
+  }
+}
+
+// M9: Detect when a DHCP lease renewal overwrites custom DNS servers and re-apply them
+static void ensureCustomDnsServers() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  bool replaced = false;
+  IPAddress want;
+  if (g_cfg.dns1.length() > 0 && want.fromString(g_cfg.dns1) && WiFi.dnsIP(0) != want) {
+    replaced = true;
+  }
+  if (g_cfg.dns2.length() > 0 && want.fromString(g_cfg.dns2) && WiFi.dnsIP(1) != want) {
+    replaced = true;
+  }
+  if (replaced) {
+    applyCustomDnsServers();
+    logEvent("DNS", "Custom DNS servers replaced (DHCP renewal?) -> re-applied");
   }
 }
 
@@ -890,7 +1014,7 @@ static bool syncClockFromHttpDateHeader(const String& headers) {
       if (strncasecmp(monStr, months[i], 3) == 0) { mon = i; break; }
     }
     if (mon >= 0) {
-      struct tm t = {0};
+      struct tm t = {};
       t.tm_year = year - 1900;
       t.tm_mon  = mon;
       t.tm_mday = day;
@@ -935,7 +1059,7 @@ static bool syncClockFromModemCclk(const String& cclk) {
       hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59) {
     return false;
   }
-  struct tm t = {0};
+  struct tm t = {};
   t.tm_year = (2000 + yy) - 1900;
   t.tm_mon  = mo - 1;
   t.tm_mday = dd;
@@ -1054,12 +1178,6 @@ static bool readI2CRegSafe(uint8_t addr, uint8_t reg, uint8_t& outVal) {
   if (Wire.requestFrom(addr, (uint8_t)1) < 1) return false;
   outVal = Wire.read();
   return true;
-}
-
-static uint8_t readI2CReg(uint8_t addr, uint8_t reg) {
-  uint8_t val = 0;
-  readI2CRegSafe(addr, reg, val);
-  return val;
 }
 
 static int lipoMvToPct(int mv) {
@@ -1483,6 +1601,30 @@ static void drainSerialUrcs() {
 static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
                      const char* expected = "OK", bool trackFailStreak = true) {
   drainSerialUrcs();
+  // N7: If a partial URC line was mid-flight, wait briefly for its newline before transmitting
+  if (g_urcPartialLine.length() > 0) {
+    unsigned long waitPartial = millis();
+    while (g_urcPartialLine.length() > 0 && (millis() - waitPartial < 50UL)) {
+      feedWatchdog();
+      drainSerialUrcs();
+      if (g_urcPartialLine.length() > 0) delay(2);
+    }
+    if (g_urcPartialLine.length() > 0) {
+      g_urcPartialLine.trim();
+      if (g_urcPartialLine.length() > 0) enqueueUrcLine(g_urcPartialLine);
+      g_urcPartialLine = "";
+    }
+  }
+  // N7: After a prior AT timeout, briefly absorb any late response before issuing a new command
+  if (g_atDesynced && cmd.length() > 0) {
+    g_atDesynced = false;
+    unsigned long drainEnd = millis() + 120UL;
+    while ((long)(millis() - drainEnd) < 0) {
+      feedWatchdog();
+      drainSerialUrcs();
+      delay(5);
+    }
+  }
   if (cmd.length() > 0) {
     SerialAT.print(cmd);
     SerialAT.print("\r\n");
@@ -1494,6 +1636,7 @@ static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
   String line;
   line.reserve(128);
   bool gotAnyResponse = false;
+  bool gotTerminator = false;
   unsigned long start = millis();
 
   while (millis() - start < timeoutMs) {
@@ -1516,17 +1659,20 @@ static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
       if (line == "ERROR" || line.startsWith("+CME ERROR") || line.startsWith("+CMS ERROR")) {
         resp += line;
         resp += '\n';
+        gotTerminator = true;
         done = true;
         break;
       }
       if (expectOk && line == "OK") {
         resp += "OK\n";
+        gotTerminator = true;
         done = true;
         break;
       }
       if (!expectOk && expected && line.indexOf(expected) >= 0) {
         resp += line;
         resp += '\n';
+        gotTerminator = true;
         done = true;
         break;
       }
@@ -1551,6 +1697,9 @@ static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
       resp += line;
       resp += '\n';
     }
+  }
+  if (!gotTerminator && cmd.length() > 0) {
+    g_atDesynced = true;
   }
 
   // Track UART responsiveness for Layer 2 Watchdog
@@ -1666,7 +1815,8 @@ void hardResetSim800(const String& reason) {
   delayFeedWdt(150);
 
   initPMU();
-  initSim800Modem();
+  // N5: Modem was just power-cycled for 3.0s (guaranteed OFF), so alternate PWRKEY polarity fallback is safe here
+  initSim800Modem(true);
 }
 
 // H3: Read SIM PIN1 attempts remaining via AT+SPIC (verified "+SPIC: 3,3,10,10" on SIM800L)
@@ -1679,21 +1829,36 @@ static int simPin1AttemptsLeft() {
   return sub.toInt();
 }
 
-// H3: Send stored SIM PIN only when all 3 attempts remain (prevents PUK lockout on wrong PIN / boot loops)
+// H3 & N12: Send stored SIM PIN when 3 attempts remain, or when 2 attempts remain AND the stored PIN
+// differs from the SHA-256 hash of the previously rejected PIN (so a corrected PIN can recover the SIM).
 static bool tryUnlockSim() {
   if (g_cfg.simPin.isEmpty()) return false;
   int left = simPin1AttemptsLeft();
-  if (left != 3) {
+  String curHash = sha256HexStr(g_cfg.simPin);
+  g_prefs.begin("tcall_cfg", true);
+  String badHash = g_prefs.getString("pin_bad", "");
+  g_prefs.end();
+
+  bool allowAttempt = (left == 3) || (left == 2 && badHash.length() > 0 && curHash != badHash);
+  if (!allowAttempt) {
     logEvent("SIM", "Auto-PIN skipped to avoid PUK lock (PIN1 attempts left: %d)", left);
     g_lastWatchdogEvent = "SIM PIN auto-unlock paused (attempts left: " + String(left) + ")";
     return false;
   }
-  logEvent("SIM", "Unlocking SIM PIN (3 attempts available)...");
+  logEvent("SIM", "Unlocking SIM PIN (%d attempts available)...", left);
   String r = sendAT(String("AT+CPIN=\"") + g_cfg.simPin + "\"", 5000);
   if (r.indexOf("OK") < 0) {
-    logEvent("SIM", "SIM rejected stored PIN; stopping automatic attempts");
+    g_prefs.begin("tcall_cfg", false);
+    g_prefs.putString("pin_bad", curHash);
+    g_prefs.end();
+    logEvent("SIM", "SIM rejected stored PIN; halted auto-attempts until a new PIN is saved");
     g_lastWatchdogEvent = "SIM rejected stored PIN (auto-unlock halted)";
     return false;
+  }
+  if (badHash.length() > 0) {
+    g_prefs.begin("tcall_cfg", false);
+    g_prefs.remove("pin_bad");
+    g_prefs.end();
   }
   delayFeedWdt(1500);
   logEvent("SIM", "SIM PIN accepted");
@@ -1712,7 +1877,7 @@ static void applySimSmsSettings() {
   }
 }
 
-void initSim800Modem() {
+void initSim800Modem(bool allowAltPolarity) {
   Serial.println("[SIM800] Powering up modem on T-Call Relay...");
   g_simSmsConfigured = false;
   pinMode(MODEM_PWKEY, OUTPUT);
@@ -1743,37 +1908,40 @@ void initSim800Modem() {
     synced = probeModemAt(8, 600, 250);
   }
 
-  // Step 2 (L3): Alternate PWRKEY polarity fallback (recovers boards with direct active-LOW
-  // PWRKEY or battery-powered modem that shut down while GPIO4 sat LOW)
-  if (!synced) {
-    logEvent("SIM800", "Primary PWRKEY polarity silent -> trying alternate polarity");
+  // Step 2 (N5): Only try alternate PWRKEY polarity immediately after a full 3s power cut
+  // (when the modem is guaranteed OFF), never during live wakeups where double-pulsing flips polarity.
+  if (!synced && allowAltPolarity) {
+    logEvent("SIM800", "Primary PWRKEY polarity silent after power-cut -> trying alternate polarity");
     pulseSim800PwkeyPolarity(!g_pwkeyInverted);
     delayFeedWdt(2500);
     if (probeModemAt(8, 600, 250)) {
       g_pwkeyInverted = !g_pwkeyInverted;
       synced = true;
       logEvent("SIM800", "Modem woke on alternate PWRKEY polarity (inverted=%d)", g_pwkeyInverted ? 1 : 0);
+    } else {
+      // Restore expected idle level for primary polarity so GPIO4 never sits active
+      digitalWrite(MODEM_PWKEY, g_pwkeyInverted ? LOW : HIGH);
     }
   }
 
-  // Step 3: Autobaud / non-115200 recovery fallback
+  // Step 3: Autobaud / non-115200 recovery fallback (persists AT+IPR=115200 & AT&W only when needed)
   if (!synced) {
     synced = tryAutobaudRecovery();
   }
 
   g_state.modemReady = synced;
+  g_lastModemInitDoneMs = millis();
   if (!synced) {
     Serial.println("[SIM800] WARNING: Modem did not respond to initial AT sync");
-    logEvent("SIM800", "Modem did not respond after primary/alt PWRKEY & autobaud probes");
+    logEvent("SIM800", "Modem did not respond after PWRKEY & autobaud probes");
     return;
   }
 
+  // N4: Configure runtime profile without wearing modem NVRAM (AT&W is issued only on autobaud recovery)
   sendAT("ATE0", 1000);            // Disable command echo
   sendAT("AT+CMEE=2", 1000);       // Verbose error reporting
   sendAT("AT+CLTS=1", 1000);       // Enable NITZ cellular network time sync
   sendAT("AT+CSCLK=0", 1000);      // Keep SIM800 awake (prevent IP5306 light-load shutoff)
-  sendAT("AT+IPR=115200", 1000);   // Lock fixed 115200 baud (disable autobaud)
-  sendAT("AT&W", 1500);            // Persist base profile in SIM800 NVRAM
 
   // Check SIM PIN state (retry briefly if SIM is still warming up)
   String cpin;
@@ -1799,6 +1967,7 @@ void initSim800Modem() {
   }
 
   refreshModemTelemetry();
+  g_lastModemInitDoneMs = millis();
   Serial.printf("[SIM800] Ready! CPIN=%s IMSI=%s IMEI=%s ICCID=%s Carrier=%s CSQ=%d (%d dBm)\n",
                 g_state.cpinStatus.c_str(), g_state.imsi.c_str(), g_state.imei.c_str(),
                 g_state.iccid.c_str(), g_state.carrier.c_str(), g_state.csq, g_state.dbm);
@@ -1938,6 +2107,7 @@ void refreshModemTelemetry() {
     g_state.cellRegistered = (stat == 1 || stat == 5);
     if (g_state.cellRegistered) {
       g_lastCellRegMs = millis();
+      g_cellResetBackoffMs = CELL_UNREG_RESET_MS;
     }
   }
 
@@ -2025,7 +2195,7 @@ void refreshModemTelemetry() {
 static void runModemWatchdogSupervisor() {
   unsigned long now = millis();
 
-  // Layer 2: SIM800 UART Liveness Watchdog (L3: wait for boot settle & try both PWRKEY polarities)
+  // Layer 2: SIM800 UART Liveness Watchdog (N5: deterministic PWRKEY polarity, never flip in Layer 2)
   if (g_atFailStreak >= AT_FAIL_HARDRESET_THRESH) {
     hardResetSim800("SIM800 UART Unresponsive (" + String(g_atFailStreak) + " AT timeouts)");
     g_atFailStreak = 0;
@@ -2035,18 +2205,8 @@ static void runModemWatchdogSupervisor() {
     logEvent("WDT", "AT streak=%d -> trying PWKEY wake recovery", g_atFailStreak);
     pulseSim800PwkeyPolarity(g_pwkeyInverted);
     delayFeedWdt(2500);
-    bool woke = probeModemAt(6, 600, 250);
-    if (!woke) {
-      pulseSim800PwkeyPolarity(!g_pwkeyInverted);
-      delayFeedWdt(2500);
-      if (probeModemAt(6, 600, 250)) {
-        g_pwkeyInverted = !g_pwkeyInverted;
-        woke = true;
-        logEvent("WDT", "PWKEY alternate polarity woke SIM800 (inverted=%d)", g_pwkeyInverted ? 1 : 0);
-      }
-    }
-    if (woke) {
-      initSim800Modem();
+    if (probeModemAt(6, 600, 250)) {
+      initSim800Modem(false);
       g_atFailStreak = 0;
     }
     return;
@@ -2075,21 +2235,24 @@ static void runModemWatchdogSupervisor() {
     g_pinTriedThisEpisode = false;
   }
 
-  // Layer 3: Cellular Registration Watchdog
+  // Layer 3 (N17): Cellular Registration Watchdog with doubling backoff (3m -> 6m -> 12m -> ... -> 60m)
   if (g_state.modemReady && g_state.cpinStatus == "READY" && !g_state.cellRegistered) {
     if (g_lastCellRegMs == 0) {
       g_lastCellRegMs = now;
-    } else if (now - g_lastCellRegMs > CELL_UNREG_RESET_MS) {
+    } else if (now - g_lastCellRegMs > g_cellResetBackoffMs) {
       g_totalCellResets++;
       g_lastCellRegMs = now;
+      uint32_t waitedMin = g_cellResetBackoffMs / 60000UL;
+      g_cellResetBackoffMs = (g_cellResetBackoffMs >= 1800000UL) ? 3600000UL : (g_cellResetBackoffMs * 2UL);
       if (g_totalCellResets % 2 == 1) {
-        g_lastWatchdogEvent = "Cellular Unregistered >3m -> AT+CFUN=1,1 Radio Reset";
-        Serial.println("[WDT-CELL] Unregistered >3m, resetting SIM800 RF stack (AT+CFUN=1,1)...");
+        g_lastWatchdogEvent = "Cellular Unregistered >" + String(waitedMin) + "m -> AT+CFUN=1,1 Radio Reset";
+        logEvent("WDT", "Cellular unregistered >%lum -> AT+CFUN=1,1 (next backoff %lum)",
+                 (unsigned long)waitedMin, (unsigned long)(g_cellResetBackoffMs / 60000UL));
         sendAT("AT+CFUN=1,1", 5000);
         delayFeedWdt(4000);
-        initSim800Modem();
+        initSim800Modem(false);
       } else {
-        hardResetSim800("Cellular Unregistered >6m (CREG=" + g_state.cregRaw + ")");
+        hardResetSim800("Cellular Unregistered >" + String(waitedMin) + "m (CREG=" + g_state.cregRaw + ")");
       }
     }
   }
@@ -2167,30 +2330,50 @@ bool sendSmsPdu(const String& recipient, const String& text, String& outError, J
     int tpduByteLen = tpdu.length() / 2;
     String fullPdu = "00" + tpdu;
 
-    while (SerialAT.available()) SerialAT.read();
+    // N7: Never discard pending UART URCs; feed URC queue while waiting for '>' and '+CMGS:'
+    drainSerialUrcs();
     SerialAT.printf("AT+CMGS=%d\r\n", tpduByteLen);
 
     String promptResp;
+    String promptLine;
     unsigned long start = millis();
     bool gotPrompt = false;
+    bool promptErr = false;
     while (millis() - start < 5000) {
       feedWatchdog();
       while (SerialAT.available()) {
         char c = (char)SerialAT.read();
-        promptResp += c;
         if (c == '>') {
           gotPrompt = true;
           break;
         }
+        if (c == '\r') continue;
+        if (c == '\n') {
+          promptLine.trim();
+          if (promptLine.length() > 0) {
+            if (isUrcLine(promptLine, "+CMGS:")) {
+              enqueueUrcLine(promptLine);
+            } else {
+              promptResp += promptLine + "\n";
+              if (promptLine == "ERROR" || promptLine.startsWith("+CMS ERROR") || promptLine.startsWith("+CME ERROR")) {
+                promptErr = true;
+              }
+            }
+          }
+          promptLine = "";
+        } else if (promptLine.length() < 256) {
+          promptLine += c;
+        }
       }
-      if (gotPrompt || promptResp.indexOf("ERROR") >= 0) break;
+      if (gotPrompt || promptErr) break;
       delay(5);
     }
     if (!gotPrompt) {
       SerialAT.write(0x1B); // ESC: abort pending AT+CMGS input mode
-      delay(200);
-      while (SerialAT.available()) SerialAT.read();
+      delayFeedWdt(200);
+      drainSerialUrcs();
       sendAT("AT", 1000);
+      promptResp.trim();
       outError = "SIM800 did not return '>' prompt: " + promptResp;
       return false;
     }
@@ -2199,25 +2382,47 @@ bool sendSmsPdu(const String& recipient, const String& text, String& outError, J
     SerialAT.write(0x1A); // Ctrl+Z
 
     String sendResp;
+    String sendLine;
     start = millis();
     bool sentOk = false;
+    bool gotCmgs = false;
+    bool sendErr = false;
     while (millis() - start < 25000) {
       feedWatchdog();
       while (SerialAT.available()) {
-        sendResp += (char)SerialAT.read();
+        char c = (char)SerialAT.read();
+        if (c == '\r') continue;
+        if (c != '\n') {
+          if (sendLine.length() < 256) sendLine += c;
+          continue;
+        }
+        sendLine.trim();
+        if (sendLine.length() == 0) { sendLine = ""; continue; }
+        if (isUrcLine(sendLine, "+CMGS:")) {
+          enqueueUrcLine(sendLine);
+        } else {
+          sendResp += sendLine + "\n";
+          if (sendLine.startsWith("+CMGS:")) gotCmgs = true;
+          if (sendLine == "OK" && gotCmgs) {
+            sentOk = true;
+            sendLine = "";
+            break;
+          }
+          if (sendLine == "ERROR" || sendLine.startsWith("+CMS ERROR") || sendLine.startsWith("+CME ERROR")) {
+            sendErr = true;
+            sendLine = "";
+            break;
+          }
+        }
+        sendLine = "";
       }
-      if (sendResp.indexOf("+CMGS:") >= 0 && sendResp.indexOf("OK") >= 0) {
-        sentOk = true;
-        break;
-      }
-      if (sendResp.indexOf("ERROR") >= 0) {
-        break;
-      }
-      delay(20);
+      if (sentOk || sendErr) break;
+      delay(10);
     }
     if (!sentOk) {
       sendResp.trim();
-      outError = "CMGS failed: " + sendResp;
+      if (!sendErr) g_atDesynced = true;
+      outError = sendErr ? ("CMGS failed: " + sendResp) : ("CMGS timeout (delivery status unknown): " + sendResp);
       return false;
     }
     if (outTpmrs) {
@@ -2261,15 +2466,6 @@ static bool isValidUssdCode(const String& code) {
   return pdu_core::isValidUssdCode(std::string(code.c_str(), code.length()));
 }
 
-static bool isPureUcs2Hex(const String& s) {
-  return pdu_core::isPureUcs2Hex(std::string(s.c_str(), s.length()));
-}
-
-static String decodeUcs2BeHex(const String& hexStr) {
-  std::string out = pdu_core::decodeUcs2BeHex(std::string(hexStr.c_str(), hexStr.length()));
-  return String(out.c_str());
-}
-
 static bool runUssdCommand(const String& rawCode, String& outResponse, String& outError) {
   outResponse = "";
   outError = "";
@@ -2288,6 +2484,8 @@ static bool runUssdCommand(const String& rawCode, String& outResponse, String& o
 
   String buf;
   buf.reserve(512);
+  String line;
+  line.reserve(160);
   unsigned long start = millis();
   unsigned long cusdSeenAt = 0;
   bool gotCusd = false;
@@ -2296,32 +2494,55 @@ static bool runUssdCommand(const String& rawCode, String& outResponse, String& o
   while (millis() - start < 12000UL) {
     feedWatchdog();
     while (SerialAT.available()) {
-      buf += (char)SerialAT.read();
-    }
-    int p = buf.indexOf("+CUSD:");
-    if (p >= 0) {
-      if (!gotCusd) {
-        gotCusd = true;
-        cusdSeenAt = millis();
+      char c = (char)SerialAT.read();
+      if (gotCusd) {
+        buf += c;
+        continue;
       }
-      int q1 = buf.indexOf('"', p);
+      if (c == '\r') continue;
+      if (c != '\n') {
+        if (line.length() < 320) line += c;
+        if (line.startsWith("+CUSD:")) {
+          gotCusd = true;
+          cusdSeenAt = millis();
+          buf += line;
+          line = "";
+        }
+        continue;
+      }
+      line.trim();
+      if (line.length() > 0) {
+        if (line.startsWith("+CUSD:")) {
+          gotCusd = true;
+          cusdSeenAt = millis();
+          buf += line + "\n";
+        } else if (line == "ERROR" || line.startsWith("+CME ERROR") || line.startsWith("+CMS ERROR")) {
+          buf += line + "\n";
+          gotError = true;
+        } else if (isUrcLine(line, "+CUSD:")) {
+          // N7: Route unrelated URCs (RING, +CLIP, +CMTI, power warnings) into the URC queue
+          enqueueUrcLine(line);
+        } else {
+          buf += line + "\n";
+        }
+      }
+      line = "";
+      if (gotError) break;
+    }
+    if (gotError) break;
+    if (gotCusd) {
+      int p = buf.indexOf("+CUSD:");
+      int q1 = (p >= 0) ? buf.indexOf('"', p) : -1;
       int q2 = (q1 >= 0) ? buf.indexOf('"', q1 + 1) : -1;
       if (q2 > 0 && buf.indexOf('\n', q2) > 0) {
         break;  // Complete +CUSD: m,"text",dcs (even if text contained newlines)
       }
-      if (q1 < 0 && buf.indexOf('\n', p) > 0) {
+      if (p >= 0 && q1 < 0 && buf.indexOf('\n', p) > 0) {
         break;  // +CUSD: 4 (no quoted text)
       }
       if (millis() - cusdSeenAt > 3000UL) {
         break;
       }
-    } else if (buf.indexOf("\nERROR\r") >= 0 || buf.indexOf("\nERROR\n") >= 0 ||
-               buf.indexOf("+CME ERROR") >= 0 || buf.indexOf("+CMS ERROR") >= 0) {
-      // Wait briefly for error line termination
-      delayFeedWdt(40);
-      while (SerialAT.available()) buf += (char)SerialAT.read();
-      gotError = true;
-      break;
     }
     delay(5);
   }
@@ -2348,12 +2569,9 @@ static bool runUssdCommand(const String& rawCode, String& outResponse, String& o
     String body = buf.substring(q1 + 1, q2);
     int dcsComma = buf.indexOf(',', q2 + 1);
     int dcs = (dcsComma >= 0) ? buf.substring(dcsComma + 1).toInt() : 15;
-    if (dcs == 72 || ((dcs & 0x0C) == 0x08 && isPureUcs2Hex(body)) || isPureUcs2Hex(body)) {
-      String decoded = decodeUcs2BeHex(body);
-      outResponse = decoded.length() ? decoded : body;
-    } else {
-      outResponse = body;
-    }
+    // N6: Decode as UCS-2 only when the Cell Broadcast DCS explicitly specifies UCS-2
+    std::string decoded = pdu_core::decodeUssdReply(std::string(body.c_str(), body.length()), dcs);
+    outResponse = String(decoded.c_str());
   } else {
     int lineEnd = buf.indexOf('\n', p);
     outResponse = buf.substring(p, lineEnd > p ? lineEnd : buf.length());
@@ -2373,6 +2591,9 @@ static void wsStopClient() {
   g_wsSecureClient.stop();
   g_wsConnected = false;
   g_wsRemoteIp = "";
+  g_wsFragBuf = "";
+  g_wsFragOpcode = 0;
+  g_wsFragActive = false;
 }
 
 static bool wsIsUnderlyingConnected() {
@@ -2474,9 +2695,6 @@ static bool wsConnect() {
   unsigned long connStart = millis();
   auto tryConnect = [&](const IPAddress& targetIp) -> bool {
     if (isSecure) {
-      if (!g_cfg.tlsInsecure && !isSystemTimeValid()) {
-        logEvent("TLS", "Warn: Strict verify enabled but clock not synced yet");
-      }
       g_wsStream = &g_wsSecureClient;
       bool ok = connectTlsToIp(g_wsSecureClient, targetIp, port, host, g_cfg.tlsInsecure, 4000);
       if (!ok) {
@@ -2617,7 +2835,7 @@ static bool wsSendFrame(uint8_t finOpcode, const String& payload) {
     wsStopClient();
     return false;
   }
-  uint8_t chunk[128];
+  uint8_t chunk[512];
   size_t sent = 0;
   while (sent < len) {
     feedWatchdog();
@@ -2632,6 +2850,14 @@ static bool wsSendFrame(uint8_t finOpcode, const String& payload) {
     sent += n;
   }
   return true;
+}
+
+static void wsSendClose(uint16_t statusCode) {
+  if (!g_wsConnected || !wsIsUnderlyingConnected()) return;
+  String body;
+  body += (char)((statusCode >> 8) & 0xFF);
+  body += (char)(statusCode & 0xFF);
+  wsSendFrame(0x88, body);
 }
 
 static bool wsSendText(const String& payload) {
@@ -3031,6 +3257,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["free_heap"]          = ESP.getFreeHeap();
   doc["min_free_heap"]      = ESP.getMinFreeHeap();
   doc["max_alloc_heap"]     = ESP.getMaxAllocHeap();
+  doc["stack_hwm_bytes"]    = (uint32_t)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
   doc["psram_size"]         = ESP.getPsramSize();
   doc["boot_http_ready_ms"] = g_bootHttpReadyMs;
   doc["boot_ntp_sync_ms"]   = g_bootNtpSyncMs;
@@ -3042,6 +3269,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["loop_last_ms"]       = g_lastLoopMs;
   doc["loop_max_ms"]        = g_loopMaxMs;
   doc["boot_reason"]        = g_bootResetReason;
+  doc["offline_reboots"]    = s_rtcOfflineReboots;
   doc["at_fail_streak"]     = g_atFailStreak;
   doc["hard_resets"]        = g_totalHardResets;
   doc["cell_resets"]        = g_totalCellResets;
@@ -3055,11 +3283,17 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["arduino_ota_enabled"]= g_arduinoOtaActive;
   doc["signed_ota_enforced"]= (SIGNED_OTA_ENABLED != 0);
   doc["ap_ssid"]            = String("T-Call-Relay-") + g_cfg.nodeId;
-  if (typeVal != nullptr || g_cfg.webPass.length() > 0) {
+  doc["has_ap_pass"]        = (g_cfg.apPass.length() >= 8);
+  // N10: Never include cleartext Rescue AP WPA2 key in periodic heartbeats ("hello");
+  // include only in explicit server command replies ("cmd_result") and authenticated local /api/status.
+  const bool includeApPass = (typeVal != nullptr && strcmp(typeVal, "cmd_result") == 0) ||
+                             (typeVal == nullptr && g_cfg.webPass.length() > 0);
+  if (includeApPass) {
     doc["ap_pass"]          = g_cfg.apPass;
   }
   doc["has_sim_pin"]        = (g_cfg.simPin.length() > 0);
   doc["undecodable_sms_count"] = g_undecodableSmsCount;
+  doc["sms_quarantined_count"] = countQuarantinedSms();
   doc["pwkey_inverted"]     = g_pwkeyInverted;
 }
 
@@ -3137,6 +3371,8 @@ static void sendCmdAckToServer(JsonDocument& ack) {
 
 static void sendHeartbeatTelemetry() {
   unsigned long hbStart = millis();
+  // M9: Re-apply custom DNS if a DHCP lease renewal overwrote them
+  ensureCustomDnsServers();
   refreshModemTelemetry();
   g_lastHeartbeatDurMs = (uint32_t)(millis() - hbStart);
   JsonDocument doc;
@@ -3164,7 +3400,10 @@ static String smsEventId(int simIndex, const String& pduHex, const String& fallb
   return String("sms-") + out;
 }
 
-static bool sendAckedSmsEvent(const String& eventId, const String& json) {
+// N1: Return three distinct outcomes (DELIVERED, REJECTED, UNREACHABLE) so a single
+// server-rejected SMS never trips the HTTPS circuit breaker or stalls subsequent SMS.
+static pdu_core::SmsDeliveryResult sendAckedSmsEvent(const String& eventId, const String& json) {
+  bool wsRejected = false;
   if (g_wsConnected) {
     g_pendingSmsAckId = eventId;
     g_pendingSmsAcked = false;
@@ -3176,15 +3415,21 @@ static bool sendAckedSmsEvent(const String& eventId, const String& json) {
         wsPollIncoming();
         delay(15);
       }
-      bool confirmed = (g_pendingSmsAcked && g_pendingSmsAckOk);
+      bool acked = g_pendingSmsAcked;
+      bool ackOk = g_pendingSmsAckOk;
       g_pendingSmsAckId = "";
-      if (confirmed) {
+      if (acked && ackOk) {
         g_httpsConsecFailures = 0;
         g_httpsCircuitOpenUntilMs = 0;
-        return true;
+        return pdu_core::SMS_DELIVERED;
       }
-      logEvent("SMS", "WS delivery ACK missing for %s (connected=%d) -> trying HTTPS fallback",
-               eventId.c_str(), g_wsConnected ? 1 : 0);
+      if (acked && !ackOk) {
+        wsRejected = true;
+        logEvent("SMS", "Server rejected %s over WS (ok=false) -> trying HTTPS fallback", eventId.c_str());
+      } else {
+        logEvent("SMS", "WS delivery ACK missing for %s (connected=%d) -> trying HTTPS fallback",
+                 eventId.c_str(), g_wsConnected ? 1 : 0);
+      }
     } else {
       g_pendingSmsAckId = "";
     }
@@ -3193,14 +3438,20 @@ static bool sendAckedSmsEvent(const String& eventId, const String& json) {
   unsigned long now = millis();
   if (g_httpsCircuitOpenUntilMs != 0 && (long)(now - g_httpsCircuitOpenUntilMs) < 0) {
     logEvent("HTTP", "Skipping HTTPS fallback for %s (circuit breaker open)", eventId.c_str());
-    return false;
+    return wsRejected ? pdu_core::SMS_REJECTED : pdu_core::SMS_UNREACHABLE;
   }
   if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
     int code = httpPostJson(buildHttpEndpoint("/api/esp32/events"), json);
     if (code >= 200 && code < 300) {
       g_httpsConsecFailures = 0;
       g_httpsCircuitOpenUntilMs = 0;
-      return true;
+      return pdu_core::SMS_DELIVERED;
+    }
+    // 4xx (excluding 408 timeout / 429 rate-limit) means server is reachable but rejected this payload
+    if (code >= 400 && code < 500 && code != 408 && code != 429) {
+      g_httpsConsecFailures = 0;
+      g_httpsCircuitOpenUntilMs = 0;
+      return pdu_core::SMS_REJECTED;
     }
     g_httpsConsecFailures++;
     if (g_httpsConsecFailures >= 2) {
@@ -3208,12 +3459,12 @@ static bool sendAckedSmsEvent(const String& eventId, const String& json) {
       logEvent("HTTP", "HTTPS fallback circuit breaker opened for 60s after %d failures", g_httpsConsecFailures);
     }
   }
-  return false;
+  return wsRejected ? pdu_core::SMS_REJECTED : pdu_core::SMS_UNREACHABLE;
 }
 
-static bool reportInboundSmsToServer(int msgIndex, const String& sender, const String& text,
-                                     const String& pduHex, const String& udhHex,
-                                     const String& smsc, const String& sentAt) {
+static pdu_core::SmsDeliveryResult reportInboundSmsToServer(int msgIndex, const String& sender, const String& text,
+                                                            const String& pduHex, const String& udhHex,
+                                                            const String& smsc, const String& sentAt) {
   String eventId = smsEventId(msgIndex, pduHex, sender + "|" + text);
   JsonDocument doc;
   doc["type"]      = "sms_received";
@@ -3234,7 +3485,7 @@ static bool reportInboundSmsToServer(int msgIndex, const String& sender, const S
 }
 
 // L6: Report undecodable SIM PDU to server so it can be archived and cleared from SIM storage
-static bool reportUndecodableSmsToServer(int msgIndex, const String& rawPdu, const String& reason) {
+static pdu_core::SmsDeliveryResult reportUndecodableSmsToServer(int msgIndex, const String& rawPdu, const String& reason) {
   String eventId = smsEventId(msgIndex, rawPdu, "undecodable:" + String(msgIndex));
   JsonDocument doc;
   doc["type"]      = "sms_undecodable";
@@ -3290,6 +3541,225 @@ static void reportIncomingCallToServer(const String& caller) {
   }
 }
 
+// M10 / L10 / N13: Unified atomic configuration parser & validator shared by /api/config and WS set_config.
+static bool applyConfigJson(const JsonDocument& doc, RuntimeConfig& next,
+                            ConfigChangeFlags& flags, String& err) {
+  flags = ConfigChangeFlags{};
+  err = "";
+
+  // 1. Validate all provided fields into `next` without mutating live g_cfg on error
+  if (doc["node_id"].is<const char*>()) {
+    String v = doc["node_id"].as<String>();
+    v.trim();
+    if (!pdu_core::isValidNodeId(std::string(v.c_str(), v.length()))) {
+      err = "node_id must be 1-19 chars from [A-Za-z0-9_-] (keeps Rescue AP SSID <= 32 bytes)";
+      return false;
+    }
+    if (v != next.nodeId) { next.nodeId = v; flags.wsChanged = true; }
+  }
+
+  if (doc["ws_url"].is<const char*>()) {
+    String v = doc["ws_url"].as<String>();
+    v.trim();
+    if (!pdu_core::isValidWsUrl(std::string(v.c_str(), v.length()))) {
+      err = "ws_url must be empty or a valid ws:// / wss:// URL (<= 200 chars)";
+      return false;
+    }
+    if (v != next.serverWsUrl) { next.serverWsUrl = v; flags.wsChanged = true; }
+  }
+
+  if (doc["http_base"].is<const char*>()) {
+    String v = doc["http_base"].as<String>();
+    v.trim();
+    if (!pdu_core::isValidHttpBase(std::string(v.c_str(), v.length()))) {
+      err = "http_base must be empty or a valid http:// / https:// URL (<= 200 chars)";
+      return false;
+    }
+    next.serverHttpBase = v;
+  }
+
+  if (doc["wifi_ssid"].is<const char*>()) {
+    String v = doc["wifi_ssid"].as<String>();
+    v.trim();
+    if (v.length() > 32) {
+      err = "wifi_ssid must be at most 32 bytes";
+      return false;
+    }
+    if (v != next.wifiSsid) { next.wifiSsid = v; flags.wifiChanged = true; }
+  }
+
+  if (doc["wifi_pass"].is<const char*>()) {
+    String v = doc["wifi_pass"].as<String>();
+    if (v.length() > 64) {
+      err = "wifi_pass must be at most 64 chars";
+      return false;
+    }
+    if (v.length() > 0 && v != next.wifiPass) { next.wifiPass = v; flags.wifiChanged = true; }
+  }
+
+  auto applyIpv4Field = [&](const char* key, String& dst, bool isDns) -> bool {
+    if (!doc[key].is<const char*>()) return true;
+    String v = doc[key].as<String>();
+    v.trim();
+    if (!pdu_core::isValidIpv4(std::string(v.c_str(), v.length()))) {
+      err = String(key) + " must be empty or a valid IPv4 address";
+      return false;
+    }
+    if (v != dst) {
+      dst = v;
+      if (isDns) flags.dnsChanged = true;
+      else flags.wifiChanged = true;
+    }
+    return true;
+  };
+  if (!applyIpv4Field("static_ip", next.staticIp, false)) return false;
+  if (!applyIpv4Field("gateway",   next.gateway,  false)) return false;
+  if (!applyIpv4Field("subnet",    next.subnet,   false)) return false;
+  if (!applyIpv4Field("dns1",      next.dns1,     true))  return false;
+  if (!applyIpv4Field("dns2",      next.dns2,     true))  return false;
+
+  if (doc["ipv6_enabled"].is<bool>()) {
+    bool v = doc["ipv6_enabled"].as<bool>();
+    if (v != next.enableIpv6) { next.enableIpv6 = v; flags.wifiChanged = true; }
+  }
+
+  const bool clearSimPin = (doc["clear_sim_pin"].is<bool>() && doc["clear_sim_pin"].as<bool>());
+  if (clearSimPin) {
+    if (next.simPin.length() > 0) flags.simPinChanged = true;
+    next.simPin = "";
+  } else if (doc["sim_pin"].is<const char*>()) {
+    String v = doc["sim_pin"].as<String>();
+    v.trim();
+    if (v.length() > 0) {
+      if (!isValidSimPin(v)) {
+        err = "SIM PIN must be 4-8 digits";
+        return false;
+      }
+      if (v != next.simPin) { next.simPin = v; flags.simPinChanged = true; }
+    }
+  }
+
+  if (doc["ntp_server_1"].is<const char*>()) {
+    String v = doc["ntp_server_1"].as<String>();
+    v.trim();
+    if (v.length() > 0) {
+      if (!pdu_core::isValidNtpHost(std::string(v.c_str(), v.length()))) {
+        err = "ntp_server_1 is invalid";
+        return false;
+      }
+      if (v != next.ntpServer1) { next.ntpServer1 = v; flags.ntpChanged = true; }
+    }
+  }
+  if (doc["ntp_server_2"].is<const char*>()) {
+    String v = doc["ntp_server_2"].as<String>();
+    v.trim();
+    if (v.length() > 0 && !pdu_core::isValidNtpHost(std::string(v.c_str(), v.length()))) {
+      err = "ntp_server_2 is invalid";
+      return false;
+    }
+    if (v != next.ntpServer2) { next.ntpServer2 = v; flags.ntpChanged = true; }
+  }
+  if (doc["ntp_tz"].is<const char*>()) {
+    String v = doc["ntp_tz"].as<String>();
+    v.trim();
+    if (v.length() > 0) {
+      if (!pdu_core::isValidNtpTz(std::string(v.c_str(), v.length()))) {
+        err = "ntp_tz must be 1-64 printable ASCII characters";
+        return false;
+      }
+      if (v != next.ntpTz) { next.ntpTz = v; flags.ntpChanged = true; }
+    }
+  }
+
+  if (doc["tls_insecure"].is<bool>()) {
+    bool v = doc["tls_insecure"].as<bool>();
+    if (v != next.tlsInsecure) { next.tlsInsecure = v; flags.wsChanged = true; }
+  }
+
+  // N13 & L10: Explicit clear_custom_ca flag; empty custom_ca is ignored unless clear_custom_ca is set
+  const bool clearCa = (doc["clear_custom_ca"].is<bool>() && doc["clear_custom_ca"].as<bool>());
+  if (clearCa) {
+    if (next.customCaPem.length() > 0) { next.customCaPem = ""; flags.wsChanged = true; }
+  } else if (doc["custom_ca"].is<const char*>()) {
+    String v = doc["custom_ca"].as<String>();
+    v.trim();
+    if (v.length() > 0) {
+      if (!pdu_core::isValidCustomCaPem(std::string(v.c_str(), v.length()))) {
+        err = "custom_ca must be valid PEM containing BEGIN/END CERTIFICATE (<= 16384 bytes)";
+        return false;
+      }
+      if (v != next.customCaPem) { next.customCaPem = v; flags.wsChanged = true; }
+    }
+  }
+
+  if (doc["api_key"].is<const char*>()) {
+    String v = doc["api_key"].as<String>();
+    v.trim();
+    if (v.length() > 160) {
+      err = "api_key too long";
+      return false;
+    }
+    if (v.length() > 0 && v != next.apiKey) { next.apiKey = v; flags.wsChanged = true; }
+  }
+
+  if (doc["clear_ota_pass"].is<bool>() && doc["clear_ota_pass"].as<bool>()) {
+    if (next.otaPass.length() > 0) { next.otaPass = ""; flags.otaChanged = true; }
+  } else if (doc["ota_pass"].is<const char*>()) {
+    String v = doc["ota_pass"].as<String>();
+    v.trim();
+    if (v.length() > 64) {
+      err = "ota_pass too long";
+      return false;
+    }
+    if (v.length() > 0 && v != next.otaPass) { next.otaPass = v; flags.otaChanged = true; }
+  }
+
+  const bool clearWebPass = (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>());
+  if (clearWebPass) {
+    next.webPass = "";
+  } else if (doc["web_pass"].is<const char*>()) {
+    String v = doc["web_pass"].as<String>();
+    v.trim();
+    if (v.length() > 0) {
+      if (v.length() < 8 || v.length() > 64) {
+        err = "Web UI password must be 8-64 characters";
+        return false;
+      }
+      next.webPass = v;
+    }
+  }
+
+  if (doc["rotate_ap_pass"].is<bool>() && doc["rotate_ap_pass"].as<bool>()) {
+    next.apPass = generateRandomApPass(false);
+    flags.apPassRotated = true;
+  }
+
+  if (doc["board_rev"].is<int>()) {
+    int rev = doc["board_rev"].as<int>();
+    if (rev != 13 && rev != 14) {
+      err = "board_rev must be 13 or 14";
+      return false;
+    }
+    next.boardRev = rev;
+  }
+
+  return true;
+}
+
+static bool isRecentCmdId(const String& cmdId) {
+  if (cmdId.isEmpty()) return false;
+  for (int i = 0; i < RECENT_CMD_ID_RING; i++) {
+    if (g_recentCmdIds[i] == cmdId) return true;
+  }
+  return false;
+}
+
+static void recordRecentCmdId(const String& cmdId) {
+  if (cmdId.isEmpty()) return;
+  g_recentCmdIds[g_recentCmdHead] = cmdId;
+  g_recentCmdHead = (g_recentCmdHead + 1) % RECENT_CMD_ID_RING;
+}
+
 static void handleServerMessage(const String& payload) {
   g_lastWsRxMs = millis();
   JsonDocument doc;
@@ -3298,13 +3768,37 @@ static void handleServerMessage(const String& payload) {
   String type = doc["type"] | "";
   String cmdId = doc["cmd_id"] | "";
 
-  // M4: While an SMS batch is waiting for ACKs, only handle ack and ping immediately;
-  // defer all other commands until after the batch finishes so SIM slots cannot be corrupted.
+  // N14: Deduplicate retried server commands that already executed recently
+  if (cmdId.length() > 0 && type != "ack" && type != "ping" && isRecentCmdId(cmdId)) {
+    logEvent("WSS", "Ignoring duplicate server command '%s' (cmd_id=%s already executed)",
+             type.c_str(), cmdId.c_str());
+    return;
+  }
+
+  // M4 & N14: While an SMS batch is waiting for ACKs, handle only ack and ping immediately;
+  // defer all other commands (deduped by cmd_id) and send an immediate cmd_queued notice.
   if (g_deferCommands && type != "ack" && type != "ping") {
+    if (cmdId.length() > 0) {
+      for (int i = 0; i < g_deferredCmdCount; i++) {
+        if (g_deferredCmdIds[i] == cmdId) {
+          logEvent("WSS", "Duplicate deferred '%s' (cmd_id=%s) ignored", type.c_str(), cmdId.c_str());
+          return;
+        }
+      }
+    }
     if (g_deferredCmdCount < 4) {
-      g_deferredCmds[g_deferredCmdCount++] = payload;
+      g_deferredCmds[g_deferredCmdCount] = payload;
+      g_deferredCmdIds[g_deferredCmdCount] = cmdId;
+      g_deferredCmdCount++;
       logEvent("WSS", "Deferred '%s' command until SMS batch finishes (queued=%d)",
                type.c_str(), g_deferredCmdCount);
+      if (cmdId.length() > 0) {
+        JsonDocument queued;
+        queued["type"]   = "cmd_queued";
+        queued["cmd_id"] = cmdId;
+        queued["queued"] = g_deferredCmdCount;
+        sendCmdAckToServer(queued);
+      }
     } else {
       JsonDocument busy;
       busy["type"]   = "cmd_result";
@@ -3314,6 +3808,10 @@ static void handleServerMessage(const String& payload) {
       sendCmdAckToServer(busy);
     }
     return;
+  }
+
+  if (cmdId.length() > 0 && type != "ack" && type != "ping") {
+    recordRecentCmdId(cmdId);
   }
 
   if (type == "ack") {
@@ -3390,13 +3888,22 @@ static void handleServerMessage(const String& payload) {
   auto executeSafeFlushSim = [&](bool forceDelete, JsonDocument& ackOut) {
     refreshModemTelemetry();
     int beforeUsed = g_state.simUsed;
-    // Deliver and delete everything possible via the normal ACKed path first (M5)
-    pollSimSmsMessages();
-    refreshModemTelemetry();
+    // N2: Repeat poll passes while making progress (up to 60s) so healthy queues >5 SMS are delivered first
+    unsigned long drainStart = millis();
+    for (;;) {
+      feedWatchdog();
+      int passBefore = g_state.simUsed;
+      pollSimSmsMessages();
+      refreshModemTelemetry();
+      if (g_state.simUsed == 0 || g_state.simUsed >= passBefore || (millis() - drainStart > 60000UL)) {
+        break;
+      }
+    }
     int afterPollUsed = g_state.simUsed;
     int deliveredDeleted = max(0, beforeUsed - afterPollUsed);
 
     if (afterPollUsed == 0) {
+      memset(g_smsRejectCounts, 0, sizeof(g_smsRejectCounts));
       ackOut["ok"]                  = true;
       ackOut["deleted"]             = deliveredDeleted;
       ackOut["undelivered_deleted"] = 0;
@@ -3407,53 +3914,92 @@ static void handleServerMessage(const String& payload) {
       return;
     }
 
-    // Preserve raw PDUs of any undelivered messages in the result before deciding on delete
+    // N2: Snapshot exact remaining (index, PDU) pairs; never call AT+CMGD=1,4 so newly arrived SMS survive
+    constexpr int kMaxFlushSnap = 32;
+    int snapIndices[kMaxFlushSnap];
+    int snapCount = 0;
+    bool hasOverflow = false;
+
     String cmgl = sendAT("AT+CMGL=4", 5000);
+    JsonArray remList = ackOut["remaining"].to<JsonArray>();
     JsonArray remPdus = ackOut["remaining_pdus"].to<JsonArray>();
     int pPos = 0;
-    int pCount = 0;
-    while (pCount < 20) {
+    while (true) {
       int hdr = cmgl.indexOf("+CMGL:", pPos);
       if (hdr < 0) break;
       int lineEnd = cmgl.indexOf('\n', hdr);
       if (lineEnd < 0) break;
+      String hdrLine = cmgl.substring(hdr + 6, lineEnd);
+      hdrLine.trim();
+      int c1 = hdrLine.indexOf(',');
+      int idx = (c1 > 0) ? hdrLine.substring(0, c1).toInt() : -1;
+
       int pduStart = lineEnd + 1;
       int pduEnd = cmgl.indexOf('\n', pduStart);
       if (pduEnd < 0) pduEnd = cmgl.length();
       String pduLine = cmgl.substring(pduStart, pduEnd);
       pduLine.trim();
-      if (pduLine.length() > 0) {
-        remPdus.add(pduLine);
-        pCount++;
-      }
       pPos = pduEnd + 1;
+
+      if (idx >= 0 && pduLine.length() > 0) {
+        if (snapCount < kMaxFlushSnap) {
+          snapIndices[snapCount++] = idx;
+          JsonObject o = remList.add<JsonObject>();
+          o["index"] = idx;
+          o["pdu"]   = pduLine;
+          remPdus.add(pduLine);
+        } else {
+          hasOverflow = true;
+        }
+      }
     }
 
     if (!forceDelete) {
       ackOut["ok"]                    = false;
-      ackOut["error"]                 = "Undelivered SMS remain on SIM; pass force=true to delete them";
+      ackOut["error"]                 = "Undelivered SMS remain on SIM; pass force=true to delete listed indexes";
       ackOut["deleted"]               = deliveredDeleted;
       ackOut["undelivered_remaining"] = afterPollUsed;
       ackOut["undelivered_deleted"]   = 0;
       ackOut["sim_used"]              = afterPollUsed;
       ackOut["sim_size"]              = g_state.simTotal;
       ackOut["report"]                = "Delivered " + String(deliveredDeleted) + " SMS, but " + String(afterPollUsed) +
-                                        " undelivered SMS remain on SIM (raw PDUs attached). Re-run with force=true to wipe.";
+                                        " undelivered SMS remain on SIM (exact indexes + PDUs attached). Re-run with force=true to delete listed items.";
       return;
     }
 
-    String cmgdResp = sendAT("AT+CMGD=1,4", 5000);
-    bool cmgdOk = (cmgdResp.indexOf("OK") >= 0);
+    if (hasOverflow) {
+      ackOut["ok"]                    = false;
+      ackOut["error"]                 = "More than 32 undelivered SMS remain; refusing force delete to avoid losing unexported PDUs";
+      ackOut["deleted"]               = deliveredDeleted;
+      ackOut["undelivered_remaining"] = afterPollUsed;
+      ackOut["undelivered_deleted"]   = 0;
+      ackOut["sim_used"]              = afterPollUsed;
+      ackOut["sim_size"]              = g_state.simTotal;
+      ackOut["report"]                = "Refused force delete: >32 undelivered messages could not all fit in one response.";
+      return;
+    }
+
+    bool allDelOk = true;
+    int undeliveredDeleted = 0;
+    for (int i = 0; i < snapCount; i++) {
+      feedWatchdog();
+      int idx = snapIndices[i];
+      String delResp = sendAT(String("AT+CMGD=") + String(idx), 5000);
+      if (delResp.indexOf("OK") >= 0) {
+        undeliveredDeleted++;
+        if (idx >= 0 && idx < SMS_SLOT_TRACK_MAX) g_smsRejectCounts[idx] = 0;
+      } else {
+        allDelOk = false;
+      }
+    }
     refreshModemTelemetry();
-    int totalDeleted = max(0, beforeUsed - g_state.simUsed);
-    int undeliveredDeleted = max(0, afterPollUsed - g_state.simUsed);
-    ackOut["ok"]                  = cmgdOk;
-    if (!cmgdOk) ackOut["error"]  = "AT+CMGD=1,4 failed: " + cmgdResp;
-    ackOut["deleted"]             = totalDeleted;
+    ackOut["ok"]                  = allDelOk;
+    if (!allDelOk) ackOut["error"]= "One or more indexed AT+CMGD calls failed";
+    ackOut["deleted"]             = deliveredDeleted + undeliveredDeleted;
     ackOut["undelivered_deleted"] = undeliveredDeleted;
     ackOut["sim_used"]            = g_state.simUsed;
     ackOut["sim_size"]            = g_state.simTotal;
-    ackOut["report"]              = "Force-flushed SIM SMS storage. Delivered: " + String(deliveredDeleted) +
+    ackOut["report"]              = "Force-flushed listed SIM indexes safely. Delivered: " + String(deliveredDeleted) +
                                     " | Undelivered deleted: " + String(undeliveredDeleted) +
                                     " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
   };
@@ -3544,171 +4090,48 @@ static void handleServerMessage(const String& payload) {
   }
 
   if (type == "set_config") {
-    bool clearSimPin = (doc["clear_sim_pin"].is<bool>() && doc["clear_sim_pin"].as<bool>());
-    String candidatePin;
-    if (!clearSimPin && doc["sim_pin"].is<const char*>()) {
-      candidatePin = doc["sim_pin"].as<String>();
-      candidatePin.trim();
-      if (candidatePin.length() > 0 && !isValidSimPin(candidatePin)) {
-        JsonDocument ack;
-        ack["type"]   = "cmd_result";
-        ack["cmd_id"] = cmdId;
-        ack["ok"]     = false;
-        ack["error"]  = "SIM PIN must be 4-8 digits";
-        sendCmdAckToServer(ack);
-        return;
-      }
+    RuntimeConfig next = g_cfg;
+    ConfigChangeFlags flags;
+    String err;
+    if (!applyConfigJson(doc, next, flags, err)) {
+      JsonDocument ack;
+      ack["type"]   = "cmd_result";
+      ack["cmd_id"] = cmdId;
+      ack["ok"]     = false;
+      ack["error"]  = err;
+      sendCmdAckToServer(ack);
+      return;
     }
-
-    bool clearWebPass = (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>());
-    String candidateWebPass;
-    if (!clearWebPass && doc["web_pass"].is<const char*>()) {
-      candidateWebPass = doc["web_pass"].as<String>();
-      candidateWebPass.trim();
-      if (candidateWebPass.length() > 0 && candidateWebPass.length() < 8) {
-        JsonDocument ack;
-        ack["type"]   = "cmd_result";
-        ack["cmd_id"] = cmdId;
-        ack["ok"]     = false;
-        ack["error"]  = "Web UI password must be at least 8 characters";
-        sendCmdAckToServer(ack);
-        return;
-      }
-    }
-
-    bool wifiChanged = false;
-    bool wsChanged   = false;
-    bool ntpChanged  = false;
-    bool dnsChanged  = false;
-    bool otaChanged  = false;
-
-    if (doc["wifi_ssid"].is<const char*>()) {
-      String v = doc["wifi_ssid"].as<String>();
-      v.trim();
-      if (v != g_cfg.wifiSsid) { g_cfg.wifiSsid = v; wifiChanged = true; }
-    }
-    if (doc["wifi_pass"].is<const char*>()) {
-      String v = doc["wifi_pass"].as<String>();
-      if (v.length() > 0 && v != g_cfg.wifiPass) { g_cfg.wifiPass = v; wifiChanged = true; }
-    }
-    if (doc["static_ip"].is<const char*>()) {
-      String v = doc["static_ip"].as<String>();
-      v.trim();
-      if (v != g_cfg.staticIp) { g_cfg.staticIp = v; wifiChanged = true; }
-    }
-    if (doc["gateway"].is<const char*>()) {
-      String v = doc["gateway"].as<String>();
-      v.trim();
-      if (v != g_cfg.gateway) { g_cfg.gateway = v; wifiChanged = true; }
-    }
-    if (doc["subnet"].is<const char*>()) {
-      String v = doc["subnet"].as<String>();
-      v.trim();
-      if (v != g_cfg.subnet) { g_cfg.subnet = v; wifiChanged = true; }
-    }
-    if (doc["dns1"].is<const char*>()) {
-      String v = doc["dns1"].as<String>();
-      v.trim();
-      if (v != g_cfg.dns1) { g_cfg.dns1 = v; dnsChanged = true; }
-    }
-    if (doc["dns2"].is<const char*>()) {
-      String v = doc["dns2"].as<String>();
-      v.trim();
-      if (v != g_cfg.dns2) { g_cfg.dns2 = v; dnsChanged = true; }
-    }
-    if (doc["ws_url"].is<const char*>()) {
-      String v = doc["ws_url"].as<String>();
-      v.trim();
-      if (v.length() > 0 && v != g_cfg.serverWsUrl) { g_cfg.serverWsUrl = v; wsChanged = true; }
-    }
-    if (doc["http_base"].is<const char*>()) {
-      String v = doc["http_base"].as<String>();
-      v.trim();
-      if (v.length() > 0) g_cfg.serverHttpBase = v;
-    }
-    if (doc["node_id"].is<const char*>()) {
-      String v = doc["node_id"].as<String>();
-      v.trim();
-      if (v.length() > 0 && v != g_cfg.nodeId) {
-        g_cfg.nodeId = v;
-        wsChanged = true;
-      }
-    }
-    if (clearSimPin) {
-      g_cfg.simPin = "";
-    } else if (candidatePin.length() > 0) {
-      g_cfg.simPin = candidatePin;
-    }
-    if (doc["ntp_server_1"].is<const char*>()) {
-      String v = doc["ntp_server_1"].as<String>();
-      v.trim();
-      if (v.length() > 0 && v != g_cfg.ntpServer1) { g_cfg.ntpServer1 = v; ntpChanged = true; }
-    }
-    if (doc["ntp_server_2"].is<const char*>()) {
-      String v = doc["ntp_server_2"].as<String>();
-      v.trim();
-      if (v.length() > 0 && v != g_cfg.ntpServer2) { g_cfg.ntpServer2 = v; ntpChanged = true; }
-    }
-    if (doc["ntp_tz"].is<const char*>()) {
-      String v = doc["ntp_tz"].as<String>();
-      v.trim();
-      if (v.length() > 0 && v != g_cfg.ntpTz) { g_cfg.ntpTz = v; ntpChanged = true; }
-    }
-    if (doc["tls_insecure"].is<bool>()) {
-      bool v = doc["tls_insecure"].as<bool>();
-      if (v != g_cfg.tlsInsecure) { g_cfg.tlsInsecure = v; wsChanged = true; }
-    }
-    if (doc["custom_ca"].is<const char*>()) {
-      String v = doc["custom_ca"].as<String>();
-      v.trim();
-      if (v != g_cfg.customCaPem) { g_cfg.customCaPem = v; wsChanged = true; }
-    }
-    if (doc["api_key"].is<const char*>()) {
-      String v = doc["api_key"].as<String>();
-      if (v.length() > 0 && v != g_cfg.apiKey) { g_cfg.apiKey = v; wsChanged = true; }
-    }
-    if (doc["clear_ota_pass"].is<bool>() && doc["clear_ota_pass"].as<bool>()) {
-      if (g_cfg.otaPass.length() > 0) { g_cfg.otaPass = ""; otaChanged = true; }
-    } else if (doc["ota_pass"].is<const char*>()) {
-      String v = doc["ota_pass"].as<String>();
-      v.trim();
-      if (v.length() > 0 && v != g_cfg.otaPass) { g_cfg.otaPass = v; otaChanged = true; }
-    }
-    if (clearWebPass) {
-      g_cfg.webPass = "";
-    } else if (candidateWebPass.length() > 0) {
-      g_cfg.webPass = candidateWebPass;
-    }
-    if (doc["rotate_ap_pass"].is<bool>() && doc["rotate_ap_pass"].as<bool>()) {
-      g_cfg.apPass = generateRandomApPass();
+    g_cfg = next;
+    bool nvsOk = saveRuntimeConfig();
+    if (flags.apPassRotated) {
       logEvent("SEC", "Rescue SoftAP passphrase rotated via Server WS");
     }
-    if (doc["board_rev"].is<int>()) {
-      int rev = doc["board_rev"].as<int>();
-      if (rev == 13 || rev == 14) g_cfg.boardRev = rev;
+    if (flags.simPinChanged) {
+      g_pinTriedThisEpisode = false;
     }
-
-    saveRuntimeConfig();
-    if (otaChanged && WiFi.status() == WL_CONNECTED) {
+    if (flags.otaChanged && WiFi.status() == WL_CONNECTED) {
       initArduinoOTA();
     }
-    if (dnsChanged) {
+    if (flags.dnsChanged) {
       applyCustomDnsServers();
     }
-    if (ntpChanged) {
+    if (flags.ntpChanged) {
       configureNtpTime();
     }
-    logEvent("CFG", "Remote config saved via Server WS (wifi=%s, dns1=%s, ntp1=%s, tz=%s)",
-             g_cfg.wifiSsid.c_str(), g_cfg.dns1.c_str(), g_cfg.ntpServer1.c_str(), g_cfg.ntpTz.c_str());
+    logEvent("CFG", "Remote config saved via Server WS (wifi=%s, dns1=%s, ntp1=%s, tz=%s, nvs_ok=%d)",
+             g_cfg.wifiSsid.c_str(), g_cfg.dns1.c_str(), g_cfg.ntpServer1.c_str(),
+             g_cfg.ntpTz.c_str(), nvsOk ? 1 : 0);
 
     JsonDocument ack;
     populateStatusJson(ack, "cmd_result");
     ack["cmd_id"]  = cmdId;
-    ack["ok"]      = true;
-    ack["message"] = "Configuration saved to ESP32 NVS and applied!";
+    ack["ok"]      = nvsOk;
+    if (!nvsOk) ack["error"] = "Failed to persist custom CA blob to NVS";
+    ack["message"] = nvsOk ? "Configuration saved to ESP32 NVS and applied!" : "Config applied in RAM but NVS CA write failed";
     sendCmdAckToServer(ack);
 
-    if (wifiChanged && g_cfg.wifiSsid.length() > 0) {
+    if (flags.wifiChanged && g_cfg.wifiSsid.length() > 0) {
       delay(150);
       wsStopClient();
       applyWifiStationConfig();
@@ -3722,7 +4145,7 @@ static void handleServerMessage(const String& payload) {
         applyCustomDnsServers();
         configureNtpTime();
       }
-    } else if (wsChanged) {
+    } else if (flags.wsChanged) {
       delay(150);
       wsStopClient();
       g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
@@ -3846,6 +4269,28 @@ static void handleServerMessage(const String& payload) {
   }
 }
 
+// M7: Exact block-read helper with idle deadline; returns false on short read so frames never desync.
+static bool wsReadExact(Client* s, uint8_t* buf, size_t n, uint32_t idleTimeoutMs) {
+  size_t got = 0;
+  unsigned long last = millis();
+  while (got < n) {
+    int avail = s->available();
+    if (avail > 0) {
+      int r = s->read(buf + got, min((size_t)avail, n - got));
+      if (r > 0) {
+        got += (size_t)r;
+        last = millis();
+        continue;
+      }
+    }
+    if (!wsIsUnderlyingConnected()) return false;
+    if (millis() - last > idleTimeoutMs) return false;
+    feedWatchdog();
+    delay(1);
+  }
+  return true;
+}
+
 static void wsPollIncoming() {
   if (!g_wsConnected || !g_wsStream) return;
   if (!wsIsUnderlyingConnected()) {
@@ -3855,33 +4300,73 @@ static void wsPollIncoming() {
   }
 
   // Drain any queued frames first so work >65s doesn't drop a live connection prematurely
-  while (g_wsStream->available() >= 2) {
+  while (g_wsConnected && g_wsStream && g_wsStream->available() >= 2) {
     feedWatchdog();
-    uint8_t b0 = g_wsStream->read();
-    uint8_t b1 = g_wsStream->read();
-    uint8_t opcode = b0 & 0x0F;
-    bool masked = (b1 & 0x80) != 0;
-    size_t len = b1 & 0x7F;
-    if (len == 126) {
-      uint8_t ext[2];
-      g_wsStream->readBytes(ext, 2);
-      len = ((size_t)ext[0] << 8) | ext[1];
-    } else if (len == 127) {
+    uint8_t hdr[2];
+    if (!wsReadExact(g_wsStream, hdr, 2, 1500)) {
+      logEvent("WSS", "Short read on WS frame header -> closing");
       wsStopClient();
       return;
     }
+    bool fin       = (hdr[0] & 0x80) != 0;
+    uint8_t opcode = hdr[0] & 0x0F;
+    bool masked    = (hdr[1] & 0x80) != 0;
+    size_t len     = hdr[1] & 0x7F;
+    if (len == 126) {
+      uint8_t ext[2];
+      if (!wsReadExact(g_wsStream, ext, 2, 1500)) {
+        logEvent("WSS", "Short read on WS extended length -> closing");
+        wsStopClient();
+        return;
+      }
+      len = ((size_t)ext[0] << 8) | ext[1];
+    } else if (len == 127) {
+      logEvent("WSS", "WS 64-bit frame length unsupported -> closing (1009)");
+      wsSendClose(1009);
+      wsStopClient();
+      return;
+    }
+
+    // M7: Cap single frame & reassembled fragmented message at 8 KB
+    size_t projectedLen = len + ((opcode == 0x0 && g_wsFragActive) ? g_wsFragBuf.length() : 0);
+    if (len > WS_MAX_MESSAGE_BYTES || projectedLen > WS_MAX_MESSAGE_BYTES) {
+      logEvent("WSS", "WS frame/message exceeds %u B cap (%u B) -> closing (1009)",
+               (unsigned)WS_MAX_MESSAGE_BYTES, (unsigned)projectedLen);
+      wsSendClose(1009);
+      wsStopClient();
+      return;
+    }
+
     uint8_t mask[4] = {0};
-    if (masked) g_wsStream->readBytes(mask, 4);
+    if (masked && !wsReadExact(g_wsStream, mask, 4, 1500)) {
+      logEvent("WSS", "Short read on WS mask -> closing");
+      wsStopClient();
+      return;
+    }
 
     String payload;
-    payload.reserve(len + 1);
-    for (size_t i = 0; i < len; i++) {
-      unsigned long waitStart = millis();
-      while (!g_wsStream->available() && millis() - waitStart < 1000) delay(1);
-      if (!g_wsStream->available()) break;
-      uint8_t c = g_wsStream->read();
-      if (masked) c ^= mask[i & 3];
-      payload += (char)c;
+    if (len > 0) {
+      if (!payload.reserve(len + 1)) {
+        logEvent("WSS", "Heap reserve failed for WS payload (%u B) -> closing", (unsigned)len);
+        wsStopClient();
+        return;
+      }
+      uint8_t chunk[256];
+      size_t readTotal = 0;
+      while (readTotal < len) {
+        size_t want = min((size_t)sizeof(chunk), len - readTotal);
+        if (!wsReadExact(g_wsStream, chunk, want, 2000)) {
+          logEvent("WSS", "Short read on WS payload (%u/%u B) -> closing to prevent desync",
+                   (unsigned)readTotal, (unsigned)len);
+          wsStopClient();
+          return;
+        }
+        if (masked) {
+          for (size_t i = 0; i < want; i++) chunk[i] ^= mask[(readTotal + i) & 3];
+        }
+        payload.concat((const char*)chunk, want);
+        readTotal += want;
+      }
     }
 
     if (opcode == 0x8) {
@@ -3909,13 +4394,35 @@ static void wsPollIncoming() {
       wsSendFrame(0x8A, payload);
       g_lastWsRxMs = millis();
       g_lastServerContactMs = g_lastWsRxMs;
+      s_rtcOfflineReboots = 0;
     } else if (opcode == 0xA) {
       g_lastWsRxMs = millis();
       g_lastServerContactMs = g_lastWsRxMs;
-    } else if (opcode == 0x1) {
+      s_rtcOfflineReboots = 0;
+    } else if (opcode == 0x1 || opcode == 0x0) {
       g_lastWsRxMs = millis();
       g_lastServerContactMs = g_lastWsRxMs;
-      handleServerMessage(payload);
+      s_rtcOfflineReboots = 0;
+      if (opcode == 0x1) {
+        if (fin) {
+          g_wsFragActive = false;
+          g_wsFragBuf = "";
+          handleServerMessage(payload);
+        } else {
+          g_wsFragActive = true;
+          g_wsFragOpcode = 0x1;
+          g_wsFragBuf = payload;
+        }
+      } else if (g_wsFragActive && g_wsFragOpcode == 0x1) {
+        g_wsFragBuf += payload;
+        if (fin) {
+          String full = g_wsFragBuf;
+          g_wsFragBuf = "";
+          g_wsFragActive = false;
+          g_wsFragOpcode = 0;
+          handleServerMessage(full);
+        }
+      }
     }
   }
 
@@ -3934,6 +4441,7 @@ static void replayDeferredServerCommands() {
   for (int i = 0; i < count; i++) {
     localCopy[i] = g_deferredCmds[i];
     g_deferredCmds[i] = "";
+    g_deferredCmdIds[i] = "";
   }
   g_deferredCmdCount = 0;
   for (int i = 0; i < count; i++) {
@@ -3943,7 +4451,7 @@ static void replayDeferredServerCommands() {
 }
 
 // ============================================================================
-// Poll SIM800 Unread / Stored SMS Messages (AT+CMGL=4) — M4, M6, L6, L7
+// Poll SIM800 Unread / Stored SMS Messages (AT+CMGL=4) — M4, M6, L6, L7, N1
 // ============================================================================
 void pollSimSmsMessages() {
   if (g_pollingSms) return;
@@ -3955,7 +4463,7 @@ void pollSimSmsMessages() {
   int pos = 0;
   int processed = 0;
   int deliveredCount = 0;
-  bool deliveryFailed = false;
+  bool serverUnreachable = false;
   bool morePending = false;
   unsigned long batchStart = millis();
 
@@ -3983,41 +4491,58 @@ void pollSimSmsMessages() {
     String pduLine = resp.substring(pduStart, pduEnd);
     pduLine.trim();
     pos = pduEnd + 1;
+
+    // N1: Skip slots quarantined after >=3 server rejections so they do not stall healthy SMS
+    if (msgIndex >= 0 && msgIndex < SMS_SLOT_TRACK_MAX &&
+        g_smsRejectCounts[msgIndex] >= SMS_REJECT_QUARANTINE_THRESH) {
+      continue;
+    }
+
     processed++;
 
     String sender, text, udh, smsc, sentAt;
     bool decoded = (pduLine.length() > 16) && decodeDeliverPdu(pduLine, sender, text, udh, smsc, sentAt);
-    bool confirmed = false;
+    pdu_core::SmsDeliveryResult res = pdu_core::SMS_UNREACHABLE;
 
     if (decoded) {
       logEvent("SMS", "Inbound SMS idx=%d from=%s%s", msgIndex, sender.c_str(),
                udh.length() > 0 ? " (multipart)" : "");
-      confirmed = reportInboundSmsToServer(msgIndex, sender, text, pduLine, udh, smsc, sentAt);
+      res = reportInboundSmsToServer(msgIndex, sender, text, pduLine, udh, smsc, sentAt);
     } else {
       // L6: Report undecodable PDU so it can be logged/archived and cleared instead of filling SIM forever
       g_undecodableSmsCount++;
       String reason = (pduLine.length() <= 16) ? "pdu_too_short" : "decode_deliver_pdu_failed";
       logEvent("SMS", "Undecodable SMS idx=%d (%s, len=%u) -> reporting to server",
                msgIndex, reason.c_str(), (unsigned)pduLine.length());
-      confirmed = reportUndecodableSmsToServer(msgIndex, pduLine, reason);
+      res = reportUndecodableSmsToServer(msgIndex, pduLine, reason);
     }
 
-    if (confirmed && msgIndex >= 0) {
+    if (res == pdu_core::SMS_DELIVERED && msgIndex >= 0) {
       deliveredCount++;
+      if (msgIndex < SMS_SLOT_TRACK_MAX) g_smsRejectCounts[msgIndex] = 0;
       String delResp = sendAT(String("AT+CMGD=") + String(msgIndex), 5000);
       if (delResp.indexOf("OK") < 0) {
         delResp.trim();
         logEvent("SMS", "Delete of idx=%d failed: %s", msgIndex, delResp.c_str());
       }
-    } else if (!confirmed) {
-      // M6: Stop batch on first delivery failure so an outage does not block the device for minutes
-      logEvent("SMS", "Delivery failed for idx=%d -> stopping batch and backing off poll", msgIndex);
-      deliveryFailed = true;
+    } else if (res == pdu_core::SMS_REJECTED) {
+      uint8_t cnt = 0;
+      if (msgIndex >= 0 && msgIndex < SMS_SLOT_TRACK_MAX) {
+        if (g_smsRejectCounts[msgIndex] < 255) g_smsRejectCounts[msgIndex]++;
+        cnt = g_smsRejectCounts[msgIndex];
+      }
+      logEvent("SMS", "Server rejected idx=%d (%u/%u) -> skipping without blocking queue",
+               msgIndex, (unsigned)cnt, (unsigned)SMS_REJECT_QUARANTINE_THRESH);
+      continue;
+    } else {
+      // M6: Stop batch on transport/server outage so an outage does not block the device for minutes
+      logEvent("SMS", "Server unreachable for idx=%d -> stopping batch and backing off poll", msgIndex);
+      serverUnreachable = true;
       break;
     }
   }
 
-  if (deliveryFailed) {
+  if (serverUnreachable) {
     uint32_t nextBackoff = g_smsPollBackoffMs * 2UL;
     if (nextBackoff > 300000UL) nextBackoff = 300000UL;
     g_smsPollBackoffMs = nextBackoff;
@@ -4084,7 +4609,7 @@ static bool sendIcmpEchoProbe(IPAddress destIp, uint16_t ident, uint16_t seq, ui
   uint16_t csum = computeIcmpChecksum(pkt, sizeof(pkt));
   memcpy(&pkt[2], &csum, 2);
 
-  struct sockaddr_in toAddr = {0};
+  struct sockaddr_in toAddr = {};
   toAddr.sin_family = AF_INET;
   toAddr.sin_len = sizeof(toAddr);
   toAddr.sin_addr.s_addr = (uint32_t)destIp;
@@ -4100,7 +4625,7 @@ static bool sendIcmpEchoProbe(IPAddress destIp, uint16_t ident, uint16_t seq, ui
   uint8_t rxBuf[160];
   while (millis() - startMs < timeoutMs) {
     feedWatchdog();
-    struct sockaddr_in fromAddr = {0};
+    struct sockaddr_in fromAddr = {};
     socklen_t fromLen = sizeof(fromAddr);
     int n = lwip_recvfrom(sock, rxBuf, sizeof(rxBuf), 0, (struct sockaddr*)&fromAddr, &fromLen);
     if (n >= 28) {
@@ -4473,8 +4998,8 @@ static String runServerConnectionDiag() {
         IPAddress dummyIp;
         if (dummyIp.fromString(wsHost)) {
           rep += "     -> Note: URL uses raw IP (" + wsHost + ") instead of domain (e.g. sms.example.com), so X.509 CN/SAN hostname check fails unless 'Allow Self-Signed/Any Cert' is used or domain is configured.\n";
-        } else if (!isSystemTimeValid()) {
-          rep += "     -> Note: System clock is not synced yet, so X.509 certificate expiration check cannot pass.\n";
+        } else {
+          rep += "     -> Note: Check server hostname/SAN match and CA chain (mbedTLS in core 3.3.10 does not verify certificate dates).\n";
         }
       }
       strictClient.stop();
@@ -4649,7 +5174,44 @@ static bool isWebAuthorized() {
   return g_webServer.authenticate("admin", g_cfg.webPass.c_str());
 }
 
+// N9: Reject DNS-rebinding Host headers (e.g. attacker.example pointing at LAN IP)
+static bool isAllowedHost() {
+  String h = g_webServer.hostHeader();
+  h.trim();
+  h.toLowerCase();
+  if (h.isEmpty()) return false;
+  if (h.startsWith("[")) {
+    int rb = h.indexOf(']');
+    if (rb <= 1) return false;
+    h = h.substring(1, rb);
+  } else {
+    int colon = h.lastIndexOf(':');
+    if (colon > 0) h = h.substring(0, colon);
+  }
+  String dhcpHost = getDhcpHostname();
+  dhcpHost.toLowerCase();
+  if (h == "192.168.4.1" || h == dhcpHost || h == (dhcpHost + ".local")) return true;
+  if (WiFi.status() == WL_CONNECTED) {
+    String staIp = WiFi.localIP().toString();
+    staIp.toLowerCase();
+    if (staIp.length() > 0 && h == staIp) return true;
+    String v6g = getGlobalIpv6Str();
+    v6g.toLowerCase();
+    if (v6g.length() > 0 && h == v6g) return true;
+    String v6l = getLinkLocalIpv6Str();
+    v6l.toLowerCase();
+    if (v6l.length() > 0 && h == v6l) return true;
+  }
+  if (g_apActive) {
+    String apIp = WiFi.softAPIP().toString();
+    apIp.toLowerCase();
+    if (apIp.length() > 0 && h == apIp) return true;
+  }
+  return false;
+}
+
 static bool isSameOriginRequest(bool requireJsonContentType) {
+  if (!isAllowedHost()) return false;
   if (requireJsonContentType) {
     String ct = g_webServer.header("Content-Type");
     ct.trim();
@@ -4673,7 +5235,10 @@ static bool isSameOriginRequest(bool requireJsonContentType) {
 
 static bool requireWebAuth() {
   sendWebSecurityHeaders();
-  if (isWebAuthorized()) return true;
+  if (isWebAuthorized()) {
+    g_lastWebUiRequestMs = millis();
+    return true;
+  }
   g_webServer.requestAuthentication(BASIC_AUTH, "T-Call Relay Admin", "Authentication required");
   return false;
 }
@@ -4691,9 +5256,10 @@ static bool requireSensitiveWebAuth(bool checkCsrf, bool requireJsonContentType)
   }
   if (checkCsrf && !isSameOriginRequest(requireJsonContentType)) {
     g_webServer.send(403, "application/json",
-                     "{\"ok\":false,\"message\":\"Cross-origin or non-JSON request rejected\"}");
+                     "{\"ok\":false,\"message\":\"Cross-origin, disallowed Host, or non-JSON request rejected\"}");
     return false;
   }
+  g_lastWebUiRequestMs = millis();
   return true;
 }
 
@@ -4708,11 +5274,35 @@ static void setupWebServer() {
 
   g_webServer.on("/api/status", HTTP_GET, []() {
     if (!requireWebAuth()) return;
-    if (g_state.pmuI2cOk || g_state.adcBatValid) {
-      readPMUBattery(false);
-    }
     JsonDocument doc;
-    populateStatusJson(doc, nullptr);
+    // N9: While in first-run lock, expose only minimal setup fields (hide IMSI/IMEI/ICCID/URLs from LAN)
+    if (g_cfg.webPass.isEmpty()) {
+      bool wifiConn = (WiFi.status() == WL_CONNECTED);
+      String lanIp = wifiConn ? WiFi.localIP().toString() : "";
+      int effectiveRev = (g_state.detectedRev == 13 || g_state.detectedRev == 14) ? g_state.detectedRev : g_cfg.boardRev;
+      doc["fw_version"]         = FIRMWARE_VERSION;
+      doc["firmware_version"]   = FIRMWARE_VERSION;
+      doc["node_id"]            = g_cfg.nodeId;
+      doc["board_rev"]          = effectiveRev;
+      doc["board_revision"]     = (effectiveRev == 14) ? "v1.4" : "v1.3";
+      doc["wifi_connected"]     = wifiConn;
+      doc["ip"]                 = lanIp;
+      doc["local_ip"]           = lanIp;
+      doc["ap_active"]          = g_apActive;
+      doc["ap_ip"]              = g_apActive ? WiFi.softAPIP().toString() : "Off";
+      doc["ap_ssid"]            = String("T-Call-Relay-") + g_cfg.nodeId;
+      doc["uptime_s"]           = millis() / 1000;
+      doc["uptime_sec"]         = millis() / 1000;
+      doc["has_web_pass"]       = false;
+      doc["web_auth_enabled"]   = false;
+      doc["web_setup_required"] = true;
+      doc["signed_ota_enforced"]= (SIGNED_OTA_ENABLED != 0);
+    } else {
+      if (g_state.pmuI2cOk || g_state.adcBatValid) {
+        readPMUBattery(false);
+      }
+      populateStatusJson(doc, nullptr);
+    }
     String out;
     serializeJson(doc, out);
     g_webServer.send(200, "application/json", out);
@@ -4793,127 +5383,63 @@ static void setupWebServer() {
     if (firstRunSetup) {
       String initWebPass = doc["web_pass"] | "";
       initWebPass.trim();
-      if (initWebPass.length() < 8) {
+      if (initWebPass.length() < 8 || initWebPass.length() > 64) {
         g_webServer.send(403, "application/json",
-                         "{\"ok\":false,\"setup_required\":true,\"message\":\"First-run security lock: set a Web UI admin password (at least 8 characters) first.\"}");
+                         "{\"ok\":false,\"setup_required\":true,\"message\":\"First-run security lock: set a Web UI admin password (8-64 characters) first.\"}");
         return;
       }
       g_cfg.webPass = initWebPass;
       saveRuntimeConfig();
+      g_lastWebUiRequestMs = millis();
       logEvent("SEC", "Initial Web UI admin password configured via LAN UI");
       g_webServer.send(200, "application/json",
                        "{\"ok\":true,\"password_initialized\":true,\"message\":\"Admin password saved! Sign in as 'admin' to configure the device.\"}");
       return;
     }
 
-    const bool clearSimPin = (doc["clear_sim_pin"].is<bool>() && doc["clear_sim_pin"].as<bool>());
-    String newSimPin;
-    if (!clearSimPin && doc["sim_pin"].is<const char*>()) {
-      newSimPin = doc["sim_pin"].as<String>();
-      newSimPin.trim();
-      if (newSimPin.length() > 0 && !isValidSimPin(newSimPin)) {
-        g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"SIM PIN must be 4-8 digits\"}");
-        return;
-      }
+    // M10: Validate into a scratch copy before touching live g_cfg
+    RuntimeConfig next = g_cfg;
+    ConfigChangeFlags flags;
+    String valErr;
+    if (!applyConfigJson(doc, next, flags, valErr)) {
+      JsonDocument errDoc;
+      errDoc["ok"] = false;
+      errDoc["message"] = valErr;
+      String errOut;
+      serializeJson(errDoc, errOut);
+      g_webServer.send(400, "application/json", errOut);
+      return;
     }
 
-    const bool clearWebPass = (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>());
-    String newWebPass;
-    if (!clearWebPass && doc["web_pass"].is<const char*>()) {
-      newWebPass = doc["web_pass"].as<String>();
-      newWebPass.trim();
-      if (newWebPass.length() > 0 && newWebPass.length() < 8) {
-        g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"Web UI password must be at least 8 characters\"}");
-        return;
-      }
+    g_cfg = next;
+    bool nvsOk = saveRuntimeConfig();
+    g_lastWebUiRequestMs = millis();
+    if (!nvsOk) {
+      g_webServer.send(500, "application/json",
+                       "{\"ok\":false,\"message\":\"Failed to persist custom CA certificate to NVS flash\"}");
+      return;
     }
-
-    const String oldSsid     = g_cfg.wifiSsid;
-    const String oldPass     = g_cfg.wifiPass;
-    const String oldStaticIp = g_cfg.staticIp;
-    const String oldGateway  = g_cfg.gateway;
-    const String oldSubnet   = g_cfg.subnet;
-    const String oldDns1     = g_cfg.dns1;
-    const String oldDns2     = g_cfg.dns2;
-    const bool   oldIpv6     = g_cfg.enableIpv6;
-    const String oldNtp1     = g_cfg.ntpServer1;
-    const String oldNtp2     = g_cfg.ntpServer2;
-    const String oldNtpTz    = g_cfg.ntpTz;
-    const String oldOtaPass  = g_cfg.otaPass;
-
-    if (doc["wifi_ssid"].is<const char*>()) g_cfg.wifiSsid = doc["wifi_ssid"].as<String>();
-    String newPass = doc["wifi_pass"] | "";
-    if (newPass.length() > 0) g_cfg.wifiPass = newPass;
-
-    if (doc["static_ip"].is<const char*>())    g_cfg.staticIp       = doc["static_ip"].as<String>();
-    if (doc["gateway"].is<const char*>())      g_cfg.gateway        = doc["gateway"].as<String>();
-    if (doc["subnet"].is<const char*>())       g_cfg.subnet         = doc["subnet"].as<String>();
-    if (doc["dns1"].is<const char*>())         g_cfg.dns1           = doc["dns1"].as<String>();
-    if (doc["dns2"].is<const char*>())         g_cfg.dns2           = doc["dns2"].as<String>();
-    if (doc["ws_url"].is<const char*>())       g_cfg.serverWsUrl    = doc["ws_url"].as<String>();
-    if (doc["http_base"].is<const char*>())    g_cfg.serverHttpBase = doc["http_base"].as<String>();
-    if (doc["node_id"].is<const char*>())      g_cfg.nodeId         = doc["node_id"].as<String>();
-    if (clearSimPin) {
-      g_cfg.simPin = "";
-    } else if (newSimPin.length() > 0) {
-      g_cfg.simPin = newSimPin;
-    }
-    if (doc["ntp_server_1"].is<const char*>()) g_cfg.ntpServer1     = doc["ntp_server_1"].as<String>();
-    if (doc["ntp_server_2"].is<const char*>()) g_cfg.ntpServer2     = doc["ntp_server_2"].as<String>();
-    if (doc["ntp_tz"].is<const char*>())       g_cfg.ntpTz          = doc["ntp_tz"].as<String>();
-    if (doc["tls_insecure"].is<bool>())        g_cfg.tlsInsecure    = doc["tls_insecure"].as<bool>();
-    if (doc["ipv6_enabled"].is<bool>())        g_cfg.enableIpv6     = doc["ipv6_enabled"].as<bool>();
-    if (doc["custom_ca"].is<const char*>())    g_cfg.customCaPem    = doc["custom_ca"].as<String>();
-
-    String newKey = doc["api_key"] | "";
-    newKey.trim();
-    if (newKey.length() > 0) g_cfg.apiKey = newKey;
-    if (doc["clear_ota_pass"].is<bool>() && doc["clear_ota_pass"].as<bool>()) {
-      g_cfg.otaPass = "";
-    } else {
-      String newOta = doc["ota_pass"] | "";
-      newOta.trim();
-      if (newOta.length() > 0) g_cfg.otaPass = newOta;
-    }
-    if (clearWebPass) {
-      g_cfg.webPass = "";
-    } else if (newWebPass.length() > 0) {
-      g_cfg.webPass = newWebPass;
-    }
-    bool apPassRotated = false;
-    if (doc["rotate_ap_pass"].is<bool>() && doc["rotate_ap_pass"].as<bool>()) {
-      g_cfg.apPass = generateRandomApPass();
-      apPassRotated = true;
+    if (flags.apPassRotated) {
       logEvent("SEC", "Rescue SoftAP passphrase rotated via Web UI");
     }
-    if (doc["board_rev"].is<int>()) g_cfg.boardRev = doc["board_rev"].as<int>();
-
-    saveRuntimeConfig();
-    if (oldOtaPass != g_cfg.otaPass && WiFi.status() == WL_CONNECTED) {
+    if (flags.simPinChanged) {
+      g_pinTriedThisEpisode = false;
+    }
+    if (flags.otaChanged && WiFi.status() == WL_CONNECTED) {
       initArduinoOTA();
     }
-    logEvent("CFG", "Saved config (ws=%s, tls_insecure=%d, web_auth=%d, custom_ca=%u B)",
-             g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0,
+    logEvent("CFG", "Saved config (node=%s, ws=%s, tls_insecure=%d, web_auth=%d, custom_ca=%u B)",
+             g_cfg.nodeId.c_str(), g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0,
              g_cfg.webPass.length() > 0 ? 1 : 0, (unsigned)g_cfg.customCaPem.length());
 
-    const bool wifiChanged = (oldSsid != g_cfg.wifiSsid) ||
-                             (oldPass != g_cfg.wifiPass) ||
-                             (oldStaticIp != g_cfg.staticIp) ||
-                             (oldGateway != g_cfg.gateway) ||
-                             (oldSubnet != g_cfg.subnet) ||
-                             (oldDns1 != g_cfg.dns1) ||
-                             (oldDns2 != g_cfg.dns2) ||
-                             (oldIpv6 != g_cfg.enableIpv6) ||
-                             (WiFi.status() != WL_CONNECTED && g_cfg.wifiSsid.length() > 0);
-    const bool ntpChanged = (oldNtp1 != g_cfg.ntpServer1) ||
-                            (oldNtp2 != g_cfg.ntpServer2) ||
-                            (oldNtpTz != g_cfg.ntpTz);
+    const bool wifiReconnectNeeded = flags.wifiChanged || flags.dnsChanged ||
+                                     (WiFi.status() != WL_CONNECTED && g_cfg.wifiSsid.length() > 0);
 
     JsonDocument res;
     res["ok"] = true;
-    res["message"] = wifiChanged
+    res["message"] = wifiReconnectNeeded
       ? "Configuration saved to NVS! Reconnecting Wi-Fi & WSS..."
-      : (apPassRotated
+      : (flags.apPassRotated
           ? "Configuration saved to NVS! Rescue AP passphrase rotated (takes effect on next AP start)."
           : "Configuration saved to NVS! Reconnecting WSS...");
     if (g_cfg.webPass.length() > 0) {
@@ -4930,10 +5456,10 @@ static void setupWebServer() {
     wsStopClient();
     g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
     g_lastWsAttemptMs = millis() - g_wsBackoffMs - 1;
-    if (ntpChanged) {
+    if (flags.ntpChanged) {
       configureNtpTime(false);
     }
-    if (wifiChanged && g_cfg.wifiSsid.length() > 0) {
+    if (wifiReconnectNeeded && g_cfg.wifiSsid.length() > 0) {
       g_pendingWifiReconnect = true;
       g_pendingWifiReconnectAt = millis() + 400;
     } else {
@@ -5299,15 +5825,16 @@ void setup() {
   Serial.println("=============================================================");
 
   initHardwareWatchdog();
+  initRtcOfflineBackoff();
   loadRuntimeConfig();
   Serial.printf("[SEC] Rescue SoftAP SSID='T-Call-Relay-%s' WPA2 Pass='%s' | TLS=%s | WebAuth=%s | SignedOTA=%s\n",
                 g_cfg.nodeId.c_str(), g_cfg.apPass.c_str(),
                 g_cfg.tlsInsecure ? "INSECURE" : "STRICT",
                 g_cfg.webPass.length() > 0 ? "ENABLED" : "FIRST_RUN_LOCK",
                 SIGNED_OTA_ENABLED ? "ENFORCED" : "OPTIONAL");
-  logEvent("BOOT", "Node '%s' booted (FW %s, reason: %s, CA bundle: %u B)",
+  logEvent("BOOT", "Node '%s' booted (FW %s, reason: %s, offline_reboots=%lu, CA bundle: %u B)",
            g_cfg.nodeId.c_str(), FIRMWARE_VERSION, g_bootResetReason.c_str(),
-           (unsigned)g_activeCaPemBundle.length());
+           (unsigned long)s_rtcOfflineReboots, (unsigned)g_activeCaPemBundle.length());
   initPMU();
   // Allow slow-ramping 5V USB adapters to stabilize before SIM800 power-on surge
   for (int i = 0; i < 10; i++) {
@@ -5346,14 +5873,34 @@ static void serviceQueuedUrcs() {
       ringSeen = true;
     } else if (line.startsWith("+CMTI:") || line.startsWith("+CMT:")) {
       g_newSmsUrcPending = true;
-    } else if (line == "RDY" || line == "Call Ready" || line == "SMS Ready") {
-      logEvent("SIM800", "Unsolicited modem restart URC: '%s' -> scheduling re-init", line.c_str());
-      g_modemRestartPending = true;
+    } else if (line == "RDY") {
+      // N4: Only treat RDY as an unsolicited restart if no modem init finished in the last 20s
+      if (millis() - g_lastModemInitDoneMs > 20000UL) {
+        logEvent("SIM800", "Unsolicited modem restart URC: 'RDY' -> scheduling re-init");
+        g_modemRestartPending = true;
+      }
+    } else if (line == "Call Ready" || line == "SMS Ready") {
+      // N4: Normal post-boot/post-SIM-unlock notifications — only re-apply SMS profile, no full re-init
+      g_simSmsConfigured = false;
     } else if (line.startsWith("UNDER-VOLTAGE") || line.startsWith("OVER-VOLTAGE") ||
                line.startsWith("NORMAL POWER DOWN")) {
-      logEvent("PWR", "SIM800 voltage/power URC: %s", line.c_str());
-      g_lastWatchdogEvent = "SIM800 URC: " + line;
-      reportModemEventToServer("sim800_power_urc", line);
+      // N11: Rate-limit repeated power/voltage URCs so a sagging battery does not flood log & server
+      unsigned long nowUrc = millis();
+      if (g_lastPowerUrcReportMs == 0 || (nowUrc - g_lastPowerUrcReportMs >= 60000UL)) {
+        String detail = line;
+        if (g_suppressedPowerUrcs > 0) {
+          detail += " (+" + String(g_suppressedPowerUrcs) + " suppressed in last 60s)";
+        }
+        logEvent("PWR", "SIM800 voltage/power URC: %s", detail.c_str());
+        g_lastWatchdogEvent = "SIM800 URC: " + line;
+        reportModemEventToServer("sim800_power_urc", detail);
+        g_lastPowerUrcReportMs = nowUrc;
+        g_suppressedPowerUrcs = 0;
+        g_lastPowerUrcLine = line;
+      } else {
+        g_suppressedPowerUrcs++;
+        g_lastPowerUrcLine = line;
+      }
     } else if (line.startsWith("+CPIN:")) {
       String st = line.substring(6);
       st.trim();
@@ -5459,11 +6006,15 @@ void loop() {
     }
 
     const bool apClientsActive = (g_apActive && WiFi.softAPgetStationNum() > 0);
-    // Layer 4 Wi-Fi Offline Watchdog: reboot cleanly after 5m offline if no user is on Rescue AP
+    // Layer 4 Wi-Fi Offline Watchdog (N3): RTC-backed exponential backoff (5, 15, 30, 60m)
+    uint32_t wifiRebootDelay = offlineRebootDelayMs(WIFI_OFFLINE_REBOOT_MS);
     if (g_cfg.wifiSsid.length() > 0 && !apClientsActive &&
-        (now - g_wifiStaDisconnectedMs >= WIFI_OFFLINE_REBOOT_MS)) {
-      logEvent("WDT", "Wi-Fi STA offline >5m (0 AP clients) -> rebooting ESP32");
-      Serial.println("[WDT-WIFI] STA offline >5m with 0 Rescue AP clients -> rebooting...");
+        (now - g_wifiStaDisconnectedMs >= wifiRebootDelay)) {
+      s_rtcOfflineReboots++;
+      logEvent("WDT", "Wi-Fi STA offline >%lum (0 AP clients, backoff #%lu) -> rebooting ESP32",
+               (unsigned long)(wifiRebootDelay / 60000UL), (unsigned long)s_rtcOfflineReboots);
+      Serial.printf("[WDT-WIFI] STA offline >%lum -> rebooting (offline_reboots=%lu)...\n",
+                    (unsigned long)(wifiRebootDelay / 60000UL), (unsigned long)s_rtcOfflineReboots);
       delay(150);
       ESP.restart();
     }
@@ -5528,6 +6079,7 @@ void loop() {
       g_lastWsAttemptMs = now;
       if (wsConnect()) {
         g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
+        s_rtcOfflineReboots = 0;
         sendHeartbeatTelemetry();
       } else {
         uint32_t nextBackoff = (g_wsBackoffMs >= 30000UL) ? WS_BACKOFF_MAX_MS : (g_wsBackoffMs * 2UL);
@@ -5538,12 +6090,17 @@ void loop() {
     wsPollIncoming();
     replayDeferredServerCommands();
 
-    // Layer 4 Server Offline Watchdog: recover wedged lwIP/DNS/IPv6 state after 10m with no server contact
+    // Layer 4 Server Offline Watchdog (N3): RTC-backed backoff (10, 30, 60, 120m) + pause while LAN UI active
     const bool apClientsActive = (g_apActive && WiFi.softAPgetStationNum() > 0);
-    if (!g_wsConnected && !g_cfg.serverWsUrl.isEmpty() && !apClientsActive &&
-        (now - g_lastServerContactMs >= SERVER_OFFLINE_REBOOT_MS)) {
-      logEvent("WDT", "No server WS/HTTP contact >10m while Wi-Fi up (0 AP clients) -> rebooting ESP32");
-      Serial.println("[WDT-NET] Server unreachable >10m -> rebooting ESP32...");
+    const bool webUiRecentlyActive = (g_lastWebUiRequestMs != 0 && (now - g_lastWebUiRequestMs < 300000UL));
+    uint32_t srvRebootDelay = offlineRebootDelayMs(SERVER_OFFLINE_REBOOT_MS);
+    if (!g_wsConnected && !g_cfg.serverWsUrl.isEmpty() && !apClientsActive && !webUiRecentlyActive &&
+        (now - g_lastServerContactMs >= srvRebootDelay)) {
+      s_rtcOfflineReboots++;
+      logEvent("WDT", "No server WS/HTTP contact >%lum (backoff #%lu) -> rebooting ESP32",
+               (unsigned long)(srvRebootDelay / 60000UL), (unsigned long)s_rtcOfflineReboots);
+      Serial.printf("[WDT-NET] Server unreachable >%lum -> rebooting (offline_reboots=%lu)...\n",
+                    (unsigned long)(srvRebootDelay / 60000UL), (unsigned long)s_rtcOfflineReboots);
       delay(150);
       ESP.restart();
     }

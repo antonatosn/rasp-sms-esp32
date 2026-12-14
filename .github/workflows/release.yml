@@ -21,6 +21,9 @@ jobs:
   build-and-release:
     name: Compile ESP32 Firmware, Attest & Publish Release
     runs-on: ubuntu-latest
+    env:
+      ESP32_CORE_VERSION: "3.3.10"
+      ARDUINOJSON_VERSION: "7.4.3"
     permissions:
       contents: write
       id-token: write
@@ -54,8 +57,8 @@ jobs:
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.10
-          arduino-cli lib install "ArduinoJson@7.4.3"
+          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+          arduino-cli lib install "ArduinoJson@${ARDUINOJSON_VERSION}"
 
       - name: Compile LILYGO T-Call ESP32 Firmware
         env:
@@ -74,7 +77,7 @@ jobs:
           trap cleanup EXIT
 
           SIGNED_OTA=false
-          SIGN_TOOL="$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/bin_signing.py"
+          SIGN_TOOL="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/bin_signing.py"
           if [[ -n "${OTA_SIGNING_PRIVATE_KEY_PEM:-}" ]]; then
             echo "OTA_SIGNING_PRIVATE_KEY_PEM secret present — enabling ECDSA-P256 Signed OTA."
             if ! python3 -c 'import cryptography' 2>/dev/null; then

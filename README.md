@@ -42,25 +42,36 @@ flowchart LR
 ## Key Features
 
 ### 1. On-Device Web Portal & Wi-Fi Rescue AP (`Port 80`)
-- **Zero-Hardcoding Setup**: All settings (`WIFI_SSID`, `WIFI_PASSWORD`, `SERVER_WS_URL`, `SERVER_HTTP_BASE`, `TCALL_NODE_ID`, `TCALL_API_KEY`, `SIM_PIN`, `NTP`, `Board Revision`) are stored in **ESP32 NVS Flash (`Preferences`)**.
-- **Rescue SoftAP (`LILYGO-TCALL-<node_id>`)**: Always reachable at `http://192.168.4.1/` (with captive portal DNS) even if Wi-Fi is not configured or your router is down, and on your LAN at `http://<esp32-lan-ip>/`.
+- **Zero-Hardcoding Setup**: All settings (`WIFI_SSID`, `WIFI_PASSWORD`, `SERVER_WS_URL`, `SERVER_HTTP_BASE`, `TCALL_NODE_ID`, `TCALL_API_KEY`, `SIM_PIN`, `NTP`, `Board Revision`) are stored in **ESP32 NVS Flash (`Preferences`)** with atomic validation (`node_id` 1–19 chars from `[A-Za-z0-9_-]`, IPv4/URL checks, NVS blob custom CA up to 16 KB).
+- **WPA2 Rescue SoftAP (`T-Call-Relay-<node_id>`)**: Starts automatically whenever Wi-Fi STA is unconfigured or offline >60s (and disables automatically after 60s of stable STA with 0 AP clients; briefly pauses every 3rd offline reconnect attempt for full-channel STA scans). Protected with a random per-device 12-char WPA2-PSK key generated using ESP32 hardware TRNG — printed on the serial console at boot and visible in the authenticated Web UI / server `get_config`.
+- **First-Run Web UI Security Lock**: Until a Web UI admin password (`admin`, min 8 characters) is configured, `/api/config` (except setting the initial password), `/api/logs`, `/api/diag`, `/api/ca`, `/api/wifi_scan`, and OTA endpoints return `403`, `/api/status` exposes only minimal setup fields, and Host/Origin checks guard against CSRF & DNS rebinding.
 - **Wi-Fi Network Scanner**: Scan nearby 2.4 GHz access points directly from the on-device Web UI.
 
 ### 2. Interactive SIM800 & Hardware Diagnostic Console
-- **Live Telemetry**: SIM800 UART state, `AT+CPIN?`, `IMSI`, `ICCID`, `IMEI`, Carrier (`AT+COPS?`), Cellular Registration (`AT+CREG?`), RF Signal (`CSQ` & `dBm`), SIM SMS slots (`used / total`), PMU chip (`AXP192` / `IP5306`), Battery `mV` & `%`, NTP/Cellular time, and Watchdog counters.
+- **Live Telemetry**: SIM800 UART state, `AT+CPIN?`, `IMSI`, `ICCID`, `IMEI`, Carrier (`AT+COPS?`), Cellular Registration (`AT+CREG?`), RF Signal (`CSQ` & `dBm`), SIM SMS slots (`used / total`), PMU chip (`AXP192` / `IP5306`), Battery `mV` & `%`, NTP/Cellular time, stack high-water mark, quarantined SMS count, and Watchdog counters.
 - **One-Click Full SIM Diagnostic Suite**: 11-step automated hardware and cellular verification report (`UART`, `ATI`, `VBAT Brownout Check`, `CPIN`, `IMSI/ICCID/IMEI`, `RF Antenna CSQ Check`, `CREG`, `COPS`, `SMSC`, `CPMS`, `CCLK`).
 - **Interactive Tools**: Raw `AT` commands, `USSD` codes (`*100#`), direct test SMS, `PWKEY` pulse, GPIO hard-reset SIM800, or reboot ESP32.
 
 ### 3. 4-Layer Watchdog & Self-Healing System
-1. **ESP32 Hardware Task Watchdog (`esp_task_wdt`, 30s)** — automatic MCU reboot if TCP/TLS or parser stalls.
-2. **SIM800 UART Liveness Watchdog** — wakes via `MODEM_PWKEY` (`GPIO 4`) at 3 timeouts, full GPIO power-cycle (`MODEM_POWER_ON` `GPIO 23` + PMU re-init + `RST`) at 5 timeouts, and full ESP32 restart after 3 failed hard resets.
-3. **Cellular Registration Watchdog** — issues `AT+CFUN=1,1` if unregistered >3 min, escalating to GPIO power-cycle after 6 min.
-4. **Wi-Fi & Server WebSocket Watchdog** — detects silent/half-open `ws://`/`wss://` sockets (>65s) and reconnects while keeping the Rescue AP active.
+1. **ESP32 Hardware Task Watchdog (`esp_task_wdt`, 30s)** — automatic MCU reboot if TCP/TLS or parser stalls; all TLS connect/handshake/write timeouts are bounded well under 30s.
+2. **SIM800 UART Liveness Watchdog** — wakes via `MODEM_PWKEY` (`GPIO 4`) at 3 timeouts, battery-safe 3.0s `MODEM_RST` + `MODEM_POWER_ON` power-cycle at 5 timeouts, and full ESP32 restart after 3 failed hard resets.
+3. **SIM & Cellular Registration Watchdog** — safely unlocks `SIM PIN` via `AT+SPIC` guard (never risks PUK lockout) and recovers unregistered cellular stacks with doubling backoff (3 → 6 → 12 → … → 60 min).
+4. **Wi-Fi & Server WebSocket Watchdog** — detects silent/half-open `ws://`/`wss://` sockets (>65s), reconnects with exponential backoff, preserves custom DNS across DHCP renewals, and triggers clean RTC-backed backoff reboots during prolonged Wi-Fi (5/15/30/60 min) or server (10/30/60/120 min) outages when no Rescue AP or LAN Web UI user is active.
 
 ### 4. Secure Transport (`wss://` / `https://`), Triple OTA & NTP
-- Built-in public Root CA bundle + custom CA support via NVS.
-- **Triple OTA**: Direct `.bin` upload (`/api/ota/upload`), HTTP/HTTPS URL pull (`/api/ota/pull` or server `ota_update` WS command), and `ArduinoOTA` (`<node_id>.local:3232`).
-- Dual SNTP sync with SIM800 NITZ (`AT+CLTS=1` / `AT+CCLK?`) fallback.
+- Strict TLS verification **enabled by default** (`TLS_INSECURE_SKIP_VERIFY 0`) using the built-in Root CA bundle + custom PEM CA blob in NVS (note: mbedTLS in core 3.3.10 verifies chain & hostname, not certificate dates).
+- **Triple OTA (with opt-in ECDSA-P256 Signed OTA)**:
+  - Direct `.bin` upload (`/api/ota/upload`, sends `X-OTA-Size` header required when Signed OTA `-DUPDATE_SIGN` is enabled).
+  - HTTP/HTTPS URL pull (`/api/ota/pull` or server `ota_update` WS command) with streaming SHA-256 verification.
+  - `ArduinoOTA` (`<hostname>.local:3232`) — **disabled by default until an OTA password is set**.
+- Dual SNTP sync with HTTP `Date` header and SIM800 NITZ (`AT+CLTS=1` / `AT+CCLK?`) clock fallbacks.
+
+### Upgrading from 2.7.x to 2.8.x
+- **Update `rasp-sms-backend` first** so `sms_undecodable`, `modem_event`, `sent_at`, and stable `event_id` idempotency are supported.
+- **Note the Rescue AP WPA2 passphrase** (shown in the serial boot banner and in the authenticated Web UI / `get_config`) before relying on the Rescue AP — the AP is no longer open.
+- **Set a Web UI admin password (min 8 chars)** if you did not have one; config, logs, diagnostics, and OTA remain locked (`403`) until set.
+- **ArduinoOTA** stays disabled until an OTA password is configured.
+- Existing devices retain their NVS `tls_insecure` setting on upgrade; freshly flashed devices default to strict TLS verification.
 
 ---
 

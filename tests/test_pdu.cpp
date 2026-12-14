@@ -69,7 +69,49 @@ int main() {
   assert(!pdu_core::isValidUssdCode(""));
   assert(!pdu_core::isValidUssdCode("*100#\"\r\nAT"));
 
-  // 6. Malformed / truncated PDUs fail safely without UB or OOB reads
+  // 6. N6: Cell Broadcast / USSD DCS decoding (numeric replies on GSM-7 DCS 15 must NOT become UCS-2!)
+  assert(!pdu_core::isUssdDcsUcs2(15));
+  assert(pdu_core::isUssdDcsUcs2(72));    // 0x48 = general coding UCS-2
+  assert(pdu_core::isUssdDcsUcs2(0x11));  // language-prefixed UCS-2
+  assert(pdu_core::decodeUssdReply("1234", 15) == "1234");
+  assert(pdu_core::decodeUssdReply("20241231", 15) == "20241231");
+  assert(pdu_core::decodeUssdReply("Balance 12.50 EUR", 15) == "Balance 12.50 EUR");
+  assert(pdu_core::decodeUssdReply("00420061006C", 72) == "Bal");
+  assert(pdu_core::decodeUssdReply("0065006E004F004B", 0x11) == "OK");
+
+  // 7. M10 / L10: Configuration validators (node_id, ws_url, http_base, IPv4, NTP, custom CA)
+  assert(pdu_core::isValidNodeId("tcall-1"));
+  assert(pdu_core::isValidNodeId("node_12345678901234")); // 19 chars -> 32-byte SSID
+  assert(!pdu_core::isValidNodeId(""));
+  assert(!pdu_core::isValidNodeId("node_123456789012345")); // 20 chars -> overflows 32-byte SSID
+  assert(!pdu_core::isValidNodeId("bad id"));
+  assert(!pdu_core::isValidNodeId("bad\r\nid"));
+  assert(pdu_core::isValidWsUrl(""));
+  assert(pdu_core::isValidWsUrl("wss://sms.example.com/api/esp32/ws"));
+  assert(pdu_core::isValidWsUrl("ws://192.168.1.10:8000/ws"));
+  assert(!pdu_core::isValidWsUrl("https://sms.example.com"));
+  assert(!pdu_core::isValidWsUrl("wss://bad host/ws"));
+  assert(pdu_core::isValidHttpBase(""));
+  assert(pdu_core::isValidHttpBase("https://sms.example.com"));
+  assert(!pdu_core::isValidHttpBase("ftp://sms.example.com"));
+  assert(pdu_core::isValidIpv4(""));
+  assert(pdu_core::isValidIpv4("1.1.1.1"));
+  assert(pdu_core::isValidIpv4("192.168.4.1"));
+  assert(pdu_core::isValidIpv4("255.255.255.0"));
+  assert(!pdu_core::isValidIpv4("256.1.1.1"));
+  assert(!pdu_core::isValidIpv4("1.2.3"));
+  assert(!pdu_core::isValidIpv4("1.2.3.4.5"));
+  assert(!pdu_core::isValidIpv4("1.2.3.4 "));
+  assert(pdu_core::isValidNtpHost("pool.ntp.org"));
+  assert(!pdu_core::isValidNtpHost("pool ntp.org"));
+  assert(pdu_core::isValidNtpTz("EET-2EEST,M3.5.0/3,M10.5.0/4"));
+  assert(!pdu_core::isValidNtpTz("UTC0\nBAD"));
+  assert(pdu_core::isValidCustomCaPem(""));
+  assert(pdu_core::isValidCustomCaPem("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"));
+  assert(!pdu_core::isValidCustomCaPem("not a pem cert"));
+  assert(!pdu_core::isValidCustomCaPem(std::string(20000, 'A')));
+
+  // 8. Malformed / truncated PDUs fail safely without UB or OOB reads
   {
     pdu_core::DecodedPdu d;
     assert(!pdu_core::decodeDeliverPdu("", d));

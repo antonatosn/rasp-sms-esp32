@@ -16,6 +16,9 @@ jobs:
   esp32-build:
     name: Arduino CLI Build (LILYGO T-Call ESP32)
     runs-on: ubuntu-latest
+    env:
+      ESP32_CORE_VERSION: "3.3.10"
+      ARDUINOJSON_VERSION: "7.4.3"
     permissions:
       contents: read
 
@@ -33,16 +36,60 @@ jobs:
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.10
-          arduino-cli lib install "ArduinoJson@7.4.3"
+          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+          arduino-cli lib install "ArduinoJson@${ARDUINOJSON_VERSION}"
 
-      - name: Compile lilygo_tcall_relay Sketch
+      - name: Compile lilygo_tcall_relay Sketch (strict --warnings all)
         run: |
+          set -euo pipefail
           arduino-cli compile \
+            --warnings all \
             --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs,FlashSize=4M \
             --output-dir lilygo_tcall_relay/build \
-            lilygo_tcall_relay
+            lilygo_tcall_relay 2>&1 | tee /tmp/compile_unsigned.log
+          if grep -E "lilygo_tcall_relay.*\bwarning:" /tmp/compile_unsigned.log; then
+            echo "ERROR: Sketch compiled with warnings!" >&2
+            exit 1
+          fi
           ls -lh lilygo_tcall_relay/build/*.bin
+
+      - name: Verify Signed-OTA Build (-DUPDATE_SIGN) & ECDSA-P256 Verification
+        run: |
+          set -euo pipefail
+          if ! python3 -c 'import cryptography' 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          fi
+          SIGN_TOOL="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/bin_signing.py"
+          KEY_PATH="$RUNNER_TEMP/ci_ephemeral_ota_key.pem"
+          PUB_PEM="$RUNNER_TEMP/ci_ephemeral_ota_pub.pem"
+          PUB_HDR="$RUNNER_TEMP/ci_ephemeral_ota_pub.h"
+          cleanup() {
+            rm -f "$KEY_PATH" "$PUB_PEM" "$PUB_HDR" \
+              lilygo_tcall_relay/ota_public_key.h \
+              lilygo_tcall_relay/build_opt.h
+          }
+          trap cleanup EXIT
+          python3 "$SIGN_TOOL" --generate-key ecdsa-p256 --out "$KEY_PATH"
+          python3 "$SIGN_TOOL" --extract-pubkey "$KEY_PATH" --out "$PUB_PEM"
+          cp "$PUB_HDR" lilygo_tcall_relay/ota_public_key.h
+          printf '%s\n' '-DUPDATE_SIGN' > lilygo_tcall_relay/build_opt.h
+          arduino-cli compile \
+            --warnings all \
+            --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs,FlashSize=4M \
+            --output-dir lilygo_tcall_relay/build_signed \
+            lilygo_tcall_relay 2>&1 | tee /tmp/compile_signed.log
+          if grep -E "lilygo_tcall_relay.*\bwarning:" /tmp/compile_signed.log; then
+            echo "ERROR: Signed-OTA sketch compiled with warnings!" >&2
+            exit 1
+          fi
+          python3 "$SIGN_TOOL" \
+            --bin lilygo_tcall_relay/build_signed/lilygo_tcall_relay.ino.bin \
+            --key "$KEY_PATH" \
+            --out "$RUNNER_TEMP/ci_signed_ota.bin"
+          python3 "$SIGN_TOOL" \
+            --verify "$RUNNER_TEMP/ci_signed_ota.bin" \
+            --pubkey "$PUB_PEM"
 
   host-tests-and-fuzz:
     name: Host C++17 Unit Tests & libFuzzer (ASan/UBSan)

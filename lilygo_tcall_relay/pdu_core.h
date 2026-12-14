@@ -18,6 +18,12 @@ enum SmsAlphabet : uint8_t {
   ALPHA_UCS2 = 2,
 };
 
+enum SmsDeliveryResult : uint8_t {
+  SMS_DELIVERED = 0,
+  SMS_REJECTED = 1,
+  SMS_UNREACHABLE = 2,
+};
+
 struct DecodedPdu {
   std::string sender;
   std::string text;
@@ -406,6 +412,112 @@ inline std::string decodeUcs2BeHex(const std::string& hexStr) {
     if (cp != 0) appendUtf8Codepoint(static_cast<uint32_t>(cp), out);
   }
   return out;
+}
+
+// N6: Cell Broadcast / USSD DCS (3GPP TS 23.038 section 5):
+// Only decode USSD body as UCS-2 when DCS explicitly specifies UCS-2 (0x11 language-prefixed
+// or 0x40..0x7F general coding group with alphabet bits 3..2 == 10, e.g. 0x48 = 72).
+inline bool isUssdDcsUcs2(int dcs) {
+  if (dcs < 0 || dcs > 255) return false;
+  return (dcs == 0x11) || (((dcs & 0xC0) == 0x40) && ((dcs & 0x0C) == 0x08));
+}
+
+inline std::string decodeUssdReply(const std::string& body, int dcs) {
+  if (!isUssdDcsUcs2(dcs) || !isPureUcs2Hex(body)) {
+    return body;
+  }
+  std::string decoded = decodeUcs2BeHex(body);
+  if (decoded.empty()) return body;
+  // DCS 0x11 prefixes the message with a 2-character ISO-639 language code
+  if (dcs == 0x11 && decoded.size() > 2 &&
+      std::isalpha(static_cast<unsigned char>(decoded[0])) &&
+      std::isalpha(static_cast<unsigned char>(decoded[1]))) {
+    decoded = decoded.substr(2);
+    trimInPlace(decoded);
+  }
+  return decoded;
+}
+
+// M10 / L10: Shared configuration validators (used by both /api/config and WS set_config)
+inline bool isValidNodeId(const std::string& s) {
+  // "T-Call-Relay-" (13) + 19 == 32 bytes (IEEE 802.11 max SSID length)
+  if (s.empty() || s.size() > 19) return false;
+  for (char c : s) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (!std::isalnum(uc) && c != '-' && c != '_') return false;
+  }
+  return true;
+}
+
+inline bool hasControlOrSpace(const std::string& s) {
+  for (char c : s) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (uc <= 0x20 || uc >= 0x7F) return true;
+  }
+  return false;
+}
+
+inline bool isValidWsUrl(const std::string& s) {
+  if (s.empty()) return true;
+  if (s.size() > 200 || hasControlOrSpace(s)) return false;
+  bool okScheme = (s.rfind("wss://", 0) == 0 && s.size() > 6) ||
+                  (s.rfind("ws://", 0) == 0 && s.size() > 5);
+  return okScheme;
+}
+
+inline bool isValidHttpBase(const std::string& s) {
+  if (s.empty()) return true;
+  if (s.size() > 200 || hasControlOrSpace(s)) return false;
+  bool okScheme = (s.rfind("https://", 0) == 0 && s.size() > 8) ||
+                  (s.rfind("http://", 0) == 0 && s.size() > 7);
+  return okScheme;
+}
+
+inline bool isValidIpv4(const std::string& s) {
+  if (s.empty()) return true;
+  if (s.size() < 7 || s.size() > 15) return false;
+  int parts = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    if (parts >= 4) return false;
+    if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+    int val = 0;
+    int digits = 0;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+      val = val * 10 + (s[i] - '0');
+      digits++;
+      if (digits > 3 || val > 255) return false;
+      i++;
+    }
+    parts++;
+    if (i < s.size()) {
+      if (s[i] != '.') return false;
+      i++;
+      if (i == s.size()) return false;
+    }
+  }
+  return parts == 4;
+}
+
+inline bool isValidNtpHost(const std::string& s) {
+  if (s.empty() || s.size() > 128 || hasControlOrSpace(s)) return false;
+  return true;
+}
+
+inline bool isValidNtpTz(const std::string& s) {
+  if (s.empty() || s.size() > 64) return false;
+  for (char c : s) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (uc < 0x20 || uc >= 0x7F) return false;
+  }
+  return true;
+}
+
+inline bool isValidCustomCaPem(const std::string& s) {
+  if (s.empty()) return true;
+  if (s.size() > 16384) return false;
+  return (s.find("-----BEGIN CERTIFICATE-----") != std::string::npos) &&
+         (s.find("-----END CERTIFICATE-----") != std::string::npos);
 }
 
 }  // namespace pdu_core

@@ -721,7 +721,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
               <div class="form-grid cols-2">
                 <div class="field span-2"><label for="cf_ws">WebSocket URL (ws:// or wss://)</label><input class="input mono" id="cf_ws" placeholder="wss://sms.example.com/api/esp32/ws"></div>
                 <div class="field span-2"><label for="cf_http">HTTP base URL (fallback &amp; OTA)</label><input class="input mono" id="cf_http" placeholder="https://sms.example.com"></div>
-                <div class="field"><label for="cf_node">Node ID</label><input class="input mono" id="cf_node" placeholder="tcall01"></div>
+                <div class="field"><label for="cf_node">Node ID <span class="xs subtle">(1-19 chars: A-Z, 0-9, -, _)</span></label><input class="input mono" id="cf_node" maxlength="19" placeholder="tcall-1"></div>
                 <div class="field"><label for="cf_key">Server API key (X-ESP32-Key)</label><input class="input mono" id="cf_key" type="password" placeholder="Leave blank to keep existing"></div>
                 <div class="field span-2">
                   <label for="cf_tls">TLS certificate verification</label>
@@ -731,9 +731,13 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                   </select>
                 </div>
                 <div class="field span-2">
-                  <label for="cf_ca">Custom Root CA certificate (optional PEM)</label>
-                  <textarea class="textarea mono" id="cf_ca" rows="3" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
-                  <span class="field-hint">Built-in bundle: ISRG Root X1/X2/YE, GTS Root R1, DigiCert Global Root G2.</span>
+                  <label for="cf_ca">Custom Root CA certificate (optional PEM) <span class="xs subtle" id="cf_ca_state"></span></label>
+                  <textarea class="textarea mono" id="cf_ca" rows="3" placeholder="-----BEGIN CERTIFICATE-----" oninput="state.caDirty=true"></textarea>
+                  <label class="row" id="cf_clear_ca_wrap" hidden style="gap:6px;align-items:center;margin-top:4px;cursor:pointer">
+                    <input type="checkbox" id="cf_clear_ca">
+                    <span class="sm">Clear saved custom CA on save</span>
+                  </label>
+                  <span class="field-hint">Built-in bundle: ISRG Root X1/X2/YE, GTS Root R1, DigiCert Global Root G2. Stored as NVS blob (up to 16 KB).</span>
                 </div>
               </div>
             </div>
@@ -865,6 +869,7 @@ const state = {
   tab: 'overview',
   status: null,
   cfgLoaded: false,
+  caDirty: false,
   busy: false,
   logs: [],
   filtered: [],
@@ -1110,9 +1115,14 @@ async function loadStatus() {
     setText('cf_pin_state', hasSimPin ? '(saved)' : '(none)');
     const clrPinWrap = $('cf_clear_pin_wrap');
     if (clrPinWrap) clrPinWrap.hidden = !hasSimPin;
+    const hasCustomCa = Boolean(d.has_custom_ca);
+    setText('cf_ca_state', hasCustomCa ? ('(saved: ' + (d.custom_ca_len || 0) + ' B)') : '(none)');
+    const clrCaWrap = $('cf_clear_ca_wrap');
+    if (clrCaWrap) clrCaWrap.hidden = !hasCustomCa;
 
-    if (!state.cfgLoaded) {
+    if (!state.cfgLoaded && !setupLocked) {
       state.cfgLoaded = true;
+      state.caDirty = false;
       $('cf_ssid').value = d.wifi_ssid || '';
       $('cf_static_ip').value = d.cfg_static_ip || '';
       $('cf_gateway').value = d.cfg_gateway || '';
@@ -1122,7 +1132,7 @@ async function loadStatus() {
       $('cf_ipv6').value = d.ipv6_enabled === false ? '0' : '1';
       $('cf_ws').value = d.ws_url || '';
       $('cf_http').value = d.http_base || '';
-      $('cf_node').value = d.node_id || 'tcall01';
+      $('cf_node').value = d.node_id || 'tcall-1';
       $('cf_tls').value = d.tls_insecure ? '1' : '0';
       $('cf_ntp1').value = d.ntp_server_1 || 'pool.ntp.org';
       $('cf_ntp2').value = d.ntp_server_2 || '';
@@ -1134,6 +1144,7 @@ async function loadStatus() {
           if (caRes.ok) {
             const caData = await caRes.json();
             $('cf_ca').value = caData.custom_ca || '';
+            state.caDirty = false;
           }
         } catch (e) {}
       }
@@ -1470,7 +1481,7 @@ async function saveConfig() {
     http_base: $('cf_http').value.trim(),
     node_id: $('cf_node').value.trim(),
     tls_insecure: $('cf_tls').value === '1',
-    custom_ca: $('cf_ca').value.trim(),
+    clear_custom_ca: Boolean($('cf_clear_ca') && $('cf_clear_ca').checked),
     clear_sim_pin: Boolean($('cf_clear_pin') && $('cf_clear_pin').checked),
     api_key: $('cf_key').value.trim(),
     ota_pass: $('cf_otapass').value.trim(),
@@ -1485,6 +1496,10 @@ async function saveConfig() {
   };
   const newSimPin = $('cf_pin').value.trim();
   if (newSimPin) body.sim_pin = newSimPin;
+  if (state.caDirty) {
+    const caVal = $('cf_ca').value.trim();
+    if (caVal) body.custom_ca = caVal;
+  }
   try {
     const r = await fetch('/api/config', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
@@ -1504,6 +1519,8 @@ async function saveConfig() {
     $('cf_webpass').value = '';
     if ($('cf_clear_webpass')) $('cf_clear_webpass').checked = false;
     if ($('cf_rotate_ap_pass')) $('cf_rotate_ap_pass').checked = false;
+    if ($('cf_clear_ca')) $('cf_clear_ca').checked = false;
+    state.caDirty = false;
     if (d.password_initialized) {
       setTimeout(() => location.reload(), 900);
       return;

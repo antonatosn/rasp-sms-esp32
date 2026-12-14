@@ -29,6 +29,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   }
   (void)pdu_core::isValidSimPin(raw);
   (void)pdu_core::isValidUssdCode(raw);
+  (void)pdu_core::decodeUssdReply(raw, static_cast<int>(data[0]));
+  (void)pdu_core::isValidNodeId(raw);
+  (void)pdu_core::isValidWsUrl(raw);
+  (void)pdu_core::isValidHttpBase(raw);
+  (void)pdu_core::isValidIpv4(raw);
+  (void)pdu_core::isValidNtpHost(raw);
+  (void)pdu_core::isValidNtpTz(raw);
+  (void)pdu_core::isValidCustomCaPem(raw);
 
   // 3. UTF-8 -> UCS-2BE hex encoder & recipient BCD encoder
   std::string ucs2Hex;
