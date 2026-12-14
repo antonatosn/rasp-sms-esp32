@@ -157,11 +157,12 @@ int main() {
     assert(pdu_core::buildSubmitPdus("+3069000000", greekCaps, 0x12, b));
     assert(b.useGsm7 && b.fullPdus.size() == 1);
 
-    // M8: Emoji surrogate pair on UCS-2 part boundary (66 UCS-2 units + emoji + 1 unit) must NOT split high/low surrogate
+    // M8: Emoji surrogate pair on UCS-2 part boundary (66 UCS-2 units + emoji + 5 units = 73 > 70 -> 2 parts)
+    // must NOT split high/low surrogate across part 1 (66 units) and part 2 (starts with D83D DE00)
     std::string msgEmoji;
     for (int i = 0; i < 66; i++) msgEmoji += "\xCE\xB1"; // lowercase alpha -> forces UCS-2
-    msgEmoji += "\xF0\x9F\x98\x80"; // 😀 (D83D DE00 = 2 UTF-16 units)
-    msgEmoji += "\xCE\xB2";         // beta
+    msgEmoji += "\xF0\x9F\x98\x80";                      // 😀 (D83D DE00 = 2 UTF-16 units)
+    for (int i = 0; i < 5; i++) msgEmoji += "\xCE\xB2";  // 5 betas -> total 73 > 70
     assert(pdu_core::buildSubmitPdus("+3069000000", msgEmoji, 0x22, b));
     assert(!b.useGsm7 && b.fullPdus.size() == 2);
     // Part 1 ends cleanly at 66 units (UDL = 6 + 132 = 138 = 0x8A), Part 2 contains D83DDE00 intact
