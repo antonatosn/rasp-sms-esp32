@@ -734,7 +734,17 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <div class="field"><label for="cf_ntp1">Primary NTP</label><input class="input mono" id="cf_ntp1" placeholder="pool.ntp.org"></div>
                 <div class="field"><label for="cf_ntp2">Secondary NTP</label><input class="input mono" id="cf_ntp2" placeholder="time.google.com"></div>
                 <div class="field"><label for="cf_tz">POSIX timezone</label><input class="input mono" id="cf_tz" placeholder="UTC0"></div>
-                <div class="field"><label for="cf_pin">SIM PIN</label><input class="input mono" id="cf_pin" placeholder="Empty if none"></div>
+                <div class="field">
+                  <label for="cf_pin">SIM PIN <span class="xs subtle" id="cf_pin_state"></span></label>
+                  <input class="input mono" id="cf_pin" type="password" inputmode="numeric" placeholder="Leave blank to keep">
+                </div>
+                <div class="field" id="cf_clear_pin_wrap" hidden>
+                  <label for="cf_clear_pin">Clear SIM PIN</label>
+                  <label class="row" style="gap:6px;align-items:center;min-height:32px;cursor:pointer">
+                    <input type="checkbox" id="cf_clear_pin">
+                    <span class="sm">Clear saved SIM PIN on save</span>
+                  </label>
+                </div>
                 <div class="field">
                   <label for="cf_rev">Board revision</label>
                   <select class="select" id="cf_rev">
@@ -1053,6 +1063,10 @@ async function loadStatus() {
     setText('cf_webpass_state', webAuthOn ? '(Basic Auth: admin)' : '(open on LAN)');
     const clrWrap = $('cf_clear_webpass_wrap');
     if (clrWrap) clrWrap.hidden = !webAuthOn;
+    const hasSimPin = Boolean(d.has_sim_pin);
+    setText('cf_pin_state', hasSimPin ? '(saved)' : '(none)');
+    const clrPinWrap = $('cf_clear_pin_wrap');
+    if (clrPinWrap) clrPinWrap.hidden = !hasSimPin;
 
     if (!state.cfgLoaded) {
       state.cfgLoaded = true;
@@ -1353,7 +1367,7 @@ async function saveConfig() {
     node_id: $('cf_node').value.trim(),
     tls_insecure: $('cf_tls').value === '1',
     custom_ca: $('cf_ca').value.trim(),
-    sim_pin: $('cf_pin').value.trim(),
+    clear_sim_pin: Boolean($('cf_clear_pin') && $('cf_clear_pin').checked),
     api_key: $('cf_key').value.trim(),
     ota_pass: $('cf_otapass').value.trim(),
     web_pass: $('cf_webpass').value.trim(),
@@ -1363,6 +1377,8 @@ async function saveConfig() {
     ntp_tz: $('cf_tz').value.trim(),
     board_rev: parseInt($('cf_rev').value, 10)
   };
+  const newSimPin = $('cf_pin').value.trim();
+  if (newSimPin) body.sim_pin = newSimPin;
   try {
     const r = await fetch('/api/config', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
@@ -1373,6 +1389,8 @@ async function saveConfig() {
     }
     msg.textContent = d.message || 'Saved';
     toast(d.message || 'Configuration saved to NVS');
+    $('cf_pin').value = '';
+    if ($('cf_clear_pin')) $('cf_clear_pin').checked = false;
     $('cf_pass').value = '';
     $('cf_key').value = '';
     $('cf_otapass').value = '';

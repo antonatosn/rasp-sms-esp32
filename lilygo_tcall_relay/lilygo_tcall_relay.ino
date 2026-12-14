@@ -47,6 +47,7 @@
 #include <lwip/netdb.h>
 #include <lwip/dns.h>
 #include "mbedtls/base64.h"
+#include "mbedtls/sha1.h"
 #include "mbedtls/sha256.h"
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/error.h"
@@ -61,7 +62,7 @@
   #define WEB_ADMIN_PASSWORD ""
 #endif
 
-#define FIRMWARE_VERSION     "2.7.4-webui-auth"
+#define FIRMWARE_VERSION     "2.7.5-reliability"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -216,6 +217,11 @@ MrY=
 #define NTP_RESYNC_INTERVAL_MS    3600000UL // Re-check NTP every 1h
 #define RESCUE_AP_IDLE_OFF_MS     60000UL   // Turn off Rescue SoftAP 60s after STA connects (if 0 AP clients)
 #define RESCUE_AP_RESTORE_MS      60000UL   // Re-enable Rescue SoftAP if STA disconnected >60s
+#define WIFI_RETRY_INTERVAL_MS    20000UL   // Escalating STA reconnect interval while offline
+#define WIFI_AP_PAUSE_SCAN_MS     15000UL   // Pause SoftAP briefly during full-channel STA scan
+#define WIFI_OFFLINE_REBOOT_MS    300000UL  // 5 min without Wi-Fi (0 AP clients) -> clean reboot
+#define SERVER_OFFLINE_REBOOT_MS  600000UL  // 10 min without WS/HTTP contact (0 AP clients) -> clean reboot
+#define WS_BACKOFF_MAX_MS         60000UL   // Max WebSocket reconnect backoff (60s + jitter)
 
 // ============================================================================
 // Runtime Configuration (Persisted in NVS Preferences)
@@ -320,6 +326,8 @@ static String           g_wsRemoteIp             = "";
 static bool             g_gotGlobalIpv6Logged    = false;
 
 static unsigned long    g_lastWsAttemptMs        = 0;
+static uint32_t         g_wsBackoffMs            = WS_RECONNECT_INTERVAL_MS;
+static unsigned long    g_lastServerContactMs    = 0;
 static unsigned long    g_lastHeartbeatMs        = 0;
 static unsigned long    g_lastSmsPollMs          = 0;
 static unsigned long    g_lastPmuPollMs          = 0;
@@ -330,6 +338,8 @@ static uint8_t          g_adcUsbLowStreak        = 0;
 static uint8_t          g_adcUsbHighStreak       = 0;
 static unsigned long    g_lastWsRxMs             = 0;
 static unsigned long    g_lastWifiRetryMs        = 0;
+static uint32_t         g_wifiRetryCount         = 0;
+static unsigned long    g_apPausedUntilMs        = 0;
 static unsigned long    g_wifiStaConnectedMs     = 0;
 static unsigned long    g_wifiStaDisconnectedMs  = 0;
 static bool             g_pendingWifiReconnect   = false;
@@ -700,6 +710,7 @@ static bool resolveHostFamily(const String& host, int af, IPAddress& outIp) {
 
 static bool resolveHostDualStack(const String& host, IPAddress& outPrimary, IPAddress& outFallback, bool& hasFallback) {
   hasFallback = false;
+  feedWatchdog();
 #if CONFIG_LWIP_IPV6
   if (host.indexOf(':') >= 0) {
     return resolveHostFamily(host, AF_INET6, outPrimary);
@@ -707,7 +718,9 @@ static bool resolveHostDualStack(const String& host, IPAddress& outPrimary, IPAd
   if (g_cfg.enableIpv6 && hasGlobalIpv6()) {
     IPAddress v6, v4;
     bool ok6 = resolveHostFamily(host, AF_INET6, v6);
+    feedWatchdog();
     bool ok4 = resolveHostFamily(host, AF_INET, v4);
+    feedWatchdog();
     if (ok6) {
       outPrimary = v6;
       if (ok4) {
@@ -726,10 +739,15 @@ static bool resolveHostDualStack(const String& host, IPAddress& outPrimary, IPAd
   return resolveHostFamily(host, AF_INET, outPrimary);
 }
 
+static void applyTlsTimeouts(WiFiClientSecure& client, uint32_t ioTimeoutMs, uint32_t handshakeSec) {
+  client.setConnectionTimeout(ioTimeoutMs); // NetworkClient::_timeout: TCP connect, socket I/O, TLS write spin
+  client.setHandshakeTimeout(handshakeSec); // mbedTLS handshake loop timeout (seconds)
+  client.setTimeout(ioTimeoutMs);           // Stream helpers such as readBytes()
+}
+
 static bool connectTlsToIp(WiFiClientSecure& client, const IPAddress& ip, uint16_t port,
                            const String& sniHost, bool insecure, uint32_t timeoutMs) {
-  client.setTimeout(timeoutMs);
-  client.setHandshakeTimeout(10);
+  applyTlsTimeouts(client, timeoutMs, 10);
   const char* caPtr = nullptr;
   if (insecure) {
     client.setInsecure();
@@ -738,7 +756,18 @@ static bool connectTlsToIp(WiFiClientSecure& client, const IPAddress& ip, uint16
     client.setCACert(g_activeCaPemBundle.c_str());
     caPtr = g_activeCaPemBundle.c_str();
   }
-  return client.connect(ip, port, sniHost.c_str(), caPtr, nullptr, nullptr) != 0;
+  feedWatchdog();
+  bool ok = client.connect(ip, port, sniHost.c_str(), caPtr, nullptr, nullptr) != 0;
+  feedWatchdog();
+  return ok;
+}
+
+static bool isValidSimPin(const String& pin) {
+  if (pin.length() < 4 || pin.length() > 8) return false;
+  for (size_t i = 0; i < pin.length(); i++) {
+    if (!isDigit(pin[i])) return false;
+  }
+  return true;
 }
 
 static void applyWifiStationConfig() {
@@ -1433,6 +1462,7 @@ void initSim800Modem() {
   sendAT("ATE0", 1000);            // Disable command echo
   sendAT("AT+CMEE=2", 1000);       // Verbose error reporting
   sendAT("AT+CLTS=1", 1000);       // Enable NITZ cellular network time sync
+  sendAT("AT+CSCLK=0", 1000);      // Keep SIM800 awake (prevent IP5306 light-load shutoff)
   sendAT("AT+IPR=115200", 1000);   // Lock fixed 115200 baud (disable autobaud)
   sendAT("AT&W", 1500);            // Persist base profile in SIM800 NVRAM
 
@@ -1932,6 +1962,10 @@ bool sendSmsPdu(const String& recipient, const String& text, String& outError, J
       delay(5);
     }
     if (!gotPrompt) {
+      SerialAT.write(0x1B); // ESC: abort pending AT+CMGS input mode
+      delay(200);
+      while (SerialAT.available()) SerialAT.read();
+      sendAT("AT", 1000);
       outError = "SIM800 did not return '>' prompt: " + promptResp;
       return false;
     }
@@ -2125,6 +2159,30 @@ static bool parseWsUrl(const String& url, bool& isSecure, String& host, uint16_t
   return host.length() > 0;
 }
 
+static bool wsUpgradeOk(const String& headers, const char* b64Key) {
+  if (!headers.startsWith("HTTP/1.1 101 ") && !headers.startsWith("HTTP/1.1 101\r")) {
+    return false;
+  }
+  // RFC 6455 section 4.2.2: Sec-WebSocket-Accept = base64(SHA-1(key + GUID))
+  String src = String(b64Key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  unsigned char sha[20];
+  mbedtls_sha1((const unsigned char*)src.c_str(), src.length(), sha);
+  unsigned char expect[32] = {0};
+  size_t olen = 0;
+  mbedtls_base64_encode(expect, sizeof(expect), &olen, sha, sizeof(sha));
+
+  String lower = headers;
+  lower.toLowerCase();
+  int p = lower.indexOf("\r\nsec-websocket-accept:");
+  if (p < 0) return false;
+  int vs = p + 23; // strlen("\r\nsec-websocket-accept:")
+  int ve = headers.indexOf("\r\n", vs);
+  if (ve < 0) return false;
+  String got = headers.substring(vs, ve);
+  got.trim();
+  return got == String((const char*)expect);
+}
+
 static bool wsConnect() {
   if (WiFi.status() != WL_CONNECTED || g_cfg.serverWsUrl.isEmpty()) return false;
   String host, path;
@@ -2232,13 +2290,14 @@ static bool wsConnect() {
 
   unsigned long start = millis();
   String headers;
+  headers.reserve(512);
   while (millis() - start < 5000) {
     feedWatchdog();
     while (g_wsStream->available()) {
       headers += (char)g_wsStream->read();
-      if (headers.endsWith("\r\n\r\n")) break;
+      if (headers.endsWith("\r\n\r\n") || headers.length() >= 2048) break;
     }
-    if (headers.endsWith("\r\n\r\n")) break;
+    if (headers.endsWith("\r\n\r\n") || headers.length() >= 2048) break;
     delay(5);
   }
 
@@ -2248,10 +2307,11 @@ static bool wsConnect() {
   int firstLineEnd = headers.indexOf('\r');
   String statusLine = (firstLineEnd > 0) ? headers.substring(0, firstLineEnd) : "(no HTTP response)";
 
-  if (headers.indexOf("101") >= 0) {
+  if (wsUpgradeOk(headers, (const char*)b64Key)) {
     g_wsConnected = true;
     g_wsRemoteIp = connectedIp.toString();
     g_lastWsRxMs = millis();
+    g_lastServerContactMs = g_lastWsRxMs;
     g_lastWsConnectMs = (uint32_t)connMs;
     g_lastWsDnsMs = (uint32_t)dnsMs;
     g_wsConnectCount++;
@@ -2297,15 +2357,22 @@ static bool wsSendFrame(uint8_t finOpcode, const String& payload) {
   }
   hlen += 4;
 
-  g_wsStream->write(header, hlen);
+  if (g_wsStream->write(header, hlen) != hlen) {
+    wsStopClient();
+    return false;
+  }
   uint8_t chunk[128];
   size_t sent = 0;
   while (sent < len) {
+    feedWatchdog();
     size_t n = min((size_t)sizeof(chunk), len - sent);
     for (size_t i = 0; i < n; i++) {
       chunk[i] = ((uint8_t)payload[sent + i]) ^ mask[(sent + i) & 3];
     }
-    g_wsStream->write(chunk, n);
+    if (g_wsStream->write(chunk, n) != n) {
+      wsStopClient();
+      return false;
+    }
     sent += n;
   }
   return true;
@@ -2340,7 +2407,8 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
   if (fullUrl.startsWith("https://")) {
     WiFiClientSecure secClient;
     configureTlsClient(secClient);
-    secClient.setTimeout(3);
+    secClient.setConnectionTimeout(2500);
+    secClient.setHandshakeTimeout(8);
     if (http.begin(secClient, fullUrl)) {
       http.addHeader("Content-Type", "application/json");
       if (g_cfg.nodeId.length() > 0) http.addHeader("X-ESP32-Node", g_cfg.nodeId);
@@ -2364,7 +2432,9 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
       http.end();
     }
   }
-  if (code < 0) {
+  if (code > 0) {
+    g_lastServerContactMs = millis();
+  } else if (code < 0) {
     logEvent("HTTP", "POST %s failed: %s (%d)", fullUrl.c_str(), http.errorToString(code).c_str(), code);
   }
   feedWatchdog();
@@ -2398,8 +2468,8 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
   feedWatchdog();
 
   HTTPClient http;
-  http.setConnectTimeout(6000);
-  http.setTimeout(25000);
+  http.setConnectTimeout(5000);
+  http.setTimeout(12000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   const char* hdrKeys[] = {"X-Firmware-SHA256"};
   http.collectHeaders(hdrKeys, 1);
@@ -2409,6 +2479,8 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
   bool begun = false;
   if (binUrl.startsWith("https://")) {
     configureTlsClient(secClient);
+    secClient.setConnectionTimeout(5000);
+    secClient.setHandshakeTimeout(8);
     begun = http.begin(secClient, binUrl);
   } else {
     begun = http.begin(plainClient, binUrl);
@@ -2675,6 +2747,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["locate_remaining_sec"] = getLocateRemainingSec();
   doc["has_web_pass"]       = (g_cfg.webPass.length() > 0);
   doc["web_auth_enabled"]   = (g_cfg.webPass.length() > 0);
+  doc["has_sim_pin"]        = (g_cfg.simPin.length() > 0);
 }
 
 static void setAxp192LocateLed(bool enable) {
@@ -2765,9 +2838,22 @@ static void sendHeartbeatTelemetry() {
   }
 }
 
-static bool reportInboundSmsToServer(const String& sender, const String& text,
+static String smsEventId(int simIndex, const String& pduHex, const String& fallbackKey) {
+  String scope = g_state.imsi.length() ? g_state.imsi
+               : (g_state.imei.length() ? g_state.imei : g_cfg.nodeId);
+  String src = scope + ":" + String(simIndex) + ":" + (pduHex.length() ? pduHex : fallbackKey);
+  unsigned char h[32];
+  mbedtls_sha256((const unsigned char*)src.c_str(), src.length(), h, 0);
+  char out[33];
+  for (int i = 0; i < 16; i++) {
+    snprintf(out + i * 2, 3, "%02x", h[i]);
+  }
+  return String("sms-") + out;
+}
+
+static bool reportInboundSmsToServer(int msgIndex, const String& sender, const String& text,
                                      const String& pduHex, const String& udhHex, const String& smsc) {
-  String eventId = g_cfg.nodeId + "-" + String(millis()) + "-" + String(++g_smsEventSeq);
+  String eventId = smsEventId(msgIndex, pduHex, sender + "|" + text);
   JsonDocument doc;
   doc["type"]      = "sms_received";
   doc["event_id"]  = eventId;
@@ -2883,6 +2969,8 @@ static void handleServerMessage(const String& payload) {
   if (type == "at") {
     String cmd = doc["cmd"] | (doc["command"] | "ATI");
     uint32_t timeoutMs = doc["timeout_ms"] | 4000;
+    if (timeoutMs < 100UL) timeoutMs = 100UL;
+    if (timeoutMs > 60000UL) timeoutMs = 60000UL;
     String resp = sendAT(cmd, timeoutMs);
     JsonDocument ack;
     ack["type"]     = "cmd_result";
@@ -2908,20 +2996,83 @@ static void handleServerMessage(const String& payload) {
     return;
   }
 
-  if (type == "flush_sim") {
-    int beforeUsed = g_state.simUsed;
-    sendAT("AT+CMGD=1,4", 5000);
+  auto executeSafeFlushSim = [&](bool forceDelete, JsonDocument& ackOut) {
     refreshModemTelemetry();
-    int deleted = max(0, beforeUsed - g_state.simUsed);
+    int beforeUsed = g_state.simUsed;
+    // Deliver and delete everything possible via the normal ACKed path first (M5)
+    pollSimSmsMessages();
+    refreshModemTelemetry();
+    int afterPollUsed = g_state.simUsed;
+    int deliveredDeleted = max(0, beforeUsed - afterPollUsed);
+
+    if (afterPollUsed == 0) {
+      ackOut["ok"]                  = true;
+      ackOut["deleted"]             = deliveredDeleted;
+      ackOut["undelivered_deleted"] = 0;
+      ackOut["sim_used"]            = g_state.simUsed;
+      ackOut["sim_size"]            = g_state.simTotal;
+      ackOut["report"]              = "Polled and delivered all stored SMS. Deleted: " + String(deliveredDeleted) +
+                                      " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+      return;
+    }
+
+    // Preserve raw PDUs of any undelivered messages in the result before deciding on delete
+    String cmgl = sendAT("AT+CMGL=4", 5000);
+    JsonArray remPdus = ackOut["remaining_pdus"].to<JsonArray>();
+    int pPos = 0;
+    int pCount = 0;
+    while (pCount < 20) {
+      int hdr = cmgl.indexOf("+CMGL:", pPos);
+      if (hdr < 0) break;
+      int lineEnd = cmgl.indexOf('\n', hdr);
+      if (lineEnd < 0) break;
+      int pduStart = lineEnd + 1;
+      int pduEnd = cmgl.indexOf('\n', pduStart);
+      if (pduEnd < 0) pduEnd = cmgl.length();
+      String pduLine = cmgl.substring(pduStart, pduEnd);
+      pduLine.trim();
+      if (pduLine.length() > 0) {
+        remPdus.add(pduLine);
+        pCount++;
+      }
+      pPos = pduEnd + 1;
+    }
+
+    if (!forceDelete) {
+      ackOut["ok"]                    = false;
+      ackOut["error"]                 = "Undelivered SMS remain on SIM; pass force=true to delete them";
+      ackOut["deleted"]               = deliveredDeleted;
+      ackOut["undelivered_remaining"] = afterPollUsed;
+      ackOut["undelivered_deleted"]   = 0;
+      ackOut["sim_used"]              = afterPollUsed;
+      ackOut["sim_size"]              = g_state.simTotal;
+      ackOut["report"]                = "Delivered " + String(deliveredDeleted) + " SMS, but " + String(afterPollUsed) +
+                                        " undelivered SMS remain on SIM (raw PDUs attached). Re-run with force=true to wipe.";
+      return;
+    }
+
+    String cmgdResp = sendAT("AT+CMGD=1,4", 5000);
+    bool cmgdOk = (cmgdResp.indexOf("OK") >= 0);
+    refreshModemTelemetry();
+    int totalDeleted = max(0, beforeUsed - g_state.simUsed);
+    int undeliveredDeleted = max(0, afterPollUsed - g_state.simUsed);
+    ackOut["ok"]                  = cmgdOk;
+    if (!cmgdOk) ackOut["error"]  = "AT+CMGD=1,4 failed: " + cmgdResp;
+    ackOut["deleted"]             = totalDeleted;
+    ackOut["undelivered_deleted"] = undeliveredDeleted;
+    ackOut["sim_used"]            = g_state.simUsed;
+    ackOut["sim_size"]            = g_state.simTotal;
+    ackOut["report"]              = "Force-flushed SIM SMS storage. Delivered: " + String(deliveredDeleted) +
+                                    " | Undelivered deleted: " + String(undeliveredDeleted) +
+                                    " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+  };
+
+  if (type == "flush_sim") {
+    bool forceDelete = doc["force"] | false;
     JsonDocument ack;
-    ack["type"]     = "cmd_result";
-    ack["cmd_id"]   = cmdId;
-    ack["ok"]       = true;
-    ack["deleted"]  = deleted;
-    ack["sim_used"] = g_state.simUsed;
-    ack["sim_size"] = g_state.simTotal;
-    ack["report"]   = "Flushed SIM SMS storage. Deleted: " + String(deleted) +
-                      " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+    ack["type"]   = "cmd_result";
+    ack["cmd_id"] = cmdId;
+    executeSafeFlushSim(forceDelete, ack);
     sendCmdAckToServer(ack);
     return;
   }
@@ -2992,6 +3143,7 @@ static void handleServerMessage(const String& payload) {
     ack["cmd_id"]        = cmdId;
     ack["ok"]            = true;
     ack["sim_pin"]       = g_cfg.simPin;
+    ack["has_sim_pin"]   = (g_cfg.simPin.length() > 0);
     ack["custom_ca"]     = g_cfg.customCaPem;
     ack["has_wifi_pass"] = (g_cfg.wifiPass.length() > 0);
     ack["has_api_key"]   = (g_cfg.apiKey.length() > 0);
@@ -3002,6 +3154,22 @@ static void handleServerMessage(const String& payload) {
   }
 
   if (type == "set_config") {
+    bool clearSimPin = (doc["clear_sim_pin"].is<bool>() && doc["clear_sim_pin"].as<bool>());
+    String candidatePin;
+    if (!clearSimPin && doc["sim_pin"].is<const char*>()) {
+      candidatePin = doc["sim_pin"].as<String>();
+      candidatePin.trim();
+      if (candidatePin.length() > 0 && !isValidSimPin(candidatePin)) {
+        JsonDocument ack;
+        ack["type"]   = "cmd_result";
+        ack["cmd_id"] = cmdId;
+        ack["ok"]     = false;
+        ack["error"]  = "SIM PIN must be 4-8 digits";
+        sendCmdAckToServer(ack);
+        return;
+      }
+    }
+
     bool wifiChanged = false;
     bool wsChanged   = false;
     bool ntpChanged  = false;
@@ -3059,9 +3227,10 @@ static void handleServerMessage(const String& payload) {
         wsChanged = true;
       }
     }
-    if (doc["sim_pin"].is<const char*>()) {
-      g_cfg.simPin = doc["sim_pin"].as<String>();
-      g_cfg.simPin.trim();
+    if (clearSimPin) {
+      g_cfg.simPin = "";
+    } else if (candidatePin.length() > 0) {
+      g_cfg.simPin = candidatePin;
     }
     if (doc["ntp_server_1"].is<const char*>()) {
       String v = doc["ntp_server_1"].as<String>();
@@ -3141,6 +3310,8 @@ static void handleServerMessage(const String& payload) {
     } else if (wsChanged) {
       delay(150);
       wsStopClient();
+      g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
+      g_lastWsAttemptMs = millis() - g_wsBackoffMs - 1;
     } else {
       sendHeartbeatTelemetry();
     }
@@ -3232,15 +3403,8 @@ static void handleServerMessage(const String& payload) {
       ack["locate_remaining_sec"] = getLocateRemainingSec();
       ack["led_gpio"] = LED_GPIO;
     } else if (action == "flush_sim") {
-      int beforeUsed = g_state.simUsed;
-      sendAT("AT+CMGD=1,4", 5000);
-      refreshModemTelemetry();
-      int deleted = max(0, beforeUsed - g_state.simUsed);
-      ack["deleted"]  = deleted;
-      ack["sim_used"] = g_state.simUsed;
-      ack["sim_size"] = g_state.simTotal;
-      ack["report"]   = "Flushed SIM SMS storage. Deleted: " + String(deleted) +
-                        " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+      bool forceDelete = doc["force"] | false;
+      executeSafeFlushSim(forceDelete, ack);
     } else if (action == "hard_reset" || action == "reset_modem" || action == "reinit") {
       hardResetSim800("Remote Server Diag Reset");
       ack["ok"]     = g_state.modemReady;
@@ -3268,13 +3432,8 @@ static void wsPollIncoming() {
     wsStopClient();
     return;
   }
-  // Layer 4 Watchdog: detect half-open TCP/TLS socket
-  if (millis() - g_lastWsRxMs > WS_STALE_TIMEOUT_MS) {
-    logEvent("WDT", "Server WebSocket stale (>65s silent), reconnecting...");
-    wsStopClient();
-    return;
-  }
 
+  // Drain any queued frames first so work >65s doesn't drop a live connection prematurely
   while (g_wsStream->available() >= 2) {
     feedWatchdog();
     uint8_t b0 = g_wsStream->read();
@@ -3328,11 +3487,22 @@ static void wsPollIncoming() {
     } else if (opcode == 0x9) {
       wsSendFrame(0x8A, payload);
       g_lastWsRxMs = millis();
+      g_lastServerContactMs = g_lastWsRxMs;
     } else if (opcode == 0xA) {
       g_lastWsRxMs = millis();
+      g_lastServerContactMs = g_lastWsRxMs;
     } else if (opcode == 0x1) {
+      g_lastWsRxMs = millis();
+      g_lastServerContactMs = g_lastWsRxMs;
       handleServerMessage(payload);
     }
+  }
+
+  // Layer 4 Watchdog: detect half-open TCP/TLS socket after draining buffered frames
+  if (g_wsConnected && (millis() - g_lastWsRxMs > WS_STALE_TIMEOUT_MS)) {
+    logEvent("WDT", "Server WebSocket stale (>65s silent), reconnecting...");
+    wsStopClient();
+    return;
   }
 }
 
@@ -3367,8 +3537,12 @@ void pollSimSmsMessages() {
       if (decodeDeliverPdu(pduLine, sender, text, udh, smsc)) {
         logEvent("SMS", "Inbound SMS idx=%d from=%s%s", msgIndex, sender.c_str(),
                  udh.length() > 0 ? " (multipart)" : "");
-        if (reportInboundSmsToServer(sender, text, pduLine, udh, smsc) && msgIndex >= 0) {
-          sendAT(String("AT+CMGD=") + String(msgIndex), 2000);
+        if (reportInboundSmsToServer(msgIndex, sender, text, pduLine, udh, smsc) && msgIndex >= 0) {
+          String delResp = sendAT(String("AT+CMGD=") + String(msgIndex), 5000);
+          if (delResp.indexOf("OK") < 0) {
+            delResp.trim();
+            logEvent("SMS", "Delete of idx=%d failed: %s", msgIndex, delResp.c_str());
+          }
         } else {
           logEvent("SMS", "Keeping SMS idx=%d on SIM (delivery not confirmed by server)", msgIndex);
         }
@@ -3503,6 +3677,7 @@ static String extractDefaultTargetHost(uint16_t* outPort = nullptr) {
 }
 
 static String runIcmpPingReport(String target, int count) {
+  count = constrain(count, 1, 20);
   target.trim();
   if (target.isEmpty()) target = extractDefaultTargetHost();
   if (WiFi.status() != WL_CONNECTED) return "[ERROR] Wi-Fi STA is not connected.";
@@ -3572,6 +3747,7 @@ static String runIcmpPingReport(String target, int count) {
 }
 
 static String runTracerouteReport(String target, int maxHops) {
+  maxHops = constrain(maxHops, 1, 30);
   target.trim();
   if (target.isEmpty()) target = extractDefaultTargetHost();
   if (WiFi.status() != WL_CONNECTED) return "[ERROR] Wi-Fi STA is not connected.";
@@ -4007,7 +4183,7 @@ static void setupWebServer() {
   g_webServer.on("/api/status", HTTP_GET, []() {
     if (!requireWebAuth()) return;
     if (g_state.pmuI2cOk || g_state.adcBatValid) {
-      readPMUBattery(true);
+      readPMUBattery(false);
     }
     JsonDocument doc;
     populateStatusJson(doc, nullptr);
@@ -4078,6 +4254,17 @@ static void setupWebServer() {
       return;
     }
 
+    const bool clearSimPin = (doc["clear_sim_pin"].is<bool>() && doc["clear_sim_pin"].as<bool>());
+    String newSimPin;
+    if (!clearSimPin && doc["sim_pin"].is<const char*>()) {
+      newSimPin = doc["sim_pin"].as<String>();
+      newSimPin.trim();
+      if (newSimPin.length() > 0 && !isValidSimPin(newSimPin)) {
+        g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"SIM PIN must be 4-8 digits\"}");
+        return;
+      }
+    }
+
     const String oldSsid     = g_cfg.wifiSsid;
     const String oldPass     = g_cfg.wifiPass;
     const String oldStaticIp = g_cfg.staticIp;
@@ -4102,7 +4289,11 @@ static void setupWebServer() {
     if (doc["ws_url"].is<const char*>())       g_cfg.serverWsUrl    = doc["ws_url"].as<String>();
     if (doc["http_base"].is<const char*>())    g_cfg.serverHttpBase = doc["http_base"].as<String>();
     if (doc["node_id"].is<const char*>())      g_cfg.nodeId         = doc["node_id"].as<String>();
-    if (doc["sim_pin"].is<const char*>())      g_cfg.simPin         = doc["sim_pin"].as<String>();
+    if (clearSimPin) {
+      g_cfg.simPin = "";
+    } else if (newSimPin.length() > 0) {
+      g_cfg.simPin = newSimPin;
+    }
     if (doc["ntp_server_1"].is<const char*>()) g_cfg.ntpServer1     = doc["ntp_server_1"].as<String>();
     if (doc["ntp_server_2"].is<const char*>()) g_cfg.ntpServer2     = doc["ntp_server_2"].as<String>();
     if (doc["ntp_tz"].is<const char*>())       g_cfg.ntpTz          = doc["ntp_tz"].as<String>();
@@ -4152,7 +4343,8 @@ static void setupWebServer() {
     g_webServer.client().flush();
 
     wsStopClient();
-    g_lastWsAttemptMs = millis() - WS_RECONNECT_INTERVAL_MS - 1;
+    g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
+    g_lastWsAttemptMs = millis() - g_wsBackoffMs - 1;
     if (ntpChanged) {
       configureNtpTime(false);
     }
@@ -4382,14 +4574,14 @@ static void startRescueAP() {
            apName.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
-static void stopRescueAP() {
+static void stopRescueAP(const char* reason = "STA stable >60s (0 AP clients)") {
   if (!g_apActive) return;
   g_dnsServer.stop();
   WiFi.softAPdisconnect(true);
   WiFi.setSleep(false);
   g_apActive = false;
-  Serial.println("[WIFI-AP] STA stable >60s -> Rescue SoftAP disabled (WIFI_STA mode)");
-  logEvent("WIFI", "STA stable >60s (0 AP clients) -> Rescue SoftAP disabled");
+  Serial.printf("[WIFI-AP] %s -> Rescue SoftAP disabled (WIFI_STA mode)\n", reason);
+  logEvent("WIFI", "%s -> Rescue SoftAP disabled", reason);
 }
 
 static void initWiFiAndPortal() {
@@ -4398,23 +4590,29 @@ static void initWiFiAndPortal() {
   // until the next DTIM beacon (~0.5 s on this AP), which slows TLS, WS commands and the
   // LAN UI. Set before WiFi.mode() so the STA_START handler applies it.
   WiFi.setSleep(false);
-  startRescueAP();
+  WiFi.setAutoReconnect(true);
   if (g_cfg.wifiSsid.length() > 0) {
+    // Boot in pure WIFI_STA first so SoftAP does not lock the radio to channel 1
+    // while scanning/joining the router after a power cycle or channel change.
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
     Serial.printf("[WIFI] Connecting to '%s' (DHCP Hostname='%s')...\n",
                   g_cfg.wifiSsid.c_str(), getDhcpHostname().c_str());
     applyWifiStationConfig();
     WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
     unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
       feedWatchdog();
       delay(250);
     }
     if (WiFi.status() == WL_CONNECTED) {
       g_wifiStaConnectedMs = millis();
       g_wifiStaDisconnectedMs = 0;
+      g_wifiRetryCount = 0;
+      g_apPausedUntilMs = 0;
       applyCustomDnsServers();
-      Serial.printf("[WIFI] Connected! Host='%s' | LAN Web UI: http://%s/ | AP UI: http://%s/\n",
-                    getDhcpHostname().c_str(), WiFi.localIP().toString().c_str(), WiFi.softAPIP().toString().c_str());
+      Serial.printf("[WIFI] Connected! Host='%s' | LAN Web UI: http://%s/\n",
+                    getDhcpHostname().c_str(), WiFi.localIP().toString().c_str());
       logEvent("WIFI", "Connected to '%s' (Host=%s, IP=%s, GW=%s, DNS=%s, RSSI=%d dBm)",
                g_cfg.wifiSsid.c_str(),
                getDhcpHostname().c_str(),
@@ -4427,7 +4625,9 @@ static void initWiFiAndPortal() {
     } else {
       g_wifiStaConnectedMs = 0;
       g_wifiStaDisconnectedMs = millis();
-      logEvent("WIFI", "Initial STA connect to '%s' timed out", g_cfg.wifiSsid.c_str());
+      g_lastWifiRetryMs = millis();
+      logEvent("WIFI", "Initial STA connect to '%s' timed out -> enabling Rescue SoftAP", g_cfg.wifiSsid.c_str());
+      startRescueAP();
       Serial.printf("[WIFI] Could not connect to '%s' yet. Configure via AP '%s' at http://%s/\n",
                     g_cfg.wifiSsid.c_str(), ("T-Call-Relay-" + g_cfg.nodeId).c_str(),
                     WiFi.softAPIP().toString().c_str());
@@ -4435,6 +4635,7 @@ static void initWiFiAndPortal() {
   } else {
     g_wifiStaConnectedMs = 0;
     g_wifiStaDisconnectedMs = millis();
+    startRescueAP();
     Serial.printf("[WIFI] No Wi-Fi SSID configured. Connect to AP 'T-Call-Relay-%s' and open http://192.168.4.1/\n",
                   g_cfg.nodeId.c_str());
   }
@@ -4456,10 +4657,16 @@ void setup() {
            g_cfg.nodeId.c_str(), FIRMWARE_VERSION, g_bootResetReason.c_str(),
            (unsigned)g_activeCaPemBundle.length());
   initPMU();
+  // Allow slow-ramping 5V USB adapters to stabilize before SIM800 power-on surge
+  for (int i = 0; i < 10; i++) {
+    feedWatchdog();
+    delay(100);
+  }
   initSim800Modem();
   initWiFiAndPortal();
   setupWebServer();
   g_bootHttpReadyMs = millis();
+  g_lastServerContactMs = millis();
   logEvent("MODEM", "SIM800 ready=%d, CPIN=%s, CREG=%s, Carrier=%s, CSQ=%d, VBAT=%dmV | PMU=%s %s (%d%%)",
            g_state.modemReady ? 1 : 0, g_state.cpinStatus.c_str(),
            g_state.cregRaw.c_str(), g_state.carrier.c_str(), g_state.csq,
@@ -4491,8 +4698,12 @@ void loop() {
 
   if (g_pendingWifiReconnect && (long)(now - g_pendingWifiReconnectAt) >= 0) {
     g_pendingWifiReconnect = false;
+    g_wifiRetryCount = 0;
+    g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
     if (g_cfg.wifiSsid.length() > 0) {
       logEvent("WIFI", "Applying updated Wi-Fi configuration for '%s'...", g_cfg.wifiSsid.c_str());
+      WiFi.disconnect(false, false);
+      delay(50);
       applyWifiStationConfig();
       WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
       applyCustomDnsServers();
@@ -4515,23 +4726,58 @@ void loop() {
     }
   }
   if (WiFi.status() != WL_CONNECTED) {
+    if (g_wsConnected) {
+      wsStopClient();
+    }
     g_wifiStaConnectedMs = 0;
     g_gotGlobalIpv6Logged = false;
     if (g_wifiStaDisconnectedMs == 0) {
       g_wifiStaDisconnectedMs = now;
+      g_wifiRetryCount = 0;
     }
-    if (!g_apActive && (g_cfg.wifiSsid.isEmpty() || (now - g_wifiStaDisconnectedMs >= RESCUE_AP_RESTORE_MS))) {
+
+    const bool apClientsActive = (g_apActive && WiFi.softAPgetStationNum() > 0);
+    // Layer 4 Wi-Fi Offline Watchdog: reboot cleanly after 5m offline if no user is on Rescue AP
+    if (g_cfg.wifiSsid.length() > 0 && !apClientsActive &&
+        (now - g_wifiStaDisconnectedMs >= WIFI_OFFLINE_REBOOT_MS)) {
+      logEvent("WDT", "Wi-Fi STA offline >5m (0 AP clients) -> rebooting ESP32");
+      Serial.println("[WDT-WIFI] STA offline >5m with 0 Rescue AP clients -> rebooting...");
+      delay(150);
+      ESP.restart();
+    }
+
+    const bool apScanPaused = (g_apPausedUntilMs != 0 && (long)(now - g_apPausedUntilMs) < 0);
+    if (!g_apActive && !apScanPaused &&
+        (g_cfg.wifiSsid.isEmpty() || (now - g_wifiStaDisconnectedMs >= RESCUE_AP_RESTORE_MS))) {
+      g_apPausedUntilMs = 0;
       startRescueAP();
     }
-    if (g_cfg.wifiSsid.length() > 0 && (now - g_lastWifiRetryMs > 20000)) {
+
+    if (g_cfg.wifiSsid.length() > 0 && (now - g_lastWifiRetryMs >= WIFI_RETRY_INTERVAL_MS)) {
       g_lastWifiRetryMs = now;
-      Serial.printf("[WIFI] Retrying STA connection to '%s'...\n", g_cfg.wifiSsid.c_str());
-      WiFi.reconnect();
+      g_wifiRetryCount++;
+      // Every 3rd retry, briefly drop Rescue SoftAP (if idle) so STA can scan all channels freely
+      if ((g_wifiRetryCount % 3 == 0) && g_apActive && !apClientsActive) {
+        stopRescueAP("Paused for full-channel STA scan");
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
+        g_apPausedUntilMs = now + WIFI_AP_PAUSE_SCAN_MS;
+      }
+      Serial.printf("[WIFI] Full STA reconnect attempt #%lu to '%s'...\n",
+                    (unsigned long)g_wifiRetryCount, g_cfg.wifiSsid.c_str());
+      WiFi.disconnect(false, false);
+      delay(50);
+      applyWifiStationConfig();
+      WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
     }
   } else {
     g_wifiStaDisconnectedMs = 0;
+    g_wifiRetryCount = 0;
+    g_apPausedUntilMs = 0;
     if (g_wifiStaConnectedMs == 0) {
       g_wifiStaConnectedMs = now;
+      g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
+      g_lastWsAttemptMs = now - g_wsBackoffMs - 1;
       applyCustomDnsServers();
       initArduinoOTA();
     }
@@ -4540,7 +4786,8 @@ void loop() {
       String v6 = getGlobalIpv6Str();
       logEvent("WIFI", "Acquired global IPv6 (SLAAC): %s", v6.c_str());
       if (!g_wsConnected) {
-        g_lastWsAttemptMs = now - WS_RECONNECT_INTERVAL_MS - 1;
+        g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
+        g_lastWsAttemptMs = now - g_wsBackoffMs - 1;
       }
     }
     if (g_apActive && (now - g_wifiStaConnectedMs >= RESCUE_AP_IDLE_OFF_MS)) {
@@ -4553,15 +4800,30 @@ void loop() {
     }
   }
 
-  // 4. Maintain WebSocket (ws:// or wss://) connection to FastAPI Server
+  // 4. Maintain WebSocket (ws:// or wss://) connection with exponential backoff + jitter
   if (WiFi.status() == WL_CONNECTED) {
-    if (!g_wsConnected && (now - g_lastWsAttemptMs > WS_RECONNECT_INTERVAL_MS)) {
+    if (!g_wsConnected && (now - g_lastWsAttemptMs > g_wsBackoffMs)) {
       g_lastWsAttemptMs = now;
       if (wsConnect()) {
+        g_wsBackoffMs = WS_RECONNECT_INTERVAL_MS;
         sendHeartbeatTelemetry();
+      } else {
+        uint32_t nextBackoff = (g_wsBackoffMs >= 30000UL) ? WS_BACKOFF_MAX_MS : (g_wsBackoffMs * 2UL);
+        if (nextBackoff > WS_BACKOFF_MAX_MS) nextBackoff = WS_BACKOFF_MAX_MS;
+        g_wsBackoffMs = nextBackoff + (esp_random() % 1000UL);
       }
     }
     wsPollIncoming();
+
+    // Layer 4 Server Offline Watchdog: recover wedged lwIP/DNS/IPv6 state after 10m with no server contact
+    const bool apClientsActive = (g_apActive && WiFi.softAPgetStationNum() > 0);
+    if (!g_wsConnected && !g_cfg.serverWsUrl.isEmpty() && !apClientsActive &&
+        (now - g_lastServerContactMs >= SERVER_OFFLINE_REBOOT_MS)) {
+      logEvent("WDT", "No server WS/HTTP contact >10m while Wi-Fi up (0 AP clients) -> rebooting ESP32");
+      Serial.println("[WDT-NET] Server unreachable >10m -> rebooting ESP32...");
+      delay(150);
+      ESP.restart();
+    }
   }
 
   // 5. Watch for SIM800 Unsolicited Result Codes (+CMTI incoming SMS, +CLIP/RING incoming call)
