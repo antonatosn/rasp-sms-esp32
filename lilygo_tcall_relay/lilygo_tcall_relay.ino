@@ -70,7 +70,7 @@
   #define WEB_ADMIN_PASSWORD ""
 #endif
 
-#define FIRMWARE_VERSION     "2.8.0-sec-hardening"
+#define FIRMWARE_VERSION     "2.8.1-modem-robustness"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -366,6 +366,32 @@ static bool             g_pendingSmsAcked        = false;
 static bool             g_pendingSmsAckOk        = false;
 static uint32_t         g_smsEventSeq            = 0;
 static bool             g_pollingSms             = false;
+static uint32_t         g_smsPollBackoffMs       = SMS_POLL_INTERVAL_MS;
+static unsigned long    g_httpsCircuitOpenUntilMs= 0;
+static int              g_httpsConsecFailures    = 0;
+static uint32_t         g_undecodableSmsCount    = 0;
+
+// M4: Defer non-ACK/ping WS commands while an SMS batch is active
+static bool             g_deferCommands          = false;
+static String           g_deferredCmds[4];
+static int              g_deferredCmdCount       = 0;
+
+// M1: Line-based URC queue (URCs never discarded by sendAT)
+#define URC_QUEUE_SIZE  16
+static String           g_urcQueue[URC_QUEUE_SIZE];
+static int              g_urcHead                = 0;
+static int              g_urcCount               = 0;
+static String           g_urcPartialLine         = "";
+static bool             g_modemRestartPending    = false;
+static bool             g_newSmsUrcPending       = false;
+static bool             g_cpinChangedAlert       = false;
+static String           g_lastReportedCpin       = "";
+
+// H3 & L3: SIM-not-READY watchdog & adaptive PWRKEY polarity
+static unsigned long    g_simNotReadySinceMs     = 0;
+static uint32_t         g_simResetBackoffMs      = 180000UL;
+static bool             g_pinTriedThisEpisode    = false;
+static bool             g_pwkeyInverted          = true;   // true = LOW->HIGH->LOW (NPN); false = HIGH->LOW->HIGH (direct)
 
 // Watchdog counters & timestamps
 static int              g_atFailStreak           = 0;
@@ -397,10 +423,13 @@ static uint32_t         g_lastHeartbeatDurMs     = 0;
 static uint32_t         g_loopMaxMs              = 0;
 static uint32_t         g_lastLoopMs             = 0;
 
+enum SmsAlphabet { ALPHA_GSM7, ALPHA_8BIT, ALPHA_UCS2 };
+
 // Forward declarations
 void initSim800Modem();
 void hardResetSim800(const String& reason);
 void pulseSim800Pwkey();
+void pulseSim800PwkeyPolarity(bool inverted);
 void refreshModemTelemetry();
 void pollSimSmsMessages();
 bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs = nullptr);
@@ -408,6 +437,9 @@ void configureNtpTime(bool waitForSync = false);
 bool performHttpUrlOta(const String& binUrl, String& outError, const String& expectedSha256 = "");
 static bool isSystemTimeValid();
 static void logEvent(const char* tag, const char* fmt, ...);
+static void reportModemEventToServer(const String& eventName, const String& detail);
+static void handleServerMessage(const String& payload);
+static void replayDeferredServerCommands();
 static void wsPollIncoming();
 
 // ============================================================================
@@ -893,6 +925,50 @@ static bool syncClockFromHttpDateHeader(const String& headers) {
   return false;
 }
 
+// L7: Cellular NITZ RTC fallback — set system clock from SIM800 AT+CCLK? when SNTP has not synced yet.
+// Expected format: "YY/MM/DD,hh:mm:ss+zz" or "YY/MM/DD,hh:mm:ss-zz" where zz is quarter-hours from UTC.
+static bool syncClockFromModemCclk(const String& cclk) {
+  if (isSystemTimeValid()) return false;
+  if (cclk.length() < 17) return false;
+  int yy = 0, mo = 0, dd = 0, hh = 0, mi = 0, ss = 0;
+  char tzSign = '+';
+  int tzQuarters = 0;
+  int matched = sscanf(cclk.c_str(), "%d/%d/%d,%d:%d:%d%c%d",
+                       &yy, &mo, &dd, &hh, &mi, &ss, &tzSign, &tzQuarters);
+  if (matched < 6) return false;
+  if (yy < 24 || yy > 89 || mo < 1 || mo > 12 || dd < 1 || dd > 31 ||
+      hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59) {
+    return false;
+  }
+  struct tm t = {0};
+  t.tm_year = (2000 + yy) - 1900;
+  t.tm_mon  = mo - 1;
+  t.tm_mday = dd;
+  t.tm_hour = hh;
+  t.tm_min  = mi;
+  t.tm_sec  = ss;
+  char prevTz[64] = {0};
+  const char* curTz = getenv("TZ");
+  if (curTz) strncpy(prevTz, curTz, sizeof(prevTz) - 1);
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  time_t localAsUtc = mktime(&t);
+  if (prevTz[0]) setenv("TZ", prevTz, 1);
+  else setenv("TZ", g_cfg.ntpTz.c_str(), 1);
+  tzset();
+  if (localAsUtc <= 1700000000) return false;
+  int offsetSec = 0;
+  if (matched >= 8 && (tzSign == '+' || tzSign == '-') && tzQuarters >= 0 && tzQuarters <= 56) {
+    offsetSec = tzQuarters * 900 * ((tzSign == '-') ? -1 : 1);
+  }
+  time_t utcEpoch = localAsUtc - offsetSec;
+  if (utcEpoch <= 1700000000) return false;
+  struct timeval tv = { .tv_sec = utcEpoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+  logEvent("NTP", "Clock synced via SIM800 NITZ (AT+CCLK?): %s", cclk.c_str());
+  return true;
+}
+
 static void onSntpTimeSync(struct timeval* tv) {
   (void)tv;
   g_sntpSyncEvent = true;
@@ -1352,37 +1428,139 @@ static bool readPMUBattery(bool trackTransitions) {
 }
 
 // ============================================================================
-// SIM800 AT Command Engine + Watchdog Layer 2 Tracking
+// SIM800 Line-Based AT & URC Engine (M1) + Battery-Safe Recovery (L3) + H3 PIN
 // ============================================================================
-static String sendAT(const String& cmd, uint32_t timeoutMs = 2000, const char* expected = "OK") {
-  while (SerialAT.available()) {
-    SerialAT.read();
+static void enqueueUrcLine(const String& line) {
+  if (line.isEmpty()) return;
+  if (g_urcCount >= URC_QUEUE_SIZE) {
+    g_urcHead = (g_urcHead + 1) % URC_QUEUE_SIZE;
+    g_urcCount--;
   }
+  int tail = (g_urcHead + g_urcCount) % URC_QUEUE_SIZE;
+  g_urcQueue[tail] = line;
+  g_urcCount++;
+}
+
+static String responsePrefixForCmd(const String& cmd) {
+  if (!cmd.startsWith("AT+") && !cmd.startsWith("at+")) return "";
+  int end = 3;
+  while (end < (int)cmd.length() && isAlphaNumeric(cmd[end])) end++;
+  if (end <= 3) return "";
+  String pfx = "+" + cmd.substring(3, end) + ":";
+  pfx.toUpperCase();
+  return pfx;
+}
+
+static bool isUrcLine(const String& line, const String& expectedPrefix) {
+  if (expectedPrefix.length() > 0 && line.length() >= expectedPrefix.length()) {
+    String head = line.substring(0, expectedPrefix.length());
+    head.toUpperCase();
+    if (head == expectedPrefix) return false;  // Belongs to the active AT command
+  }
+  static const char* const kUrcs[] = {
+    "RING", "+CLIP:", "+CMTI:", "+CMT:", "+CUSD:", "+CPIN:", "RDY",
+    "Call Ready", "SMS Ready", "UNDER-VOLTAGE", "OVER-VOLTAGE",
+    "NORMAL POWER DOWN", "*PSUTTZ:", "DST:", "+CTZV:", "+CIEV:", "+CFUN:"
+  };
+  for (const char* u : kUrcs) {
+    if (line.startsWith(u)) return true;
+  }
+  return false;
+}
+
+// Drain pending SerialAT bytes into complete URC lines without discarding anything.
+static void drainSerialUrcs() {
+  while (SerialAT.available()) {
+    char c = (char)SerialAT.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      g_urcPartialLine.trim();
+      if (g_urcPartialLine.length() > 0) {
+        enqueueUrcLine(g_urcPartialLine);
+      }
+      g_urcPartialLine = "";
+    } else if (g_urcPartialLine.length() < 320) {
+      g_urcPartialLine += c;
+    }
+  }
+}
+
+static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
+                     const char* expected = "OK", bool trackFailStreak = true) {
+  drainSerialUrcs();
   if (cmd.length() > 0) {
     SerialAT.print(cmd);
     SerialAT.print("\r\n");
   }
+  const String cmdPrefix = responsePrefixForCmd(cmd);
+  const bool expectOk = (expected == nullptr || strcmp(expected, "OK") == 0);
   String resp;
   resp.reserve(256);
+  String line;
+  line.reserve(128);
+  bool gotAnyResponse = false;
   unsigned long start = millis();
+
   while (millis() - start < timeoutMs) {
     feedWatchdog();
+    bool done = false;
     while (SerialAT.available()) {
       char c = (char)SerialAT.read();
-      resp += c;
+      if (c == '\r') continue;
+      if (c != '\n') {
+        if (line.length() < 512) line += c;
+        continue;
+      }
+      line.trim();
+      if (line.length() == 0) {
+        line = "";
+        continue;
+      }
+      gotAnyResponse = true;
+
+      if (line == "ERROR" || line.startsWith("+CME ERROR") || line.startsWith("+CMS ERROR")) {
+        resp += line;
+        resp += '\n';
+        done = true;
+        break;
+      }
+      if (expectOk && line == "OK") {
+        resp += "OK\n";
+        done = true;
+        break;
+      }
+      if (!expectOk && expected && line.indexOf(expected) >= 0) {
+        resp += line;
+        resp += '\n';
+        done = true;
+        break;
+      }
+      if (isUrcLine(line, cmdPrefix)) {
+        enqueueUrcLine(line);
+      } else {
+        resp += line;
+        resp += '\n';
+      }
+      line = "";
     }
-    if (expected && resp.indexOf(expected) >= 0) {
-      break;
+    if (done) break;
+    delay(2);
+  }
+  // Keep any trailing unterminated fragment (e.g. partial line at timeout)
+  line.trim();
+  if (line.length() > 0) {
+    gotAnyResponse = true;
+    if (isUrcLine(line, cmdPrefix)) {
+      enqueueUrcLine(line);
+    } else {
+      resp += line;
+      resp += '\n';
     }
-    if (resp.indexOf("ERROR") >= 0 || resp.indexOf("+CME ERROR") >= 0 || resp.indexOf("+CMS ERROR") >= 0) {
-      break;
-    }
-    delay(5);
   }
 
   // Track UART responsiveness for Layer 2 Watchdog
-  if (cmd.startsWith("AT")) {
-    if (resp.length() > 0) {
+  if (trackFailStreak && (cmd.startsWith("AT") || cmd.startsWith("at"))) {
+    if (gotAnyResponse) {
       g_atFailStreak = 0;
       g_consecutiveHardResets = 0;
       g_lastModemOkMs = millis();
@@ -1394,15 +1572,69 @@ static String sendAT(const String& cmd, uint32_t timeoutMs = 2000, const char* e
   return resp;
 }
 
-void pulseSim800Pwkey() {
-  Serial.println("[SIM800] Pulsing PWKEY (GPIO 4) for 1.2s...");
+static void delayFeedWdt(uint32_t ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    feedWatchdog();
+    uint32_t rem = ms - (uint32_t)(millis() - start);
+    delay(rem > 50 ? 50 : rem);
+  }
+}
+
+void pulseSim800PwkeyPolarity(bool inverted) {
+  Serial.printf("[SIM800] Pulsing PWKEY (GPIO %d, %s) for 1.2s...\n",
+                MODEM_PWKEY, inverted ? "inverted LOW->HIGH->LOW" : "direct HIGH->LOW->HIGH");
   pinMode(MODEM_PWKEY, OUTPUT);
-  digitalWrite(MODEM_PWKEY, LOW);
-  delay(100);
-  digitalWrite(MODEM_PWKEY, HIGH);
-  delay(1200);
-  digitalWrite(MODEM_PWKEY, LOW);
-  feedWatchdog();
+  if (inverted) {
+    digitalWrite(MODEM_PWKEY, LOW);
+    delayFeedWdt(150);
+    digitalWrite(MODEM_PWKEY, HIGH);
+    delayFeedWdt(1200);
+    digitalWrite(MODEM_PWKEY, LOW);
+  } else {
+    digitalWrite(MODEM_PWKEY, HIGH);
+    delayFeedWdt(250);
+    digitalWrite(MODEM_PWKEY, LOW);
+    delayFeedWdt(1200);
+    digitalWrite(MODEM_PWKEY, HIGH);
+  }
+}
+
+void pulseSim800Pwkey() {
+  pulseSim800PwkeyPolarity(g_pwkeyInverted);
+}
+
+static bool probeModemAt(int maxAttempts, uint32_t perAttemptMs, uint32_t gapMs) {
+  for (int i = 0; i < maxAttempts; i++) {
+    String r = sendAT("AT", perAttemptMs, "OK", false);
+    if (r.indexOf("OK") >= 0) {
+      g_atFailStreak = 0;
+      g_consecutiveHardResets = 0;
+      g_lastModemOkMs = millis();
+      return true;
+    }
+    if (gapMs > 0) delayFeedWdt(gapMs);
+  }
+  return false;
+}
+
+static bool tryAutobaudRecovery() {
+  static const uint32_t kBauds[] = { 9600, 57600, 38400 };
+  for (uint32_t baud : kBauds) {
+    SerialAT.updateBaudRate(baud);
+    delayFeedWdt(100);
+    if (probeModemAt(3, 500, 100)) {
+      logEvent("SIM800", "Recovered modem at %lu baud -> locking 115200 baud", (unsigned long)baud);
+      sendAT("AT+IPR=115200", 1000, "OK", false);
+      sendAT("AT&W", 1500, "OK", false);
+      SerialAT.updateBaudRate(115200);
+      delayFeedWdt(150);
+      return probeModemAt(4, 500, 150);
+    }
+  }
+  SerialAT.updateBaudRate(115200);
+  delayFeedWdt(50);
+  return false;
 }
 
 void hardResetSim800(const String& reason) {
@@ -1411,28 +1643,66 @@ void hardResetSim800(const String& reason) {
   g_lastWatchdogEvent = reason + " (Hard Reset #" + String(g_totalHardResets) + ")";
   Serial.printf("[WDT-SIM800] HARD RESET triggered: %s (consecutive=%d)\n",
                 reason.c_str(), g_consecutiveHardResets);
+  logEvent("WDT", "SIM800 hard reset #%lu: %s", (unsigned long)g_totalHardResets, reason.c_str());
 
   if (g_consecutiveHardResets > MAX_HARDRESETS_BEFORE_MCU) {
     Serial.println("[WDT-SIM800] Max consecutive SIM800 hard resets exceeded! Rebooting ESP32...");
+    logEvent("WDT", "Max consecutive SIM800 hard resets exceeded -> rebooting ESP32");
     delay(200);
     ESP.restart();
+  }
+
+  // Graceful detach if UART is still alive (e.g. Layer 3 cellular reset)
+  if (g_state.modemReady) {
+    sendAT("AT+CPOWD=1", 1500, "POWER DOWN", false);
+    delayFeedWdt(1200);
   }
 
   pinMode(MODEM_PWKEY, OUTPUT);
   pinMode(MODEM_RST, OUTPUT);
   pinMode(MODEM_POWER_ON, OUTPUT);
 
-  // Full power rail disconnect for 1.5s to clear latch-up
+  // Full rail disconnect + hold MODEM_RST LOW for 3.0s so baseband resets even when a LiPo battery keeps VBAT energized
   digitalWrite(MODEM_POWER_ON, LOW);
+  digitalWrite(MODEM_RST, LOW);
   digitalWrite(MODEM_PWKEY, LOW);
+  delayFeedWdt(3000);
   digitalWrite(MODEM_RST, HIGH);
-  for (int i = 0; i < 15; i++) {
-    delay(100);
-    feedWatchdog();
-  }
+  delayFeedWdt(150);
 
   initPMU();
   initSim800Modem();
+}
+
+// H3: Read SIM PIN1 attempts remaining via AT+SPIC (verified "+SPIC: 3,3,10,10" on SIM800L)
+static int simPin1AttemptsLeft() {
+  String r = sendAT("AT+SPIC", 1500);
+  int p = r.indexOf("+SPIC:");
+  if (p < 0) return -1;
+  String sub = r.substring(p + 6);
+  sub.trim();
+  return sub.toInt();
+}
+
+// H3: Send stored SIM PIN only when all 3 attempts remain (prevents PUK lockout on wrong PIN / boot loops)
+static bool tryUnlockSim() {
+  if (g_cfg.simPin.isEmpty()) return false;
+  int left = simPin1AttemptsLeft();
+  if (left != 3) {
+    logEvent("SIM", "Auto-PIN skipped to avoid PUK lock (PIN1 attempts left: %d)", left);
+    g_lastWatchdogEvent = "SIM PIN auto-unlock paused (attempts left: " + String(left) + ")";
+    return false;
+  }
+  logEvent("SIM", "Unlocking SIM PIN (3 attempts available)...");
+  String r = sendAT(String("AT+CPIN=\"") + g_cfg.simPin + "\"", 5000);
+  if (r.indexOf("OK") < 0) {
+    logEvent("SIM", "SIM rejected stored PIN; stopping automatic attempts");
+    g_lastWatchdogEvent = "SIM rejected stored PIN (auto-unlock halted)";
+    return false;
+  }
+  delayFeedWdt(1500);
+  logEvent("SIM", "SIM PIN accepted");
+  return true;
 }
 
 static void applySimSmsSettings() {
@@ -1455,38 +1725,51 @@ void initSim800Modem() {
   pinMode(MODEM_POWER_ON, OUTPUT);
   pinMode(LED_GPIO, OUTPUT);
 
-  digitalWrite(MODEM_PWKEY, LOW);
   digitalWrite(MODEM_RST, HIGH);
   digitalWrite(MODEM_POWER_ON, HIGH);
-  delay(200);
-
-  // Hardware reset pulse
-  digitalWrite(MODEM_RST, LOW);
-  delay(260);
-  digitalWrite(MODEM_RST, HIGH);
-  delay(300);
-
-  // PWKEY power-on pulse (>1s)
-  pulseSim800Pwkey();
-
   SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
-  for (int i = 0; i < 25; i++) {
-    delay(100);
-    feedWatchdog();
+  delayFeedWdt(300);
+
+  // Step 0 (battery-safe): Probe AT FIRST before pulsing RST/PWKEY so an already-running
+  // SIM800L kept alive by a LiPo battery is not toggled OFF by an unnecessary PWKEY pulse.
+  bool synced = probeModemAt(3, 500, 150);
+  if (synced) {
+    logEvent("SIM800", "Modem already awake on UART (skipped PWRKEY toggle)");
   }
 
-  bool synced = false;
-  for (int attempt = 0; attempt < 12; attempt++) {
-    String r = sendAT("AT", 800);
-    if (r.indexOf("OK") >= 0) {
-      synced = true;
-      break;
-    }
-    delay(300);
+  // Step 1: Hardware reset + primary PWRKEY pulse + 5s AT settle wait
+  if (!synced) {
+    digitalWrite(MODEM_RST, LOW);
+    delayFeedWdt(260);
+    digitalWrite(MODEM_RST, HIGH);
+    delayFeedWdt(300);
+    pulseSim800PwkeyPolarity(g_pwkeyInverted);
+    delayFeedWdt(2500);
+    synced = probeModemAt(8, 600, 250);
   }
+
+  // Step 2 (L3): Alternate PWRKEY polarity fallback (recovers boards with direct active-LOW
+  // PWRKEY or battery-powered modem that shut down while GPIO4 sat LOW)
+  if (!synced) {
+    logEvent("SIM800", "Primary PWRKEY polarity silent -> trying alternate polarity");
+    pulseSim800PwkeyPolarity(!g_pwkeyInverted);
+    delayFeedWdt(2500);
+    if (probeModemAt(8, 600, 250)) {
+      g_pwkeyInverted = !g_pwkeyInverted;
+      synced = true;
+      logEvent("SIM800", "Modem woke on alternate PWRKEY polarity (inverted=%d)", g_pwkeyInverted ? 1 : 0);
+    }
+  }
+
+  // Step 3: Autobaud / non-115200 recovery fallback
+  if (!synced) {
+    synced = tryAutobaudRecovery();
+  }
+
   g_state.modemReady = synced;
   if (!synced) {
     Serial.println("[SIM800] WARNING: Modem did not respond to initial AT sync");
+    logEvent("SIM800", "Modem did not respond after primary/alt PWRKEY & autobaud probes");
     return;
   }
 
@@ -1502,14 +1785,13 @@ void initSim800Modem() {
   for (int i = 0; i < 4; i++) {
     cpin = sendAT("AT+CPIN?", 2000);
     if (cpin.indexOf("+CPIN:") >= 0) break;
-    delay(350);
-    feedWatchdog();
+    delayFeedWdt(350);
   }
   if (cpin.indexOf("SIM PIN") >= 0 && g_cfg.simPin.length() > 0) {
-    Serial.println("[SIM800] Unlocking SIM PIN...");
-    sendAT(String("AT+CPIN=\"") + g_cfg.simPin + "\"", 5000);
-    delay(1500);
-    cpin = sendAT("AT+CPIN?", 2000);
+    g_pinTriedThisEpisode = true;
+    if (tryUnlockSim()) {
+      cpin = sendAT("AT+CPIN?", 2000);
+    }
   }
 
   // PDU mode (0) for full UCS-2 + Multipart SMS support
@@ -1527,6 +1809,7 @@ void initSim800Modem() {
                 g_state.iccid.c_str(), g_state.carrier.c_str(), g_state.csq, g_state.dbm);
 }
 
+// General single-line text token helper (e.g. ATI model string), skipping URC prefixes
 static String extractSingleLineToken(const String& resp) {
   int pos = 0;
   while (pos < (int)resp.length()) {
@@ -1535,10 +1818,33 @@ static String extractSingleLineToken(const String& resp) {
     String line = resp.substring(pos, nl);
     line.trim();
     pos = nl + 1;
-    if (line.length() == 0 || line == "OK" || line.startsWith("AT") || line.startsWith("+")) {
+    if (line.length() == 0 || line == "OK" || line.startsWith("AT") ||
+        line.startsWith("+") || line.startsWith("*")) {
       continue;
     }
     return line;
+  }
+  return "";
+}
+
+// L1: Strict digit-only token extraction so URC lines (*PSUTTZ:, UNDER-VOLTAGE, etc.)
+// can never pollute IMEI, IMSI, or ICCID.
+static String extractDigitToken(const String& resp, int minLen, int maxLen, bool allowHex = false) {
+  int pos = 0;
+  while (pos < (int)resp.length()) {
+    int nl = resp.indexOf('\n', pos);
+    if (nl < 0) nl = resp.length();
+    String line = resp.substring(pos, nl);
+    line.trim();
+    pos = nl + 1;
+    if (line.length() < (unsigned int)minLen || line.length() > (unsigned int)maxLen) continue;
+    bool valid = true;
+    for (size_t i = 0; i < line.length(); i++) {
+      char c = line[i];
+      bool okChar = isDigit(c) || (allowHex && ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')));
+      if (!okChar) { valid = false; break; }
+    }
+    if (valid) return line;
   }
   return "";
 }
@@ -1549,12 +1855,19 @@ void refreshModemTelemetry() {
   String atResp = sendAT("AT", 1000);
   g_state.modemReady = (atResp.indexOf("OK") >= 0);
   if (!g_state.modemReady) {
-    g_state.cpinStatus = "MODEM_NO_RESPONSE";
+    if (g_state.cpinStatus != "MODEM_NO_RESPONSE") {
+      g_state.cpinStatus = "MODEM_NO_RESPONSE";
+    }
     g_simSmsConfigured = false;
+    if (g_lastReportedCpin.length() > 0 && g_lastReportedCpin != g_state.cpinStatus) {
+      g_lastReportedCpin = g_state.cpinStatus;
+      g_cpinChangedAlert = true;
+    }
     return;
   }
 
   // CPIN status
+  String prevCpin = g_state.cpinStatus;
   String cpin = sendAT("AT+CPIN?", 1500);
   int cpinIdx = cpin.indexOf("+CPIN:");
   if (cpinIdx >= 0) {
@@ -1564,6 +1877,14 @@ void refreshModemTelemetry() {
     g_state.cpinStatus = st;
   } else if (cpin.indexOf("ERROR") >= 0) {
     g_state.cpinStatus = "NO_SIM_OR_ERROR";
+  }
+
+  if (g_state.cpinStatus != prevCpin && prevCpin != "UNKNOWN") {
+    logEvent("SIM", "SIM CPIN changed: %s -> %s", prevCpin.c_str(), g_state.cpinStatus.c_str());
+    g_lastReportedCpin = g_state.cpinStatus;
+    g_cpinChangedAlert = true;
+  } else if (g_lastReportedCpin.isEmpty()) {
+    g_lastReportedCpin = g_state.cpinStatus;
   }
 
   if (g_state.cpinStatus != "READY") {
@@ -1576,37 +1897,37 @@ void refreshModemTelemetry() {
     applySimSmsSettings();
   }
 
+  // L1: IMEI is strictly 15 digits; IMSI is strictly 6-15 digits; ICCID is 18-22 hex/digits
   if (g_state.imei.isEmpty()) {
     String r = sendAT("AT+GSN", 1500);
-    String token = extractSingleLineToken(r);
-    if (token.length() >= 14) g_state.imei = token;
+    String token = extractDigitToken(r, 15, 15, false);
+    if (token.length() == 15) g_state.imei = token;
   }
   if (g_state.imsi.isEmpty() && g_state.cpinStatus == "READY") {
     for (int attempt = 0; attempt < 3 && g_state.imsi.isEmpty(); attempt++) {
       String r = sendAT("AT+CIMI", 1500);
-      String token = extractSingleLineToken(r);
-      if (token.length() >= 14) {
+      String token = extractDigitToken(r, 6, 15, false);
+      if (token.length() >= 6) {
         g_state.imsi = token;
       } else {
-        delay(250);
+        delayFeedWdt(250);
       }
     }
   }
   if (g_state.iccid.isEmpty() && g_state.cpinStatus == "READY") {
     String r = sendAT("AT+CCID", 1500);
     int idx = r.indexOf("+CCID:");
+    String candidate;
     if (idx >= 0) {
-      String sub = r.substring(idx + 6);
-      sub.trim();
-      int endIdx = sub.indexOf('\r');
-      if (endIdx > 0) sub = sub.substring(0, endIdx);
-      sub.replace("\"", "");
-      sub.trim();
-      g_state.iccid = sub;
+      int eol = r.indexOf('\n', idx);
+      candidate = r.substring(idx + 6, eol > idx ? eol : r.length());
+      candidate.replace("\"", "");
+      candidate.trim();
     } else {
-      String token = extractSingleLineToken(r);
-      if (token.length() >= 18) g_state.iccid = token;
+      candidate = r;
     }
+    String token = extractDigitToken(candidate, 18, 22, true);
+    if (token.length() >= 18) g_state.iccid = token;
   }
 
   // Network registration (CREG)
@@ -1649,12 +1970,15 @@ void refreshModemTelemetry() {
     g_state.carrier = "";
   }
 
-  // Cellular RTC Clock (AT+CCLK?)
+  // Cellular RTC Clock (AT+CCLK?) + L7 fallback system clock sync when NTP has not synced
   String cclkResp = sendAT("AT+CCLK?", 1200);
   int cclkQ1 = cclkResp.indexOf('"');
   int cclkQ2 = cclkResp.indexOf('"', cclkQ1 + 1);
   if (cclkQ1 >= 0 && cclkQ2 > cclkQ1) {
     g_state.modemClock = cclkResp.substring(cclkQ1 + 1, cclkQ2);
+    if (!isSystemTimeValid()) {
+      syncClockFromModemCclk(g_state.modemClock);
+    }
   }
 
   // SIM Storage capacity (CPMS)
@@ -1681,10 +2005,10 @@ void refreshModemTelemetry() {
     if (c1 > 0 && c2 > c1) {
       int bcs = sub.substring(0, c1).toInt();
       int bcl = sub.substring(c1 + 1, c2).toInt();
+      (void)bcl;
       int mv  = sub.substring(c2 + 1).toInt();
       if (mv > 2500) {
         g_state.simVbatMv = mv;
-        // Only fall back to SIM800 AT+CBC for battery fields when neither I2C PMU nor GPIO35 ADC is active
         if (!g_state.pmuI2cOk && !g_state.adcBatValid) {
           g_state.batteryMv      = mv;
           g_state.batteryPct     = lipoMvToPct(mv);
@@ -1701,24 +2025,59 @@ void refreshModemTelemetry() {
 }
 
 // ============================================================================
-// Watchdog Supervisor (Layers 2 & 3)
+// Watchdog Supervisor (Layers 2, 3 & 3b)
 // ============================================================================
 static void runModemWatchdogSupervisor() {
   unsigned long now = millis();
 
-  // Layer 2: SIM800 UART Liveness Watchdog
+  // Layer 2: SIM800 UART Liveness Watchdog (L3: wait for boot settle & try both PWRKEY polarities)
   if (g_atFailStreak >= AT_FAIL_HARDRESET_THRESH) {
     hardResetSim800("SIM800 UART Unresponsive (" + String(g_atFailStreak) + " AT timeouts)");
     g_atFailStreak = 0;
     return;
   } else if (g_atFailStreak == AT_FAIL_PWKEY_THRESHOLD) {
-    g_lastWatchdogEvent = "SIM800 No Response -> Pulsed PWKEY";
-    pulseSim800Pwkey();
-    String r = sendAT("AT", 1000);
-    if (r.indexOf("OK") >= 0) {
+    g_lastWatchdogEvent = "SIM800 No Response -> PWKEY Wake Recovery";
+    logEvent("WDT", "AT streak=%d -> trying PWKEY wake recovery", g_atFailStreak);
+    pulseSim800PwkeyPolarity(g_pwkeyInverted);
+    delayFeedWdt(2500);
+    bool woke = probeModemAt(6, 600, 250);
+    if (!woke) {
+      pulseSim800PwkeyPolarity(!g_pwkeyInverted);
+      delayFeedWdt(2500);
+      if (probeModemAt(6, 600, 250)) {
+        g_pwkeyInverted = !g_pwkeyInverted;
+        woke = true;
+        logEvent("WDT", "PWKEY alternate polarity woke SIM800 (inverted=%d)", g_pwkeyInverted ? 1 : 0);
+      }
+    }
+    if (woke) {
       initSim800Modem();
+      g_atFailStreak = 0;
     }
     return;
+  }
+
+  // Layer 3b (H3): SIM not READY recovery (auto-unlock SIM PIN safely, backoff reset on contact glitch)
+  if (g_state.modemReady && g_state.cpinStatus != "READY") {
+    if (g_simNotReadySinceMs == 0) g_simNotReadySinceMs = now;
+    if (g_state.cpinStatus.indexOf("SIM PIN") >= 0) {
+      if (!g_pinTriedThisEpisode) {
+        g_pinTriedThisEpisode = true;
+        if (tryUnlockSim()) {
+          refreshModemTelemetry();
+        }
+      }
+    } else if (g_state.cpinStatus.indexOf("PUK") < 0 &&
+               (now - g_simNotReadySinceMs > g_simResetBackoffMs)) {
+      g_simNotReadySinceMs = now;
+      g_simResetBackoffMs = (g_simResetBackoffMs >= 1800000UL) ? 3600000UL : (g_simResetBackoffMs * 2UL);
+      hardResetSim800("SIM not READY (CPIN=" + g_state.cpinStatus + ")");
+      return;
+    }
+  } else if (g_state.cpinStatus == "READY") {
+    g_simNotReadySinceMs = 0;
+    g_simResetBackoffMs = 180000UL;
+    g_pinTriedThisEpisode = false;
   }
 
   // Layer 3: Cellular Registration Watchdog
@@ -1732,10 +2091,7 @@ static void runModemWatchdogSupervisor() {
         g_lastWatchdogEvent = "Cellular Unregistered >3m -> AT+CFUN=1,1 Radio Reset";
         Serial.println("[WDT-CELL] Unregistered >3m, resetting SIM800 RF stack (AT+CFUN=1,1)...");
         sendAT("AT+CFUN=1,1", 5000);
-        for (int i = 0; i < 40; i++) {
-          delay(100);
-          feedWatchdog();
-        }
+        delayFeedWdt(4000);
         initSim800Modem();
       } else {
         hardResetSim800("Cellular Unregistered >6m (CREG=" + g_state.cregRaw + ")");
@@ -2040,12 +2396,60 @@ bool sendSmsPdu(const String& recipient, const String& text, String& outError, J
   return true;
 }
 
+// L2: Full 3GPP TS 23.038 DCS alphabet mapping (fixes message-waiting 0xC0-0xEF & reserved 0x80-0xBF)
+static SmsAlphabet alphabetFromDcs(uint8_t dcs) {
+  switch (dcs >> 4) {
+    case 0x0: case 0x1: case 0x2: case 0x3:
+    case 0x4: case 0x5: case 0x6: case 0x7:
+      if (dcs & 0x20) {
+        logEvent("SMS", "Warning: compressed DCS 0x%02X decoded as uncompressed", dcs);
+      }
+      switch ((dcs >> 2) & 0x03) {
+        case 1:  return ALPHA_8BIT;
+        case 2:  return ALPHA_UCS2;
+        default: return ALPHA_GSM7;
+      }
+    case 0xC: case 0xD: return ALPHA_GSM7;   // Message waiting, GSM-7
+    case 0xE:           return ALPHA_UCS2;   // Message waiting, UCS-2
+    case 0xF:           return (dcs & 0x04) ? ALPHA_8BIT : ALPHA_GSM7;
+    default:            return ALPHA_GSM7;   // 0x8-0xB reserved
+  }
+}
+
+// L7: Decode 7-octet swapped-nibble BCD TP-SCTS into ISO-8601 ("20YY-MM-DDThh:mm:ss±HH:MM")
+static String decodeScts(const String& pdu, int idx) {
+  if (idx < 0 || idx + 14 > (int)pdu.length()) return "";
+  auto sw = [&](int i) -> int {
+    uint8_t b = hexByte(pdu, idx + i * 2);
+    int lo = b & 0x0F;
+    int hi = b >> 4;
+    if (lo > 9 || hi > 9) return -1;
+    return lo * 10 + hi;
+  };
+  int yy = sw(0), mo = sw(1), dd = sw(2), hh = sw(3), mi = sw(4), ss = sw(5);
+  if (yy < 0 || mo < 1 || mo > 12 || dd < 1 || dd > 31 ||
+      hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59) {
+    return "";
+  }
+  uint8_t tz = hexByte(pdu, idx + 12);
+  int tzLo = tz & 0x07;
+  int tzHi = tz >> 4;
+  int quarters = (tzLo <= 9 && tzHi <= 9) ? (tzLo * 10 + tzHi) : 0;
+  int offMin = quarters * 15 * ((tz & 0x08) ? -1 : 1);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "20%02d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
+           yy, mo, dd, hh, mi, ss,
+           offMin < 0 ? '-' : '+', abs(offMin) / 60, abs(offMin) % 60);
+  return String(buf);
+}
+
 static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outText,
-                             String& outUdh, String& outSmsc) {
+                             String& outUdh, String& outSmsc, String& outSentAt) {
   outSender = "";
   outText = "";
   outUdh = "";
   outSmsc = "";
+  outSentAt = "";
   if (pdu.length() < 20) return false;
   int idx = 0;
   uint8_t smscLen = hexByte(pdu, idx);
@@ -2078,9 +2482,11 @@ static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outTe
   }
   idx += oaHexLen;
 
+  if (idx + 20 > (int)pdu.length()) return false;
   idx += 2; // PID
   uint8_t dcs = hexByte(pdu, idx);
   idx += 2;
+  outSentAt = decodeScts(pdu, idx);
   idx += 14; // SCTS (7 bytes)
   if (idx + 2 > (int)pdu.length()) return false;
 
@@ -2099,11 +2505,8 @@ static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outTe
     }
   }
 
-  uint8_t dcsGroup = dcs & 0xF0;
-  bool isUcs2 = (dcsGroup != 0xF0) && ((dcs & 0x0C) == 0x08);
-  bool is8bit = (dcsGroup == 0xF0) ? ((dcs & 0x04) != 0) : ((dcs & 0x0C) == 0x04);
-
-  if (isUcs2) {
+  SmsAlphabet alpha = alphabetFromDcs(dcs);
+  if (alpha == ALPHA_UCS2) {
     int pos = udStart + (udSkipBytes * 2);
     int endPos = min((int)pdu.length(), udStart + (udl * 2));
     while (pos + 3 < endPos) {
@@ -2120,7 +2523,7 @@ static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outTe
       }
       appendUtf8Codepoint((uint32_t)cp, outText);
     }
-  } else if (is8bit) {
+  } else if (alpha == ALPHA_8BIT) {
     int pos = udStart + (udSkipBytes * 2);
     int endPos = min((int)pdu.length(), udStart + (udl * 2));
     while (pos + 1 < endPos) {
@@ -2133,6 +2536,140 @@ static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outTe
   } else {
     int skipSeptets = (udSkipBytes > 0) ? ((udSkipBytes * 8 + 6) / 7) : 0;
     decodeGsm7Packed(pdu, udStart, (int)udl, skipSeptets, false, outText);
+  }
+  return true;
+}
+
+// M2: Safe USSD helper — validates code, captures full multi-line +CUSD reply + <dcs>, decodes UCS-2
+static bool isValidUssdCode(const String& code) {
+  if (code.isEmpty() || code.length() > 32) return false;
+  for (size_t i = 0; i < code.length(); i++) {
+    char c = code[i];
+    if (!isDigit(c) && c != '*' && c != '#') return false;
+  }
+  return true;
+}
+
+static bool isPureUcs2Hex(const String& s) {
+  if (s.length() < 4 || (s.length() % 4) != 0) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    bool isHex = isDigit(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+    if (!isHex) return false;
+  }
+  return true;
+}
+
+static String decodeUcs2BeHex(const String& hexStr) {
+  String out;
+  out.reserve(hexStr.length() / 2);
+  int pos = 0;
+  int n = hexStr.length();
+  while (pos + 3 < n) {
+    uint16_t cp = ((uint16_t)hexByte(hexStr, pos) << 8) | hexByte(hexStr, pos + 2);
+    pos += 4;
+    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 3 < n) {
+      uint16_t low = ((uint16_t)hexByte(hexStr, pos) << 8) | hexByte(hexStr, pos + 2);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        pos += 4;
+        uint32_t fullCp = 0x10000UL + (((uint32_t)(cp - 0xD800) << 10) | (low - 0xDC00));
+        appendUtf8Codepoint(fullCp, out);
+        continue;
+      }
+    }
+    if (cp != 0) appendUtf8Codepoint((uint32_t)cp, out);
+  }
+  return out;
+}
+
+static bool runUssdCommand(const String& rawCode, String& outResponse, String& outError) {
+  outResponse = "";
+  outError = "";
+  String code = rawCode;
+  code.trim();
+  if (!isValidUssdCode(code)) {
+    outError = "Invalid USSD code (only 0-9, *, # allowed, max 32 chars)";
+    return false;
+  }
+
+  sendAT("AT+CSCS=\"GSM\"", 1000);
+  drainSerialUrcs();
+  SerialAT.print("AT+CUSD=1,\"");
+  SerialAT.print(code);
+  SerialAT.print("\",15\r\n");
+
+  String buf;
+  buf.reserve(512);
+  unsigned long start = millis();
+  unsigned long cusdSeenAt = 0;
+  bool gotCusd = false;
+  bool gotError = false;
+
+  while (millis() - start < 12000UL) {
+    feedWatchdog();
+    while (SerialAT.available()) {
+      buf += (char)SerialAT.read();
+    }
+    int p = buf.indexOf("+CUSD:");
+    if (p >= 0) {
+      if (!gotCusd) {
+        gotCusd = true;
+        cusdSeenAt = millis();
+      }
+      int q1 = buf.indexOf('"', p);
+      int q2 = (q1 >= 0) ? buf.indexOf('"', q1 + 1) : -1;
+      if (q2 > 0 && buf.indexOf('\n', q2) > 0) {
+        break;  // Complete +CUSD: m,"text",dcs (even if text contained newlines)
+      }
+      if (q1 < 0 && buf.indexOf('\n', p) > 0) {
+        break;  // +CUSD: 4 (no quoted text)
+      }
+      if (millis() - cusdSeenAt > 3000UL) {
+        break;
+      }
+    } else if (buf.indexOf("\nERROR\r") >= 0 || buf.indexOf("\nERROR\n") >= 0 ||
+               buf.indexOf("+CME ERROR") >= 0 || buf.indexOf("+CMS ERROR") >= 0) {
+      // Wait briefly for error line termination
+      delayFeedWdt(40);
+      while (SerialAT.available()) buf += (char)SerialAT.read();
+      gotError = true;
+      break;
+    }
+    delay(5);
+  }
+
+  sendAT("AT+CSCS=\"UCS2\"", 1000);
+
+  if (gotError) {
+    buf.trim();
+    outError = buf.length() ? buf : "USSD command returned ERROR";
+    outResponse = buf;
+    return false;
+  }
+  if (!gotCusd) {
+    outError = "USSD timed out waiting for +CUSD response";
+    buf.trim();
+    outResponse = buf;
+    return false;
+  }
+
+  int p = buf.indexOf("+CUSD:");
+  int q1 = buf.indexOf('"', p);
+  int q2 = (q1 >= 0) ? buf.indexOf('"', q1 + 1) : -1;
+  if (q1 >= 0 && q2 > q1) {
+    String body = buf.substring(q1 + 1, q2);
+    int dcsComma = buf.indexOf(',', q2 + 1);
+    int dcs = (dcsComma >= 0) ? buf.substring(dcsComma + 1).toInt() : 15;
+    if (dcs == 72 || ((dcs & 0x0C) == 0x08 && isPureUcs2Hex(body)) || isPureUcs2Hex(body)) {
+      String decoded = decodeUcs2BeHex(body);
+      outResponse = decoded.length() ? decoded : body;
+    } else {
+      outResponse = body;
+    }
+  } else {
+    int lineEnd = buf.indexOf('\n', p);
+    outResponse = buf.substring(p, lineEnd > p ? lineEnd : buf.length());
+    outResponse.trim();
   }
   return true;
 }
@@ -2834,6 +3371,8 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
     doc["ap_pass"]          = g_cfg.apPass;
   }
   doc["has_sim_pin"]        = (g_cfg.simPin.length() > 0);
+  doc["undecodable_sms_count"] = g_undecodableSmsCount;
+  doc["pwkey_inverted"]     = g_pwkeyInverted;
 }
 
 static void setAxp192LocateLed(bool enable) {
@@ -2937,24 +3476,7 @@ static String smsEventId(int simIndex, const String& pduHex, const String& fallb
   return String("sms-") + out;
 }
 
-static bool reportInboundSmsToServer(int msgIndex, const String& sender, const String& text,
-                                     const String& pduHex, const String& udhHex, const String& smsc) {
-  String eventId = smsEventId(msgIndex, pduHex, sender + "|" + text);
-  JsonDocument doc;
-  doc["type"]      = "sms_received";
-  doc["event_id"]  = eventId;
-  doc["node_id"]   = g_cfg.nodeId;
-  doc["imsi"]      = g_state.imsi;
-  doc["sender"]    = sender;
-  doc["text"]      = text;
-  if (udhHex.length() > 0) doc["udh"] = udhHex;
-  if (smsc.length() > 0)   doc["smsc"] = smsc;
-  if (pduHex.length() > 0) doc["pdu"] = pduHex;
-  doc["timestamp"] = getIsoTimestampUtc();
-
-  String json;
-  serializeJson(doc, json);
-
+static bool sendAckedSmsEvent(const String& eventId, const String& json) {
   if (g_wsConnected) {
     g_pendingSmsAckId = eventId;
     g_pendingSmsAcked = false;
@@ -2969,6 +3491,8 @@ static bool reportInboundSmsToServer(int msgIndex, const String& sender, const S
       bool confirmed = (g_pendingSmsAcked && g_pendingSmsAckOk);
       g_pendingSmsAckId = "";
       if (confirmed) {
+        g_httpsConsecFailures = 0;
+        g_httpsCircuitOpenUntilMs = 0;
         return true;
       }
       logEvent("SMS", "WS delivery ACK missing for %s (connected=%d) -> trying HTTPS fallback",
@@ -2977,11 +3501,86 @@ static bool reportInboundSmsToServer(int msgIndex, const String& sender, const S
       g_pendingSmsAckId = "";
     }
   }
+  // M6: HTTPS fallback circuit breaker prevents hanging every SMS during a server outage
+  unsigned long now = millis();
+  if (g_httpsCircuitOpenUntilMs != 0 && (long)(now - g_httpsCircuitOpenUntilMs) < 0) {
+    logEvent("HTTP", "Skipping HTTPS fallback for %s (circuit breaker open)", eventId.c_str());
+    return false;
+  }
   if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
     int code = httpPostJson(buildHttpEndpoint("/api/esp32/events"), json);
-    return (code >= 200 && code < 300);
+    if (code >= 200 && code < 300) {
+      g_httpsConsecFailures = 0;
+      g_httpsCircuitOpenUntilMs = 0;
+      return true;
+    }
+    g_httpsConsecFailures++;
+    if (g_httpsConsecFailures >= 2) {
+      g_httpsCircuitOpenUntilMs = millis() + 60000UL;
+      logEvent("HTTP", "HTTPS fallback circuit breaker opened for 60s after %d failures", g_httpsConsecFailures);
+    }
   }
   return false;
+}
+
+static bool reportInboundSmsToServer(int msgIndex, const String& sender, const String& text,
+                                     const String& pduHex, const String& udhHex,
+                                     const String& smsc, const String& sentAt) {
+  String eventId = smsEventId(msgIndex, pduHex, sender + "|" + text);
+  JsonDocument doc;
+  doc["type"]      = "sms_received";
+  doc["event_id"]  = eventId;
+  doc["node_id"]   = g_cfg.nodeId;
+  doc["imsi"]      = g_state.imsi;
+  doc["sender"]    = sender;
+  doc["text"]      = text;
+  if (udhHex.length() > 0) doc["udh"] = udhHex;
+  if (smsc.length() > 0)   doc["smsc"] = smsc;
+  if (pduHex.length() > 0) doc["pdu"] = pduHex;
+  if (sentAt.length() > 0) doc["sent_at"] = sentAt;
+  doc["timestamp"] = isSystemTimeValid() ? getIsoTimestampUtc() : (sentAt.length() ? sentAt : getIsoTimestampUtc());
+
+  String json;
+  serializeJson(doc, json);
+  return sendAckedSmsEvent(eventId, json);
+}
+
+// L6: Report undecodable SIM PDU to server so it can be archived and cleared from SIM storage
+static bool reportUndecodableSmsToServer(int msgIndex, const String& rawPdu, const String& reason) {
+  String eventId = smsEventId(msgIndex, rawPdu, "undecodable:" + String(msgIndex));
+  JsonDocument doc;
+  doc["type"]      = "sms_undecodable";
+  doc["event_id"]  = eventId;
+  doc["node_id"]   = g_cfg.nodeId;
+  doc["imsi"]      = g_state.imsi;
+  doc["sim_index"] = msgIndex;
+  doc["raw_pdu"]   = rawPdu;
+  doc["reason"]    = reason;
+  doc["timestamp"] = getIsoTimestampUtc();
+
+  String json;
+  serializeJson(doc, json);
+  return sendAckedSmsEvent(eventId, json);
+}
+
+static void reportModemEventToServer(const String& eventName, const String& detail) {
+  JsonDocument doc;
+  doc["type"]      = "modem_event";
+  doc["node_id"]   = g_cfg.nodeId;
+  doc["event"]     = eventName;
+  doc["detail"]    = detail;
+  doc["cpin"]      = g_state.cpinStatus;
+  doc["timestamp"] = getIsoTimestampUtc();
+  String json;
+  serializeJson(doc, json);
+  if (g_wsConnected) {
+    wsSendText(json);
+  } else if (WiFi.status() == WL_CONNECTED && g_cfg.serverHttpBase.length() > 0) {
+    unsigned long now = millis();
+    if (g_httpsCircuitOpenUntilMs == 0 || (long)(now - g_httpsCircuitOpenUntilMs) >= 0) {
+      httpPostJson(buildHttpEndpoint("/api/esp32/events"), json);
+    }
+  }
 }
 
 static void reportIncomingCallToServer(const String& caller) {
@@ -3010,6 +3609,24 @@ static void handleServerMessage(const String& payload) {
 
   String type = doc["type"] | "";
   String cmdId = doc["cmd_id"] | "";
+
+  // M4: While an SMS batch is waiting for ACKs, only handle ack and ping immediately;
+  // defer all other commands until after the batch finishes so SIM slots cannot be corrupted.
+  if (g_deferCommands && type != "ack" && type != "ping") {
+    if (g_deferredCmdCount < 4) {
+      g_deferredCmds[g_deferredCmdCount++] = payload;
+      logEvent("WSS", "Deferred '%s' command until SMS batch finishes (queued=%d)",
+               type.c_str(), g_deferredCmdCount);
+    } else {
+      JsonDocument busy;
+      busy["type"]   = "cmd_result";
+      busy["cmd_id"] = cmdId;
+      busy["ok"]     = false;
+      busy["error"]  = "busy: SMS batch in progress";
+      sendCmdAckToServer(busy);
+    }
+    return;
+  }
 
   if (type == "ack") {
     String evId = doc["event_id"] | "";
@@ -3069,15 +3686,15 @@ static void handleServerMessage(const String& payload) {
 
   if (type == "send_ussd" || type == "ussd") {
     String code = doc["code"] | (doc["ussd"] | "*100#");
-    sendAT("AT+CSCS=\"GSM\"", 1000);
-    String resp = sendAT(String("AT+CUSD=1,\"") + code + "\",15", 10000, "+CUSD:");
-    sendAT("AT+CSCS=\"UCS2\"", 1000);
+    String resp, err;
+    bool ok = runUssdCommand(code, resp, err);
 
     JsonDocument ack;
     ack["type"]     = "cmd_result";
     ack["cmd_id"]   = cmdId;
-    ack["ok"]       = (resp.indexOf("ERROR") < 0);
+    ack["ok"]       = ok;
     ack["response"] = resp;
+    if (!ok && err.length() > 0) ack["error"] = err;
     sendCmdAckToServer(ack);
     return;
   }
@@ -3504,8 +4121,14 @@ static void handleServerMessage(const String& payload) {
       ack["report"] = "NTP Sync Result: " + getLocalTimeFormatted() + "\nUTC: " + getIsoTimestampUtc();
     } else if (action == "pulse_pwkey") {
       pulseSim800Pwkey();
-      refreshModemTelemetry();
-      ack["report"] = "PWKEY pulsed (1.2s). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+      delayFeedWdt(2500);
+      if (probeModemAt(5, 600, 200)) {
+        initSim800Modem();
+      } else {
+        refreshModemTelemetry();
+      }
+      ack["report"] = "PWKEY pulsed (1.2s, inverted=" + String(g_pwkeyInverted ? "1" : "0") +
+                      "). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
     } else if (action == "locate_blink" || action == "identify") {
       uint32_t dur = doc["duration_sec"].is<int>() ? (uint32_t)max(0, (int)doc["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
       ack["report"] = startLocateBlink(dur, "Server Diag");
@@ -3616,18 +4239,48 @@ static void wsPollIncoming() {
   }
 }
 
+static void replayDeferredServerCommands() {
+  if (g_deferCommands || g_deferredCmdCount <= 0) return;
+  int count = g_deferredCmdCount;
+  String localCopy[4];
+  for (int i = 0; i < count; i++) {
+    localCopy[i] = g_deferredCmds[i];
+    g_deferredCmds[i] = "";
+  }
+  g_deferredCmdCount = 0;
+  for (int i = 0; i < count; i++) {
+    feedWatchdog();
+    handleServerMessage(localCopy[i]);
+  }
+}
+
 // ============================================================================
-// Poll SIM800 Unread / Stored SMS Messages (AT+CMGL=4)
+// Poll SIM800 Unread / Stored SMS Messages (AT+CMGL=4) — M4, M6, L6, L7
 // ============================================================================
 void pollSimSmsMessages() {
   if (g_pollingSms) return;
   if (!g_state.modemReady || g_state.cpinStatus != "READY") return;
   g_pollingSms = true;
+  g_deferCommands = true;
+
   String resp = sendAT("AT+CMGL=4", 5000);
   int pos = 0;
+  int processed = 0;
+  int deliveredCount = 0;
+  bool deliveryFailed = false;
+  bool morePending = false;
+  unsigned long batchStart = millis();
+
   while (true) {
     int hdr = resp.indexOf("+CMGL:", pos);
     if (hdr < 0) break;
+
+    // M6: Cap work per pass (max 5 messages or 10s) so Web UI, WDT, and calls stay responsive
+    if (processed >= 5 || (millis() - batchStart > 10000UL)) {
+      morePending = true;
+      break;
+    }
+
     int lineEnd = resp.indexOf('\n', hdr);
     if (lineEnd < 0) break;
 
@@ -3641,25 +4294,54 @@ void pollSimSmsMessages() {
     if (pduEnd < 0) pduEnd = resp.length();
     String pduLine = resp.substring(pduStart, pduEnd);
     pduLine.trim();
-
-    if (pduLine.length() > 16) {
-      String sender, text, udh, smsc;
-      if (decodeDeliverPdu(pduLine, sender, text, udh, smsc)) {
-        logEvent("SMS", "Inbound SMS idx=%d from=%s%s", msgIndex, sender.c_str(),
-                 udh.length() > 0 ? " (multipart)" : "");
-        if (reportInboundSmsToServer(msgIndex, sender, text, pduLine, udh, smsc) && msgIndex >= 0) {
-          String delResp = sendAT(String("AT+CMGD=") + String(msgIndex), 5000);
-          if (delResp.indexOf("OK") < 0) {
-            delResp.trim();
-            logEvent("SMS", "Delete of idx=%d failed: %s", msgIndex, delResp.c_str());
-          }
-        } else {
-          logEvent("SMS", "Keeping SMS idx=%d on SIM (delivery not confirmed by server)", msgIndex);
-        }
-      }
-    }
     pos = pduEnd + 1;
+    processed++;
+
+    String sender, text, udh, smsc, sentAt;
+    bool decoded = (pduLine.length() > 16) && decodeDeliverPdu(pduLine, sender, text, udh, smsc, sentAt);
+    bool confirmed = false;
+
+    if (decoded) {
+      logEvent("SMS", "Inbound SMS idx=%d from=%s%s", msgIndex, sender.c_str(),
+               udh.length() > 0 ? " (multipart)" : "");
+      confirmed = reportInboundSmsToServer(msgIndex, sender, text, pduLine, udh, smsc, sentAt);
+    } else {
+      // L6: Report undecodable PDU so it can be logged/archived and cleared instead of filling SIM forever
+      g_undecodableSmsCount++;
+      String reason = (pduLine.length() <= 16) ? "pdu_too_short" : "decode_deliver_pdu_failed";
+      logEvent("SMS", "Undecodable SMS idx=%d (%s, len=%u) -> reporting to server",
+               msgIndex, reason.c_str(), (unsigned)pduLine.length());
+      confirmed = reportUndecodableSmsToServer(msgIndex, pduLine, reason);
+    }
+
+    if (confirmed && msgIndex >= 0) {
+      deliveredCount++;
+      String delResp = sendAT(String("AT+CMGD=") + String(msgIndex), 5000);
+      if (delResp.indexOf("OK") < 0) {
+        delResp.trim();
+        logEvent("SMS", "Delete of idx=%d failed: %s", msgIndex, delResp.c_str());
+      }
+    } else if (!confirmed) {
+      // M6: Stop batch on first delivery failure so an outage does not block the device for minutes
+      logEvent("SMS", "Delivery failed for idx=%d -> stopping batch and backing off poll", msgIndex);
+      deliveryFailed = true;
+      break;
+    }
   }
+
+  if (deliveryFailed) {
+    uint32_t nextBackoff = g_smsPollBackoffMs * 2UL;
+    if (nextBackoff > 300000UL) nextBackoff = 300000UL;
+    g_smsPollBackoffMs = nextBackoff;
+  } else {
+    g_smsPollBackoffMs = SMS_POLL_INTERVAL_MS;
+    if (morePending && deliveredCount > 0) {
+      // Schedule next slice ~1s later after loop() serves Web UI / deferred commands
+      g_lastSmsPollMs = millis() - (g_smsPollBackoffMs > 1000UL ? (g_smsPollBackoffMs - 1000UL) : 0UL);
+    }
+  }
+
+  g_deferCommands = false;
   g_pollingSms = false;
 }
 
@@ -4753,10 +5435,10 @@ static void setupWebServer() {
       res["report"] = "Command: " + cmd + "\n\nResponse:\n" + (raw.length() ? raw : "(Timeout / No Response)");
     } else if (action == "ussd") {
       String code = req["cmd"] | "*100#";
-      sendAT("AT+CSCS=\"GSM\"", 1000);
-      String raw = sendAT(String("AT+CUSD=1,\"") + code + "\",15", 10000, "+CUSD:");
-      sendAT("AT+CSCS=\"UCS2\"", 1000);
-      res["report"] = "USSD Code: " + code + "\n\nResponse:\n" + raw;
+      String ussdResp, ussdErr;
+      bool ok = runUssdCommand(code, ussdResp, ussdErr);
+      res["ok"] = ok;
+      res["report"] = "USSD Code: " + code + "\n\nResponse:\n" + (ok ? ussdResp : ussdErr);
     } else if (action == "send_sms") {
       String to  = req["recipient"] | "";
       String txt = req["text"] | "";
@@ -4773,8 +5455,14 @@ static void setupWebServer() {
       res["report"] = "NTP Sync Result: " + getLocalTimeFormatted() + "\nUTC: " + getIsoTimestampUtc();
     } else if (action == "pulse_pwkey") {
       pulseSim800Pwkey();
-      refreshModemTelemetry();
-      res["report"] = "PWKEY pulsed (1.2s). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+      delayFeedWdt(2500);
+      if (probeModemAt(5, 600, 200)) {
+        initSim800Modem();
+      } else {
+        refreshModemTelemetry();
+      }
+      res["report"] = "PWKEY pulsed (1.2s, inverted=" + String(g_pwkeyInverted ? "1" : "0") +
+                      "). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
     } else if (action == "locate_blink" || action == "identify") {
       uint32_t dur = req["duration_sec"].is<int>() ? (uint32_t)max(0, (int)req["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
       res["report"] = startLocateBlink(dur, "On-Device Web UI");
@@ -4950,6 +5638,76 @@ void setup() {
   sendHeartbeatTelemetry();
 }
 
+static void serviceQueuedUrcs() {
+  drainSerialUrcs();
+  bool ringSeen = false;
+  String clipCaller = "";
+
+  while (g_urcCount > 0) {
+    String line = g_urcQueue[g_urcHead];
+    g_urcHead = (g_urcHead + 1) % URC_QUEUE_SIZE;
+    g_urcCount--;
+
+    if (line.startsWith("+CLIP:")) {
+      int q1 = line.indexOf('"');
+      int q2 = (q1 >= 0) ? line.indexOf('"', q1 + 1) : -1;
+      clipCaller = (q1 >= 0 && q2 > q1) ? line.substring(q1 + 1, q2) : "Unknown";
+      clipCaller.trim();
+      ringSeen = true;
+    } else if (line == "RING") {
+      ringSeen = true;
+    } else if (line.startsWith("+CMTI:") || line.startsWith("+CMT:")) {
+      g_newSmsUrcPending = true;
+    } else if (line == "RDY" || line == "Call Ready" || line == "SMS Ready") {
+      logEvent("SIM800", "Unsolicited modem restart URC: '%s' -> scheduling re-init", line.c_str());
+      g_modemRestartPending = true;
+    } else if (line.startsWith("UNDER-VOLTAGE") || line.startsWith("OVER-VOLTAGE") ||
+               line.startsWith("NORMAL POWER DOWN")) {
+      logEvent("PWR", "SIM800 voltage/power URC: %s", line.c_str());
+      g_lastWatchdogEvent = "SIM800 URC: " + line;
+      reportModemEventToServer("sim800_power_urc", line);
+    } else if (line.startsWith("+CPIN:")) {
+      String st = line.substring(6);
+      st.trim();
+      logEvent("SIM", "Unsolicited +CPIN URC: %s", st.c_str());
+      if (st != g_state.cpinStatus) {
+        g_state.cpinStatus = st;
+        g_cpinChangedAlert = true;
+        if (st.indexOf("SIM PIN") >= 0) {
+          g_pinTriedThisEpisode = false;
+        }
+      }
+    }
+  }
+
+  if (ringSeen) {
+    if (clipCaller.isEmpty()) {
+      unsigned long waitClip = millis();
+      while (millis() - waitClip < 600UL) {
+        feedWatchdog();
+        drainSerialUrcs();
+        for (int i = 0; i < g_urcCount; i++) {
+          int idx = (g_urcHead + i) % URC_QUEUE_SIZE;
+          if (g_urcQueue[idx].startsWith("+CLIP:")) {
+            int q1 = g_urcQueue[idx].indexOf('"');
+            int q2 = (q1 >= 0) ? g_urcQueue[idx].indexOf('"', q1 + 1) : -1;
+            clipCaller = (q1 >= 0 && q2 > q1) ? g_urcQueue[idx].substring(q1 + 1, q2) : "Unknown";
+            clipCaller.trim();
+            g_urcQueue[idx] = "";
+            break;
+          }
+        }
+        if (clipCaller.length() > 0) break;
+        delay(10);
+      }
+    }
+    if (clipCaller.isEmpty()) clipCaller = "Unknown";
+    logEvent("CALL", "Incoming RING/+CLIP from '%s' -> hanging up (ATH)", clipCaller.c_str());
+    sendAT("ATH", 1500);
+    reportIncomingCallToServer(clipCaller);
+  }
+}
+
 void loop() {
   unsigned long loopStart = millis();
   // 1. Feed Layer 1 ESP32 Hardware Task Watchdog
@@ -5090,6 +5848,7 @@ void loop() {
       }
     }
     wsPollIncoming();
+    replayDeferredServerCommands();
 
     // Layer 4 Server Offline Watchdog: recover wedged lwIP/DNS/IPv6 state after 10m with no server contact
     const bool apClientsActive = (g_apActive && WiFi.softAPgetStationNum() > 0);
@@ -5102,52 +5861,31 @@ void loop() {
     }
   }
 
-  // 5. Watch for SIM800 Unsolicited Result Codes (+CMTI incoming SMS, +CLIP/RING incoming call)
-  if (SerialAT.available()) {
-    String urc;
-    while (SerialAT.available()) {
-      urc += (char)SerialAT.read();
-      delay(2);
-    }
-    if (urc.indexOf("+CLIP:") >= 0) {
-      int clipIdx = urc.indexOf("+CLIP:");
-      int q1 = urc.indexOf('"', clipIdx);
-      int q2 = (q1 >= 0) ? urc.indexOf('"', q1 + 1) : -1;
-      String caller = (q1 >= 0 && q2 > q1) ? urc.substring(q1 + 1, q2) : "Unknown";
-      caller.trim();
-      logEvent("CALL", "Incoming RING/+CLIP from '%s' -> hanging up (ATH)", caller.c_str());
-      sendAT("ATH", 1500);
-      reportIncomingCallToServer(caller);
-    } else if (urc.indexOf("RING") >= 0) {
-      // Wait briefly for +CLIP line right after RING before hanging up
-      unsigned long waitClip = millis();
-      while (millis() - waitClip < 600) {
-        while (SerialAT.available()) urc += (char)SerialAT.read();
-        if (urc.indexOf("+CLIP:") >= 0) break;
-        delay(10);
-      }
-      String caller = "Unknown";
-      int clipIdx = urc.indexOf("+CLIP:");
-      if (clipIdx >= 0) {
-        int q1 = urc.indexOf('"', clipIdx);
-        int q2 = (q1 >= 0) ? urc.indexOf('"', q1 + 1) : -1;
-        if (q1 >= 0 && q2 > q1) caller = urc.substring(q1 + 1, q2);
-      }
-      caller.trim();
-      logEvent("CALL", "Incoming RING from '%s' -> hanging up (ATH)", caller.c_str());
-      sendAT("ATH", 1500);
-      reportIncomingCallToServer(caller);
-    }
-    if (urc.indexOf("+CMTI:") >= 0) {
-      Serial.println("[SIM800] +CMTI new SMS notification -> polling SIM storage");
-      pollSimSmsMessages();
-    }
+  // 5. Process queued SIM800 Unsolicited Result Codes (M1: RING/+CLIP, +CMTI, RDY, UNDER-VOLTAGE, +CPIN)
+  serviceQueuedUrcs();
+  if (g_modemRestartPending) {
+    g_modemRestartPending = false;
+    g_pinTriedThisEpisode = false;
+    initSim800Modem();
+    sendHeartbeatTelemetry();
+  }
+  if (g_cpinChangedAlert) {
+    g_cpinChangedAlert = false;
+    reportModemEventToServer("cpin_changed", g_state.cpinStatus);
+    sendHeartbeatTelemetry();
+  }
+  if (g_newSmsUrcPending) {
+    g_newSmsUrcPending = false;
+    Serial.println("[SIM800] +CMTI new SMS notification -> polling SIM storage");
+    pollSimSmsMessages();
+    replayDeferredServerCommands();
   }
 
-  // 6. Periodic SIM SMS storage poll
-  if (now - g_lastSmsPollMs > SMS_POLL_INTERVAL_MS) {
+  // 6. Periodic SIM SMS storage poll (M6: backs off during server outage)
+  if (now - g_lastSmsPollMs > g_smsPollBackoffMs) {
     g_lastSmsPollMs = now;
     pollSimSmsMessages();
+    replayDeferredServerCommands();
   }
 
   // 6b. Fast PMU/ADC power & battery state poll (2s) -> instant UPS failover / USB restore telemetry
