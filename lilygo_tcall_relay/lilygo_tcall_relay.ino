@@ -47,6 +47,7 @@
 #include <lwip/netdb.h>
 #include <lwip/dns.h>
 #include "mbedtls/base64.h"
+#include "mbedtls/sha256.h"
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/error.h"
 
@@ -56,7 +57,7 @@
   #include "config.example.h"
 #endif
 
-#define FIRMWARE_VERSION     "2.7.2-pwr-fix"
+#define FIRMWARE_VERSION     "2.7.3-sec-ota"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -378,7 +379,7 @@ void refreshModemTelemetry();
 void pollSimSmsMessages();
 bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs = nullptr);
 void configureNtpTime(bool waitForSync = false);
-bool performHttpUrlOta(const String& binUrl, String& outError);
+bool performHttpUrlOta(const String& binUrl, String& outError, const String& expectedSha256 = "");
 static bool isSystemTimeValid();
 static void logEvent(const char* tag, const char* fmt, ...);
 static void wsPollIncoming();
@@ -2129,9 +2130,6 @@ static bool wsConnect() {
   if (path.indexOf("node_id=") < 0) {
     path += (path.indexOf('?') >= 0 ? "&" : "?");
     path += "node_id=" + g_cfg.nodeId;
-    if (g_cfg.apiKey.length() > 0) {
-      path += "&token=" + g_cfg.apiKey;
-    }
   }
 
   wsStopClient();
@@ -2368,7 +2366,7 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
 // ============================================================================
 // OTA Firmware Update Engine (HTTP/HTTPS URL Pull + ArduinoOTA)
 // ============================================================================
-bool performHttpUrlOta(const String& binUrl, String& outError) {
+bool performHttpUrlOta(const String& binUrl, String& outError, const String& expectedSha256) {
   if (WiFi.status() != WL_CONNECTED) {
     outError = "Wi-Fi not connected";
     return false;
@@ -2378,30 +2376,153 @@ bool performHttpUrlOta(const String& binUrl, String& outError) {
     return false;
   }
 
-  logEvent("OTA", "Pulling firmware from %s ...", binUrl.c_str());
-  g_otaInProgress = true;
-  httpUpdate.rebootOnUpdate(false);
-  httpUpdate.onProgress([](int cur, int total) {
-    feedWatchdog();
-  });
-
-  t_httpUpdate_return ret;
-  if (binUrl.startsWith("https://")) {
-    WiFiClientSecure secClient;
-    configureTlsClient(secClient);
-    ret = httpUpdate.update(secClient, binUrl);
-  } else {
-    WiFiClient plainClient;
-    ret = httpUpdate.update(plainClient, binUrl);
+  String expHash = expectedSha256;
+  expHash.trim();
+  expHash.toLowerCase();
+  if (expHash.length() > 0 && expHash.length() != 64) {
+    outError = "Invalid expected SHA-256 length";
+    return false;
   }
+
+  logEvent("OTA", "Pulling firmware from %s (sha256=%s)...",
+           binUrl.c_str(), expHash.length() == 64 ? expHash.substring(0, 12).c_str() : "auto");
+  g_otaInProgress = true;
+  feedWatchdog();
+
+  HTTPClient http;
+  http.setConnectTimeout(6000);
+  http.setTimeout(25000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  const char* hdrKeys[] = {"X-Firmware-SHA256"};
+  http.collectHeaders(hdrKeys, 1);
+
+  WiFiClientSecure secClient;
+  WiFiClient plainClient;
+  bool begun = false;
+  if (binUrl.startsWith("https://")) {
+    configureTlsClient(secClient);
+    begun = http.begin(secClient, binUrl);
+  } else {
+    begun = http.begin(plainClient, binUrl);
+  }
+  if (!begun) {
+    g_otaInProgress = false;
+    outError = "HTTP begin failed";
+    return false;
+  }
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    outError = String("HTTP GET failed (status ") + String(code) + ")";
+    http.end();
+    g_otaInProgress = false;
+    logEvent("OTA", "Update failed: %s", outError.c_str());
+    return false;
+  }
+
+  if (expHash.isEmpty() && http.hasHeader("X-Firmware-SHA256")) {
+    String hdrHash = http.header("X-Firmware-SHA256");
+    hdrHash.trim();
+    hdrHash.toLowerCase();
+    if (hdrHash.length() == 64) expHash = hdrHash;
+  }
+
+  int contentLen = http.getSize();
+  if (contentLen <= 0 || contentLen > 2000000) {
+    outError = String("Invalid firmware Content-Length: ") + String(contentLen);
+    http.end();
+    g_otaInProgress = false;
+    return false;
+  }
+
+  if (!Update.begin((size_t)contentLen, U_FLASH)) {
+    outError = String("Update.begin failed: ") + Update.errorString();
+    http.end();
+    g_otaInProgress = false;
+    return false;
+  }
+
+  mbedtls_sha256_context shaCtx;
+  mbedtls_sha256_init(&shaCtx);
+  mbedtls_sha256_starts(&shaCtx, 0);
+
+  WiFiClient* stream = http.getStreamPtr();
+  uint8_t buf[1024];
+  int remaining = contentLen;
+  size_t totalWritten = 0;
+  unsigned long lastRx = millis();
+  bool ok = true;
+
+  while (remaining > 0) {
+    feedWatchdog();
+    size_t avail = stream->available();
+    if (avail == 0) {
+      if (!http.connected() || millis() - lastRx > 15000UL) {
+        outError = "Stream stalled during OTA download";
+        ok = false;
+        break;
+      }
+      delay(5);
+      continue;
+    }
+    size_t toRead = min((size_t)remaining, min(avail, sizeof(buf)));
+    int rd = stream->readBytes(buf, toRead);
+    if (rd <= 0) {
+      delay(5);
+      continue;
+    }
+    lastRx = millis();
+    if (totalWritten == 0 && buf[0] != 0xE9) {
+      outError = "Verify Bin Header Failed (not an ESP32 firmware image)";
+      ok = false;
+      break;
+    }
+    mbedtls_sha256_update(&shaCtx, buf, (size_t)rd);
+    if (Update.write(buf, (size_t)rd) != (size_t)rd) {
+      outError = String("Update.write failed: ") + Update.errorString();
+      ok = false;
+      break;
+    }
+    totalWritten += (size_t)rd;
+    remaining -= rd;
+  }
+
+  uint8_t digest[32];
+  mbedtls_sha256_finish(&shaCtx, digest);
+  mbedtls_sha256_free(&shaCtx);
+  http.end();
+
+  char hexDigest[65];
+  for (int i = 0; i < 32; i++) {
+    snprintf(hexDigest + (i * 2), 3, "%02x", digest[i]);
+  }
+  hexDigest[64] = '\0';
+  String actualHash(hexDigest);
+
+  if (ok && expHash.length() == 64 && actualHash != expHash) {
+    Update.abort();
+    outError = "OTA SHA-256 mismatch! Got " + actualHash.substring(0, 16) + "... expected " + expHash.substring(0, 16) + "...";
+    ok = false;
+  }
+
+  if (ok) {
+    if (!Update.end(true)) {
+      outError = String("Update.end failed: ") + Update.errorString();
+      ok = false;
+    }
+  } else {
+    Update.abort();
+  }
+
   g_otaInProgress = false;
   feedWatchdog();
 
-  if (ret == HTTP_UPDATE_OK) {
-    logEvent("OTA", "HTTP/HTTPS Update succeeded! Rebooting...");
+  if (ok) {
+    logEvent("OTA", "HTTPS Update succeeded (%u B, sha256=%s...%s)! Rebooting...",
+             (unsigned)totalWritten, actualHash.substring(0, 12).c_str(),
+             expHash.length() == 64 ? " VERIFIED" : "");
     return true;
   }
-  outError = httpUpdate.getLastErrorString();
   logEvent("OTA", "Update failed: %s", outError.c_str());
   return false;
 }
@@ -2838,8 +2959,9 @@ static void handleServerMessage(const String& payload) {
 
   if (type == "ota_update") {
     String url = doc["url"] | "";
+    String sha = doc["sha256"] | "";
     String err;
-    bool ok = performHttpUrlOta(url, err);
+    bool ok = performHttpUrlOta(url, err, sha);
     JsonDocument ack;
     ack["type"]   = "cmd_result";
     ack["cmd_id"] = cmdId;
