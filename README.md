@@ -97,6 +97,7 @@ Prerequisites: `esp32:esp32` Arduino board core and `ArduinoJson` library. Optio
 
 - Automated **CodeQL** (`actions`), **Dependency Review**, **OpenSSF Scorecard**, **Dependabot**, and **Secret Scanning** run continuously.
 - Every firmware release publishes `SHA256SUMS.txt`, an SPDX SBOM, and signed **GitHub SLSA Build Provenance** attestations. See [SECURITY.md](SECURITY.md).
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request guidelines, host C++17 unit/libFuzzer testing, and coding standards.
 
 ---
 
