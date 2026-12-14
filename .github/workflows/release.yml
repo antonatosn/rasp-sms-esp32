@@ -54,8 +54,8 @@ jobs:
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32
-          arduino-cli lib install "ArduinoJson"
+          arduino-cli core install esp32:esp32@3.3.10
+          arduino-cli lib install "ArduinoJson@7.4.3"
 
       - name: Compile LILYGO T-Call ESP32 Firmware
         env:
@@ -72,6 +72,24 @@ jobs:
           if [ -f lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin ]; then
             cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin "dist/rasp-sms-esp32_${TAG}_merged.bin"
           fi
+          app_sha="$(sha256sum "dist/rasp-sms-esp32_${TAG}_ota.bin" | awk '{print $1}')"
+          app_size="$(stat -c%s "dist/rasp-sms-esp32_${TAG}_ota.bin")"
+          merged_sha=""
+          merged_size=0
+          if [ -f "dist/rasp-sms-esp32_${TAG}_merged.bin" ]; then
+            merged_sha="$(sha256sum "dist/rasp-sms-esp32_${TAG}_merged.bin" | awk '{print $1}')"
+            merged_size="$(stat -c%s "dist/rasp-sms-esp32_${TAG}_merged.bin")"
+          fi
+          jq -n \
+            --arg version "${TAG#v}" \
+            --arg app_bin "rasp-sms-esp32_${TAG}_ota.bin" \
+            --arg app_sha256 "$app_sha" \
+            --argjson app_size "$app_size" \
+            --arg merged_bin "rasp-sms-esp32_${TAG}_merged.bin" \
+            --arg merged_sha256 "$merged_sha" \
+            --argjson merged_size "$merged_size" \
+            '{version: $version, app_bin: $app_bin, app_size: $app_size, app_sha256: $app_sha256, merged_bin: $merged_bin, merged_size: $merged_size, merged_sha256: $merged_sha256}' \
+            > "dist/rasp-sms-esp32_${TAG}_manifest.json"
           cp lilygo_tcall_relay/build/*.bin "stage/rasp-sms-esp32_${TAG}/"
           cp lilygo_tcall_relay/config.example.h LICENSE README.md SECURITY.md "stage/rasp-sms-esp32_${TAG}/"
           (cd stage && zip -rq "../dist/rasp-sms-esp32_${TAG}_firmware.zip" "rasp-sms-esp32_${TAG}")
@@ -86,12 +104,22 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
-      - name: Finalize SBOM and SHA256SUMS
+      - name: Generate CycloneDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Finalize SBOMs and SHA256SUMS
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           mv dist/sbom.spdx.json "dist/rasp-sms-esp32_${TAG}.spdx.json"
+          mv dist/sbom.cdx.json "dist/rasp-sms-esp32_${TAG}.cdx.json"
           (cd dist && sha256sum rasp-sms-esp32* > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 

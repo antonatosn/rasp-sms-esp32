@@ -743,6 +743,17 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                   </select>
                 </div>
                 <div class="field"><label for="cf_otapass">OTA password</label><input class="input" id="cf_otapass" type="password" placeholder="Leave blank to keep"></div>
+                <div class="field">
+                  <label for="cf_webpass">Web UI password <span class="xs subtle" id="cf_webpass_state">(open)</span></label>
+                  <input class="input" id="cf_webpass" type="password" placeholder="User: admin (blank = keep)">
+                </div>
+                <div class="field" id="cf_clear_webpass_wrap" hidden>
+                  <label for="cf_clear_webpass">Disable Web UI auth</label>
+                  <label class="row" style="gap:6px;align-items:center;min-height:32px;cursor:pointer">
+                    <input type="checkbox" id="cf_clear_webpass">
+                    <span class="sm">Clear Web UI password on save</span>
+                  </label>
+                </div>
               </div>
             </div>
             <div class="panel-foot">
@@ -1037,6 +1048,11 @@ async function loadStatus() {
     setText('fw_board', rev + ' · ' + (d.pmu_type || 'Unknown'));
     setText('fw_heap', fmtKb(d.free_heap) + ' / ' + fmtKb(d.min_free_heap));
     setText('fw_up', fmtUptime(d.uptime_s));
+
+    const webAuthOn = Boolean(d.web_auth_enabled || d.has_web_pass);
+    setText('cf_webpass_state', webAuthOn ? '(Basic Auth: admin)' : '(open on LAN)');
+    const clrWrap = $('cf_clear_webpass_wrap');
+    if (clrWrap) clrWrap.hidden = !webAuthOn;
 
     if (!state.cfgLoaded) {
       state.cfgLoaded = true;
@@ -1340,6 +1356,8 @@ async function saveConfig() {
     sim_pin: $('cf_pin').value.trim(),
     api_key: $('cf_key').value.trim(),
     ota_pass: $('cf_otapass').value.trim(),
+    web_pass: $('cf_webpass').value.trim(),
+    clear_web_pass: Boolean($('cf_clear_webpass') && $('cf_clear_webpass').checked),
     ntp_server_1: $('cf_ntp1').value.trim(),
     ntp_server_2: $('cf_ntp2').value.trim(),
     ntp_tz: $('cf_tz').value.trim(),
@@ -1358,6 +1376,8 @@ async function saveConfig() {
     $('cf_pass').value = '';
     $('cf_key').value = '';
     $('cf_otapass').value = '';
+    $('cf_webpass').value = '';
+    if ($('cf_clear_webpass')) $('cf_clear_webpass').checked = false;
     setTimeout(loadStatus, 2500);
   } catch (e) {
     msg.textContent = 'Save failed: ' + e;

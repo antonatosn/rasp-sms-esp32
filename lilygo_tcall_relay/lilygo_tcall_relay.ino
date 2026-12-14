@@ -57,7 +57,11 @@
   #include "config.example.h"
 #endif
 
-#define FIRMWARE_VERSION     "2.7.3-sec-ota"
+#ifndef WEB_ADMIN_PASSWORD
+  #define WEB_ADMIN_PASSWORD ""
+#endif
+
+#define FIRMWARE_VERSION     "2.7.4-webui-auth"
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -229,6 +233,7 @@ struct RuntimeConfig {
   String nodeId;
   String apiKey;
   String otaPass;
+  String webPass;
   String simPin;
   String ntpServer1;
   String ntpServer2;
@@ -246,6 +251,7 @@ static WebServer        g_webServer(80);
 static DNSServer        g_dnsServer;
 static bool             g_apActive = false;
 static bool             g_otaInProgress = false;
+static bool             g_otaUploadAuthed = false;
 static String           g_otaUploadError = "";
 
 // ============================================================================
@@ -488,6 +494,7 @@ static void loadRuntimeConfig() {
   g_cfg.nodeId         = g_prefs.getString("node_id",   TCALL_NODE_ID);
   g_cfg.apiKey         = g_prefs.getString("api_key",   TCALL_API_KEY);
   g_cfg.otaPass        = g_prefs.getString("ota_pass",  OTA_ADMIN_PASSWORD);
+  g_cfg.webPass        = g_prefs.getString("web_pass",  WEB_ADMIN_PASSWORD);
   g_cfg.simPin         = g_prefs.getString("sim_pin",   SIM_PIN_CODE);
   g_cfg.ntpServer1     = g_prefs.getString("ntp_1",     NTP_SERVER_1);
   g_cfg.ntpServer2     = g_prefs.getString("ntp_2",     NTP_SERVER_2);
@@ -525,6 +532,7 @@ static void saveRuntimeConfig() {
   g_prefs.putString("node_id",   g_cfg.nodeId);
   g_prefs.putString("api_key",   g_cfg.apiKey);
   g_prefs.putString("ota_pass",  g_cfg.otaPass);
+  g_prefs.putString("web_pass",  g_cfg.webPass);
   g_prefs.putString("sim_pin",   g_cfg.simPin);
   g_prefs.putString("ntp_1",     g_cfg.ntpServer1);
   g_prefs.putString("ntp_2",     g_cfg.ntpServer2);
@@ -2665,6 +2673,8 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["last_wdt_event"]     = g_lastWatchdogEvent;
   doc["locating"]           = g_locateActive;
   doc["locate_remaining_sec"] = getLocateRemainingSec();
+  doc["has_web_pass"]       = (g_cfg.webPass.length() > 0);
+  doc["web_auth_enabled"]   = (g_cfg.webPass.length() > 0);
 }
 
 static void setAxp192LocateLed(bool enable) {
@@ -2986,6 +2996,7 @@ static void handleServerMessage(const String& payload) {
     ack["has_wifi_pass"] = (g_cfg.wifiPass.length() > 0);
     ack["has_api_key"]   = (g_cfg.apiKey.length() > 0);
     ack["has_ota_pass"]  = (g_cfg.otaPass.length() > 0);
+    ack["has_web_pass"]  = (g_cfg.webPass.length() > 0);
     sendCmdAckToServer(ack);
     return;
   }
@@ -3083,6 +3094,13 @@ static void handleServerMessage(const String& payload) {
     if (doc["ota_pass"].is<const char*>()) {
       String v = doc["ota_pass"].as<String>();
       if (v.length() > 0) g_cfg.otaPass = v;
+    }
+    if (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>()) {
+      g_cfg.webPass = "";
+    } else if (doc["web_pass"].is<const char*>()) {
+      String v = doc["web_pass"].as<String>();
+      v.trim();
+      if (v.length() > 0) g_cfg.webPass = v;
     }
     if (doc["board_rev"].is<int>()) {
       int rev = doc["board_rev"].as<int>();
@@ -3961,12 +3979,33 @@ static String buildFullSimDiagnosticReport() {
   return rep;
 }
 
+static void sendWebSecurityHeaders() {
+  g_webServer.sendHeader("X-Frame-Options", "DENY");
+  g_webServer.sendHeader("X-Content-Type-Options", "nosniff");
+  g_webServer.sendHeader("Referrer-Policy", "no-referrer");
+  g_webServer.sendHeader("Cache-Control", "no-store");
+}
+
+static bool isWebAuthorized() {
+  if (g_cfg.webPass.length() == 0) return true;
+  return g_webServer.authenticate("admin", g_cfg.webPass.c_str());
+}
+
+static bool requireWebAuth() {
+  sendWebSecurityHeaders();
+  if (isWebAuthorized()) return true;
+  g_webServer.requestAuthentication(BASIC_AUTH, "T-Call Relay Admin", "Authentication required");
+  return false;
+}
+
 static void setupWebServer() {
   g_webServer.on("/", HTTP_GET, []() {
+    if (!requireWebAuth()) return;
     g_webServer.send_P(200, "text/html", INDEX_HTML);
   });
 
   g_webServer.on("/api/status", HTTP_GET, []() {
+    if (!requireWebAuth()) return;
     if (g_state.pmuI2cOk || g_state.adcBatValid) {
       readPMUBattery(true);
     }
@@ -3978,6 +4017,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/ca", HTTP_GET, []() {
+    if (!requireWebAuth()) return;
     JsonDocument doc;
     doc["ok"] = true;
     doc["builtin_ca_count"] = 5;
@@ -3991,6 +4031,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/logs", HTTP_GET, []() {
+    if (!requireWebAuth()) return;
     JsonDocument doc;
     doc["ok"] = true;
     doc["log_count"] = g_logCount;
@@ -4012,6 +4053,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/wifi_scan", HTTP_GET, []() {
+    if (!requireWebAuth()) return;
     feedWatchdog();
     int n = WiFi.scanNetworks(false, false);
     feedWatchdog();
@@ -4029,6 +4071,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/config", HTTP_POST, []() {
+    if (!requireWebAuth()) return;
     JsonDocument doc;
     if (deserializeJson(doc, g_webServer.arg("plain"))) {
       g_webServer.send(400, "application/json", "{\"ok\":false,\"message\":\"Invalid JSON\"}");
@@ -4073,11 +4116,19 @@ static void setupWebServer() {
     String newOta = doc["ota_pass"] | "";
     newOta.trim();
     if (newOta.length() > 0) g_cfg.otaPass = newOta;
+    if (doc["clear_web_pass"].is<bool>() && doc["clear_web_pass"].as<bool>()) {
+      g_cfg.webPass = "";
+    } else {
+      String newWebPass = doc["web_pass"] | "";
+      newWebPass.trim();
+      if (newWebPass.length() > 0) g_cfg.webPass = newWebPass;
+    }
     if (doc["board_rev"].is<int>()) g_cfg.boardRev = doc["board_rev"].as<int>();
 
     saveRuntimeConfig();
-    logEvent("CFG", "Saved config (ws=%s, tls_insecure=%d, custom_ca=%u B)",
-             g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0, (unsigned)g_cfg.customCaPem.length());
+    logEvent("CFG", "Saved config (ws=%s, tls_insecure=%d, web_auth=%d, custom_ca=%u B)",
+             g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0,
+             g_cfg.webPass.length() > 0 ? 1 : 0, (unsigned)g_cfg.customCaPem.length());
 
     const bool wifiChanged = (oldSsid != g_cfg.wifiSsid) ||
                              (oldPass != g_cfg.wifiPass) ||
@@ -4117,7 +4168,8 @@ static void setupWebServer() {
   g_webServer.on(
     "/api/ota/upload", HTTP_POST,
     []() {
-      bool ok = !Update.hasError() && g_otaUploadError.isEmpty();
+      if (!requireWebAuth()) return;
+      bool ok = g_otaUploadAuthed && !Update.hasError() && g_otaUploadError.isEmpty();
       String msg = ok ? "{\"ok\":true,\"message\":\"OTA Flash Complete! Rebooting...\"}"
                       : ("{\"ok\":false,\"message\":\"" + g_otaUploadError + "\"}");
       g_webServer.send(ok ? 200 : 500, "application/json", msg);
@@ -4130,6 +4182,13 @@ static void setupWebServer() {
       HTTPUpload& upload = g_webServer.upload();
       feedWatchdog();
       if (upload.status == UPLOAD_FILE_START) {
+        g_otaUploadAuthed = isWebAuthorized();
+        if (!g_otaUploadAuthed) {
+          g_otaInProgress = false;
+          g_otaUploadError = "Authentication required";
+          Serial.println("[WebOTA] Rejected unauthenticated upload attempt");
+          return;
+        }
         g_otaInProgress = true;
         g_otaUploadError = "";
         Serial.printf("[WebOTA] Receiving '%s'\n", upload.filename.c_str());
@@ -4138,14 +4197,14 @@ static void setupWebServer() {
           Serial.printf("[WebOTA] Begin failed: %s\n", g_otaUploadError.c_str());
         }
       } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (g_otaUploadError.isEmpty()) {
+        if (g_otaUploadAuthed && g_otaUploadError.isEmpty()) {
           if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             g_otaUploadError = Update.errorString();
           }
         }
       } else if (upload.status == UPLOAD_FILE_END) {
         g_otaInProgress = false;
-        if (g_otaUploadError.isEmpty()) {
+        if (g_otaUploadAuthed && g_otaUploadError.isEmpty()) {
           if (!Update.end(true)) {
             g_otaUploadError = Update.errorString();
           } else {
@@ -4154,7 +4213,10 @@ static void setupWebServer() {
         }
       } else if (upload.status == UPLOAD_FILE_ABORTED) {
         g_otaInProgress = false;
-        Update.abort();
+        if (g_otaUploadAuthed) {
+          Update.abort();
+        }
+        g_otaUploadAuthed = false;
         g_otaUploadError = "Upload aborted";
       }
     }
@@ -4162,11 +4224,13 @@ static void setupWebServer() {
 
   // HTTP / HTTPS URL Pull OTA
   g_webServer.on("/api/ota/pull", HTTP_POST, []() {
+    if (!requireWebAuth()) return;
     JsonDocument req;
     deserializeJson(req, g_webServer.arg("plain"));
     String url = req["url"] | "";
+    String sha = req["sha256"] | "";
     String err;
-    bool ok = performHttpUrlOta(url, err);
+    bool ok = performHttpUrlOta(url, err, sha);
     if (ok) {
       g_webServer.send(200, "application/json", "{\"ok\":true,\"message\":\"OTA Updated! Rebooting...\"}");
       delay(400);
@@ -4178,6 +4242,7 @@ static void setupWebServer() {
 
   // Interactive Diagnostics, Network Troubleshooter & Recovery Endpoint
   g_webServer.on("/api/diag", HTTP_POST, []() {
+    if (!requireWebAuth()) return;
     JsonDocument req;
     deserializeJson(req, g_webServer.arg("plain"));
     String action = req["action"] | "full_diag";
@@ -4273,6 +4338,7 @@ static void setupWebServer() {
   });
 
   g_webServer.on("/api/locate", HTTP_POST, []() {
+    if (!requireWebAuth()) return;
     JsonDocument req;
     deserializeJson(req, g_webServer.arg("plain"));
     uint32_t dur = req["duration_sec"].is<int>() ? (uint32_t)max(0, (int)req["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;

@@ -18,7 +18,8 @@
 // 3. Node Identity & Shared Secret
 #define TCALL_NODE_ID            "tcall-1"
 #define TCALL_API_KEY            ""
-#define OTA_ADMIN_PASSWORD       ""  // Optional password for ArduinoOTA / Web OTA
+#define OTA_ADMIN_PASSWORD       ""  // Optional password for ArduinoOTA
+#define WEB_ADMIN_PASSWORD       ""  // Optional HTTP Basic Auth password for LAN Web UI (username: admin; blank = open)
 
 // 4. Optional SIM Card PIN (leave empty "" if SIM has no PIN)
 #define SIM_PIN_CODE             ""
