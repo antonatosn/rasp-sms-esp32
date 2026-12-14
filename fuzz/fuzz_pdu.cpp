@@ -38,11 +38,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   (void)pdu_core::isValidNtpTz(raw);
   (void)pdu_core::isValidCustomCaPem(raw);
 
-  // 3. UTF-8 -> UCS-2BE hex encoder & recipient BCD encoder
+  // 3. UTF-8 -> UCS-2BE hex encoder, recipient BCD encoder & outbound GSM-7/UCS-2 PDU builder
   std::string ucs2Hex;
   (void)pdu_core::utf8ToUcs2BeHex(raw, ucs2Hex);
   uint8_t digits = 0, toa = 0;
   (void)pdu_core::encodeRecipientBcd(raw, digits, toa);
+  pdu_core::SubmitPduBatch batch;
+  (void)pdu_core::buildSubmitPdus("+3069000000", raw, data[0], batch, 10);
 
   return 0;
 }

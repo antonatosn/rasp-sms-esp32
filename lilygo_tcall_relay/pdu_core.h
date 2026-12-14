@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace pdu_core {
 
@@ -518,6 +520,266 @@ inline bool isValidCustomCaPem(const std::string& s) {
   if (s.size() > 16384) return false;
   return (s.find("-----BEGIN CERTIFICATE-----") != std::string::npos) &&
          (s.find("-----END CERTIFICATE-----") != std::string::npos);
+}
+
+// I1 & M8: Outbound SMS encoding — GSM-7 (160/153 septets, DCS 00) with automatic safe UCS-2
+// fallback (70/67 code units, DCS 08), never splitting GSM-7 0x1B escapes or UTF-16 surrogate pairs,
+// and enforcing a maximum part cap (default 10 parts).
+struct SubmitPduBatch {
+  bool                     useGsm7 = false;
+  std::vector<std::string> fullPdus;
+  std::vector<int>         tpduByteLens;
+  std::string              error;
+};
+
+inline bool mapCpToGsm7Extension(uint32_t cp, uint8_t& outExt) {
+  switch (cp) {
+    case 0x000C: outExt = 0x0A; return true; // Form feed
+    case 0x005E: outExt = 0x14; return true; // ^
+    case 0x007B: outExt = 0x28; return true; // {
+    case 0x007D: outExt = 0x29; return true; // }
+    case 0x005C: outExt = 0x2F; return true; // '\'
+    case 0x005B: outExt = 0x3C; return true; // [
+    case 0x007E: outExt = 0x3D; return true; // ~
+    case 0x005D: outExt = 0x3E; return true; // ]
+    case 0x007C: outExt = 0x40; return true; // |
+    case 0x20AC: outExt = 0x65; return true; // €
+    default: return false;
+  }
+}
+
+inline bool utf8ToGsm7Septets(const std::string& utf8, std::vector<uint8_t>& outSeptets) {
+  outSeptets.clear();
+  outSeptets.reserve(utf8.size());
+  size_t i = 0;
+  const size_t len = utf8.size();
+  while (i < len) {
+    uint8_t c = static_cast<uint8_t>(utf8[i]);
+    uint32_t cp = 0;
+    if (c < 0x80) {
+      cp = c;
+      i += 1;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+      cp = ((c & 0x1F) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3F);
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+      cp = ((c & 0x0F) << 12) |
+           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 6) |
+           (static_cast<uint8_t>(utf8[i + 2]) & 0x3F);
+      i += 3;
+    } else {
+      return false; // 4-byte UTF-8 (emoji) or invalid sequence -> UCS-2
+    }
+    int basicIdx = -1;
+    for (int k = 0; k < 128; k++) {
+      if (k == 0x1B) continue; // escape slot
+      if (GSM7_BASIC_CP[k] == cp) {
+        basicIdx = k;
+        break;
+      }
+    }
+    if (basicIdx >= 0) {
+      outSeptets.push_back(static_cast<uint8_t>(basicIdx));
+      continue;
+    }
+    uint8_t ext = 0;
+    if (mapCpToGsm7Extension(cp, ext)) {
+      outSeptets.push_back(0x1B);
+      outSeptets.push_back(ext);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+inline void packGsm7Septets(const uint8_t* septets, size_t count, uint8_t fillBits, std::string& outHex) {
+  uint32_t acc = 0;
+  int bits = static_cast<int>(fillBits);
+  for (size_t i = 0; i < count; i++) {
+    acc |= (static_cast<uint32_t>(septets[i] & 0x7F) << bits);
+    bits += 7;
+    while (bits >= 8) {
+      outHex += byteToHex(static_cast<uint8_t>(acc & 0xFF));
+      acc >>= 8;
+      bits -= 8;
+    }
+  }
+  if (bits > 0) {
+    // Per 3GPP TS 23.038 6.1.2.1.1: pad 7 trailing spare bits (bits == 1) with <CR> (0x0D)
+    // so an ambiguous trailing 0x00 cannot render as '@'.
+    if (bits == 1) {
+      acc |= (static_cast<uint32_t>(0x0D) << 1);
+    }
+    outHex += byteToHex(static_cast<uint8_t>(acc & 0xFF));
+  }
+}
+
+inline void utf8ToUcs2Units(const std::string& utf8, std::vector<uint16_t>& outUnits) {
+  outUnits.clear();
+  outUnits.reserve(utf8.size());
+  size_t i = 0;
+  const size_t len = utf8.size();
+  while (i < len) {
+    uint8_t c = static_cast<uint8_t>(utf8[i]);
+    uint32_t cp = 0;
+    if (c < 0x80) {
+      cp = c;
+      i += 1;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+      cp = ((c & 0x1F) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3F);
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+      cp = ((c & 0x0F) << 12) |
+           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 6) |
+           (static_cast<uint8_t>(utf8[i + 2]) & 0x3F);
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+      cp = ((c & 0x07) << 18) |
+           ((static_cast<uint8_t>(utf8[i + 1]) & 0x3F) << 12) |
+           ((static_cast<uint8_t>(utf8[i + 2]) & 0x3F) << 6) |
+           (static_cast<uint8_t>(utf8[i + 3]) & 0x3F);
+      i += 4;
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        cp -= 0x10000;
+        outUnits.push_back(static_cast<uint16_t>(0xD800 | ((cp >> 10) & 0x3FF)));
+        outUnits.push_back(static_cast<uint16_t>(0xDC00 | (cp & 0x3FF)));
+        continue;
+      }
+      cp = '?';
+    } else {
+      cp = '?';
+      i += 1;
+    }
+    outUnits.push_back(static_cast<uint16_t>(cp & 0xFFFF));
+  }
+}
+
+inline bool buildSubmitPdus(const std::string& recipient, const std::string& text,
+                            uint8_t refNum, SubmitPduBatch& out, size_t maxParts = 10) {
+  out = SubmitPduBatch{};
+  uint8_t addrDigits = 0, addrToa = 0x91;
+  std::string addrBcd = encodeRecipientBcd(recipient, addrDigits, addrToa);
+  if (addrDigits == 0) {
+    out.error = "Invalid recipient number";
+    return false;
+  }
+
+  std::vector<uint8_t> septets;
+  if (utf8ToGsm7Septets(text, septets)) {
+    out.useGsm7 = true;
+    std::vector<std::pair<size_t, size_t>> spans;
+    if (septets.size() <= 160) {
+      spans.push_back({0, septets.size()});
+    } else {
+      size_t pos = 0;
+      while (pos < septets.size()) {
+        size_t chunk = std::min<size_t>(153, septets.size() - pos);
+        // Never split a 2-septet GSM-7 extension sequence (0x1B + ext) across parts
+        if (chunk > 1 && pos + chunk < septets.size() && septets[pos + chunk - 1] == 0x1B) {
+          chunk--;
+        }
+        spans.push_back({pos, chunk});
+        pos += chunk;
+        if (spans.size() > maxParts) {
+          out.error = "SMS too long: exceeds maximum " + std::to_string(maxParts) + " GSM-7 parts";
+          return false;
+        }
+      }
+    }
+    const size_t totalParts = spans.size();
+    for (size_t idx = 0; idx < totalParts; idx++) {
+      const size_t start = spans[idx].first;
+      const size_t count = spans[idx].second;
+      std::string tpdu;
+      tpdu += (totalParts > 1) ? "51" : "11"; // SMS-SUBMIT + relative VP [+ UDHI]
+      tpdu += "00";                           // TP-MR
+      tpdu += byteToHex(addrDigits);
+      tpdu += byteToHex(addrToa);
+      tpdu += addrBcd;
+      tpdu += "00";                           // TP-PID
+      tpdu += "00";                           // TP-DCS = GSM 7-bit default alphabet
+      tpdu += "AA";                           // TP-VP = 4 days
+      if (totalParts > 1) {
+        // 6-byte UDH = 48 bits -> 7 septets (1 fill bit)
+        uint8_t udl = static_cast<uint8_t>(7 + count);
+        tpdu += byteToHex(udl);
+        tpdu += "050003";
+        tpdu += byteToHex(refNum);
+        tpdu += byteToHex(static_cast<uint8_t>(totalParts));
+        tpdu += byteToHex(static_cast<uint8_t>(idx + 1));
+        packGsm7Septets(septets.data() + start, count, 1, tpdu);
+      } else {
+        uint8_t udl = static_cast<uint8_t>(count);
+        tpdu += byteToHex(udl);
+        if (count > 0) {
+          packGsm7Septets(septets.data(), count, 0, tpdu);
+        }
+      }
+      out.tpduByteLens.push_back(static_cast<int>(tpdu.size() / 2));
+      out.fullPdus.push_back("00" + tpdu);
+    }
+    return true;
+  }
+
+  // UCS-2 fallback (M8: never split a UTF-16 high/low surrogate pair across part boundaries)
+  out.useGsm7 = false;
+  std::vector<uint16_t> units;
+  utf8ToUcs2Units(text, units);
+  std::vector<std::pair<size_t, size_t>> spans;
+  if (units.size() <= 70) {
+    spans.push_back({0, units.size()});
+  } else {
+    size_t pos = 0;
+    while (pos < units.size()) {
+      size_t chunk = std::min<size_t>(67, units.size() - pos);
+      if (chunk > 1 && pos + chunk < units.size()) {
+        uint16_t last = units[pos + chunk - 1];
+        if (last >= 0xD800 && last <= 0xDBFF) {
+          chunk--;
+        }
+      }
+      spans.push_back({pos, chunk});
+      pos += chunk;
+      if (spans.size() > maxParts) {
+        out.error = "SMS too long: exceeds maximum " + std::to_string(maxParts) + " UCS-2 parts";
+        return false;
+      }
+    }
+  }
+  const size_t totalParts = spans.size();
+  for (size_t idx = 0; idx < totalParts; idx++) {
+    const size_t start = spans[idx].first;
+    const size_t count = spans[idx].second;
+    std::string tpdu;
+    tpdu += (totalParts > 1) ? "51" : "11";
+    tpdu += "00";
+    tpdu += byteToHex(addrDigits);
+    tpdu += byteToHex(addrToa);
+    tpdu += addrBcd;
+    tpdu += "00";
+    tpdu += "08"; // TP-DCS = UCS-2 (16-bit)
+    tpdu += "AA";
+    if (totalParts > 1) {
+      uint8_t udl = static_cast<uint8_t>(6 + count * 2);
+      tpdu += byteToHex(udl);
+      tpdu += "050003";
+      tpdu += byteToHex(refNum);
+      tpdu += byteToHex(static_cast<uint8_t>(totalParts));
+      tpdu += byteToHex(static_cast<uint8_t>(idx + 1));
+    } else {
+      uint8_t udl = static_cast<uint8_t>(count * 2);
+      tpdu += byteToHex(udl);
+    }
+    for (size_t j = 0; j < count; j++) {
+      uint16_t u = units[start + j];
+      tpdu += byteToHex(static_cast<uint8_t>((u >> 8) & 0xFF));
+      tpdu += byteToHex(static_cast<uint8_t>(u & 0xFF));
+    }
+    out.tpduByteLens.push_back(static_cast<int>(tpdu.size() / 2));
+    out.fullPdus.push_back("00" + tpdu);
+  }
+  return true;
 }
 
 }  // namespace pdu_core

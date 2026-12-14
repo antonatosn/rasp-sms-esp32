@@ -111,7 +111,69 @@ int main() {
   assert(!pdu_core::isValidCustomCaPem("not a pem cert"));
   assert(!pdu_core::isValidCustomCaPem(std::string(20000, 'A')));
 
-  // 8. Malformed / truncated PDUs fail safely without UB or OOB reads
+  // 8. I1 & M8: Outbound GSM-7 packing, multipart UDH+fill-bit round-trip, extension/surrogate boundary safety & 10-part cap
+  {
+    // Standard 3GPP TS 23.038 vector: "hellohello" -> E8329BFD4697D9EC37
+    pdu_core::SubmitPduBatch b;
+    assert(pdu_core::buildSubmitPdus("+3069000000", "hellohello", 0x42, b));
+    assert(b.useGsm7);
+    assert(b.fullPdus.size() == 1);
+    assert(b.fullPdus[0].find("E8329BFD4697D9EC37") != std::string::npos);
+
+    // 160 ASCII fits in 1 GSM-7 part; 161 splits into 2 GSM-7 parts and round-trips through decodeGsm7Packed
+    std::string msg160(160, 'A');
+    assert(pdu_core::buildSubmitPdus("+3069000000", msg160, 0x07, b));
+    assert(b.useGsm7 && b.fullPdus.size() == 1);
+
+    std::string msg161(161, 'B');
+    assert(pdu_core::buildSubmitPdus("+3069000000", msg161, 0x07, b));
+    assert(b.useGsm7 && b.fullPdus.size() == 2);
+    // Reconstruct both GSM-7 parts from their UDH+payload using decodeGsm7Packed (skip 7 septets for 6-byte UDH)
+    std::string reassembled;
+    for (const auto& full : b.fullPdus) {
+      size_t udhPos = full.find("0500030702");
+      assert(udhPos != std::string::npos);
+      uint8_t udl = pdu_core::hexByte(full, udhPos - 2);
+      pdu_core::decodeGsm7Packed(full, udhPos, static_cast<int>(udl), 7, false, reassembled);
+    }
+    assert(reassembled == msg161);
+
+    // GSM-7 extension char '€' (2 septets: 0x1B 0x65) right on septet 153 boundary must NOT split across parts
+    std::string msgEuro = std::string(152, 'A') + std::string("\xE2\x82\xAC") + "Z";
+    assert(pdu_core::buildSubmitPdus("+3069000000", msgEuro, 0x11, b));
+    assert(b.useGsm7 && b.fullPdus.size() == 2);
+    std::string reassembledEuro;
+    for (const auto& full : b.fullPdus) {
+      size_t udhPos = full.find("0500031102");
+      assert(udhPos != std::string::npos);
+      uint8_t udl = pdu_core::hexByte(full, udhPos - 2);
+      pdu_core::decodeGsm7Packed(full, udhPos, static_cast<int>(udl), 7, false, reassembledEuro);
+    }
+    assert(reassembledEuro == msgEuro);
+
+    // Greek GSM-7 uppercase capitals stay GSM-7; lowercase Greek falls back to UCS-2
+    std::string greekCaps = std::string("\xCE\x94\xCE\xA6\xCE\x93\xCE\x9B\xCE\xA9"); // ΔΦΓΛΩ
+    assert(pdu_core::buildSubmitPdus("+3069000000", greekCaps, 0x12, b));
+    assert(b.useGsm7 && b.fullPdus.size() == 1);
+
+    // M8: Emoji surrogate pair on UCS-2 part boundary (66 UCS-2 units + emoji + 1 unit) must NOT split high/low surrogate
+    std::string msgEmoji;
+    for (int i = 0; i < 66; i++) msgEmoji += "\xCE\xB1"; // lowercase alpha -> forces UCS-2
+    msgEmoji += "\xF0\x9F\x98\x80"; // 😀 (D83D DE00 = 2 UTF-16 units)
+    msgEmoji += "\xCE\xB2";         // beta
+    assert(pdu_core::buildSubmitPdus("+3069000000", msgEmoji, 0x22, b));
+    assert(!b.useGsm7 && b.fullPdus.size() == 2);
+    // Part 1 ends cleanly at 66 units (UDL = 6 + 132 = 138 = 0x8A), Part 2 contains D83DDE00 intact
+    assert(b.fullPdus[0].find("8A050003220201") != std::string::npos);
+    assert(b.fullPdus[1].find("D83DDE0003B2") != std::string::npos);
+
+    // M8: Length cap (> 10 parts rejected cleanly)
+    std::string huge(2000, 'A');
+    assert(!pdu_core::buildSubmitPdus("+3069000000", huge, 0x33, b));
+    assert(!b.error.empty());
+  }
+
+  // 9. Malformed / truncated PDUs fail safely without UB or OOB reads
   {
     pdu_core::DecodedPdu d;
     assert(!pdu_core::decodeDeliverPdu("", d));

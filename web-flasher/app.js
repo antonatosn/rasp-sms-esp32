@@ -193,6 +193,11 @@ function updateModeUI() {
   }
 }
 
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function fetchBinary(path) {
   const r = await fetch(path, { cache: "no-store" });
   if (!r.ok) throw new Error("Failed to download " + path + " (HTTP " + r.status + ")");
@@ -345,6 +350,16 @@ async function runFlash() {
       for (const part of manifest.parts) {
         appendLog(logEl, "[FETCH] " + part.path + " (" + fmtBytes(part.size) + ")…");
         const data = await fetchBinary(part.path);
+        if (part.sha256) {
+          const actual = await sha256Hex(data);
+          if (actual !== String(part.sha256).toLowerCase()) {
+            throw new Error(
+              "SHA-256 mismatch for " + part.path +
+              " (expected " + part.sha256 + ", got " + actual + ")"
+            );
+          }
+          appendLog(logEl, "[VERIFY] SHA-256 OK (" + actual.slice(0, 16) + "…)");
+        }
         fileArray.push({ data, address: part.offset });
         labels.push(part.label + " @ 0x" + part.offset.toString(16).toUpperCase());
       }

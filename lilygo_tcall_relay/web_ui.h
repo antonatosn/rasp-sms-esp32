@@ -872,6 +872,7 @@ const state = {
   caDirty: false,
   busy: false,
   logs: [],
+  lastLogSeq: 0,
   filtered: [],
   logCat: 'all',
   selectedSeq: null,
@@ -1197,9 +1198,11 @@ async function initFirstRunPassword() {
 
 async function loadLogs() {
   try {
-    const r = await fetch('/api/logs');
+    const url = state.lastLogSeq > 0 ? ('/api/logs?since=' + state.lastLogSeq) : '/api/logs';
+    const r = await fetch(url);
     if (r.status === 403) {
       state.logs = [];
+      state.lastLogSeq = 0;
       setText('nav_log_count', '0');
       const tb = $('log_tbody');
       if (tb) {
@@ -1218,7 +1221,24 @@ async function loadLogs() {
     const d = await r.json();
     state.lastWsError = d.last_ws_error || state.lastWsError;
     const raw = Array.isArray(d.entries) ? d.entries : parseReportFallback(d.report);
-    state.logs = raw.slice().reverse();
+    if (d.incremental && !d.reset && state.lastLogSeq > 0) {
+      if (raw.length > 0) {
+        const merged = raw.slice().reverse().concat(state.logs);
+        const seen = new Set();
+        state.logs = merged.filter((e) => {
+          if (seen.has(e.seq)) return false;
+          seen.add(e.seq);
+          return true;
+        }).slice(0, 60);
+      }
+    } else {
+      state.logs = raw.slice().reverse();
+    }
+    if (state.logs.length > 0) {
+      state.lastLogSeq = state.logs[0].seq;
+    } else if (typeof d.last_seq === 'number') {
+      state.lastLogSeq = d.last_seq;
+    }
     setText('nav_log_count', String(state.logs.length));
     populateTagSelect();
     renderLogs();
@@ -1397,6 +1417,8 @@ async function clearLogs() {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action: 'clear_logs' })
     });
     state.selectedSeq = null;
+    state.lastLogSeq = 0;
+    state.logs = [];
     await loadLogs();
     toast('Event log buffer cleared');
   } catch (e) {

@@ -72,9 +72,14 @@ jobs:
           cleanup() {
             rm -f "$KEY_PATH" "$PUB_PEM" "$PUB_HDR" \
               lilygo_tcall_relay/ota_public_key.h \
-              lilygo_tcall_relay/build_opt.h
+              lilygo_tcall_relay/build_opt.h \
+              lilygo_tcall_relay/version.h
           }
           trap cleanup EXIT
+
+          # I3: Derive FIRMWARE_VERSION directly from the release tag
+          printf '#pragma once\n#define FIRMWARE_VERSION "%s"\n' "${TAG#v}" > lilygo_tcall_relay/version.h
+          python3 scripts/gen_web_ui_gz.py --check
 
           SIGNED_OTA=false
           SIGN_TOOL="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/bin_signing.py"

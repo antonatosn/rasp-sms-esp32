@@ -44,6 +44,8 @@
 #include <esp_task_wdt.h>
 #include <esp_system.h>
 #include <bootloader_random.h>
+#include <memory>
+#include <new>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
 #include <lwip/dns.h>
@@ -75,7 +77,11 @@
   #define WEB_ADMIN_PASSWORD ""
 #endif
 
-#define FIRMWARE_VERSION     "2.8.2-stability"
+#if __has_include("version.h")
+  #include "version.h"
+#else
+  #define FIRMWARE_VERSION   "2.9.0-perf-gsm7"
+#endif
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -276,14 +282,14 @@ static bool             g_otaUploadAuthed = false;
 static String           g_otaUploadError = "";
 
 // ============================================================================
-// Circular Debug & Connection Event Log Ring Buffer (60 entries in RAM)
+// Circular Debug & Connection Event Log Ring Buffer (P6: fixed arrays, zero heap allocs)
 // ============================================================================
 #define LOG_RING_SIZE   60
 struct DebugLogEntry {
   uint32_t seq;
-  String   timeStr;
-  String   tag;
-  String   msg;
+  char     timeStr[20];
+  char     tag[12];
+  char     msg[192];
 };
 static DebugLogEntry    g_logRing[LOG_RING_SIZE];
 static int              g_logHead = 0;
@@ -472,7 +478,7 @@ void initSim800Modem(bool allowAltPolarity = false);
 void hardResetSim800(const String& reason);
 void pulseSim800Pwkey();
 void pulseSim800PwkeyPolarity(bool inverted);
-void refreshModemTelemetry();
+void refreshModemTelemetry(bool full = true);
 void pollSimSmsMessages();
 bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs = nullptr);
 void configureNtpTime(bool waitForSync = false);
@@ -515,24 +521,21 @@ static String sha256HexStr(const String& input) {
 }
 
 // ============================================================================
-// Circular Event Logger Implementation
+// Circular Event Logger Implementation (P6: zero dynamic heap allocations)
 // ============================================================================
-static String getShortLogTimestamp() {
+static void getShortLogTimestamp(char* out, size_t outSize) {
   if (isSystemTimeValid()) {
     time_t now = time(nullptr);
     struct tm tmLocal;
     localtime_r(&now, &tmLocal);
-    char buf[24];
-    strftime(buf, sizeof(buf), "%H:%M:%S", &tmLocal);
-    return String(buf);
+    strftime(out, outSize, "%H:%M:%S", &tmLocal);
+    return;
   }
-  char buf[24];
-  snprintf(buf, sizeof(buf), "+%lus", millis() / 1000UL);
-  return String(buf);
+  snprintf(out, outSize, "+%lus", millis() / 1000UL);
 }
 
 static void logEvent(const char* tag, const char* fmt, ...) {
-  char buf[280];
+  char buf[192];
   va_list args;
   va_start(args, fmt);
   vsnprintf(buf, sizeof(buf), fmt, args);
@@ -544,27 +547,37 @@ static void logEvent(const char* tag, const char* fmt, ...) {
   g_logHead = (g_logHead + 1) % LOG_RING_SIZE;
   if (g_logCount < LOG_RING_SIZE) g_logCount++;
 
-  g_logRing[idx].seq     = ++g_logSeq;
-  g_logRing[idx].timeStr = getShortLogTimestamp();
-  g_logRing[idx].tag     = String(tag);
-  g_logRing[idx].msg     = String(buf);
+  g_logRing[idx].seq = ++g_logSeq;
+  getShortLogTimestamp(g_logRing[idx].timeStr, sizeof(g_logRing[idx].timeStr));
+  strlcpy(g_logRing[idx].tag, tag ? tag : "LOG", sizeof(g_logRing[idx].tag));
+  strlcpy(g_logRing[idx].msg, buf, sizeof(g_logRing[idx].msg));
 }
 
+// P4: Zero-copy built-in CA bundle from flash unless a custom CA is configured
 static void rebuildActiveCaBundle() {
-  g_activeCaPemBundle = String(FPSTR(BUILTIN_ROOT_CA_BUNDLE));
   if (g_cfg.customCaPem.length() > 32 && g_cfg.customCaPem.indexOf("BEGIN CERTIFICATE") >= 0) {
+    g_activeCaPemBundle = String(FPSTR(BUILTIN_ROOT_CA_BUNDLE));
     g_activeCaPemBundle += "\n";
     g_activeCaPemBundle += g_cfg.customCaPem;
     g_activeCaPemBundle += "\n";
+  } else {
+    g_activeCaPemBundle = String(); // Free heap; use BUILTIN_ROOT_CA_BUNDLE directly from flash
   }
+}
+
+static const char* getActiveCaBundlePtr() {
+  return g_activeCaPemBundle.length() > 0 ? g_activeCaPemBundle.c_str() : BUILTIN_ROOT_CA_BUNDLE;
+}
+
+static size_t getActiveCaBundleLen() {
+  return g_activeCaPemBundle.length() > 0 ? g_activeCaPemBundle.length() : (sizeof(BUILTIN_ROOT_CA_BUNDLE) - 1);
 }
 
 static void configureTlsClient(WiFiClientSecure& client) {
   if (g_cfg.tlsInsecure) {
     client.setInsecure();
   } else {
-    if (g_activeCaPemBundle.isEmpty()) rebuildActiveCaBundle();
-    client.setCACert(g_activeCaPemBundle.c_str());
+    client.setCACert(getActiveCaBundlePtr());
   }
 }
 
@@ -625,6 +638,7 @@ static String generateRandomApPass(bool enableBootloaderEntropy = false) {
 
 static void loadRuntimeConfig() {
   g_prefs.begin("tcall_cfg", true);
+  bool hasStoredNodeId = g_prefs.isKey("node_id");
   g_cfg.wifiSsid       = g_prefs.getString("wifi_ssid", WIFI_SSID);
   g_cfg.wifiPass       = g_prefs.getString("wifi_pass", WIFI_PASSWORD);
   g_cfg.staticIp       = g_prefs.getString("static_ip", "");
@@ -662,6 +676,17 @@ static void loadRuntimeConfig() {
   g_prefs.end();
 
   if (g_cfg.wifiSsid == "YOUR_WIFI_SSID") g_cfg.wifiSsid = "";
+  // I6: On fresh unconfigured devices whose default node_id is the example "tcall-1",
+  // derive a unique MAC-based ID ("tcall-xxxxxx") so multiple fresh boards never collide.
+  if (!hasStoredNodeId && (g_cfg.nodeId.isEmpty() || g_cfg.nodeId == "tcall-1")) {
+    uint64_t efuseMac = ESP.getEfuseMac();
+    char macId[20];
+    snprintf(macId, sizeof(macId), "tcall-%02x%02x%02x",
+             (unsigned)((efuseMac >> 24) & 0xFF),
+             (unsigned)((efuseMac >> 32) & 0xFF),
+             (unsigned)((efuseMac >> 40) & 0xFF));
+    g_cfg.nodeId = String(macId);
+  }
   if (g_cfg.nodeId.isEmpty() || !pdu_core::isValidNodeId(std::string(g_cfg.nodeId.c_str(), g_cfg.nodeId.length()))) {
     g_cfg.nodeId = "tcall-1";
   }
@@ -938,9 +963,8 @@ static bool connectTlsToIp(WiFiClientSecure& client, const IPAddress& ip, uint16
   if (insecure) {
     client.setInsecure();
   } else {
-    if (g_activeCaPemBundle.isEmpty()) rebuildActiveCaBundle();
-    client.setCACert(g_activeCaPemBundle.c_str());
-    caPtr = g_activeCaPemBundle.c_str();
+    caPtr = getActiveCaBundlePtr();
+    client.setCACert(caPtr);
   }
   feedWatchdog();
   bool ok = client.connect(ip, port, sniHost.c_str(), caPtr, nullptr, nullptr) != 0;
@@ -2013,7 +2037,10 @@ static String extractDigitToken(const String& resp, int minLen, int maxLen, bool
   return "";
 }
 
-void refreshModemTelemetry() {
+static unsigned long g_lastSlowModemPollMs = 0;
+#define SLOW_MODEM_POLL_INTERVAL_MS  120000UL  // P2: Slow AT telemetry (COPS/CCLK/CPMS/CBC) every 2 min
+
+void refreshModemTelemetry(bool full) {
   readPMUBattery();
 
   String atResp = sendAT("AT", 1000);
@@ -2124,6 +2151,19 @@ void refreshModemTelemetry() {
       g_state.dbm = (csq >= 0 && csq <= 31) ? (-113 + (csq * 2)) : -113;
     }
   }
+
+  // P2: Fast 15s telemetry stops here unless a full refresh or 2-minute slow-poll window is due
+  unsigned long nowSlow = millis();
+  bool needSlow = full || (g_lastSlowModemPollMs == 0) ||
+                  (nowSlow - g_lastSlowModemPollMs >= SLOW_MODEM_POLL_INTERVAL_MS) ||
+                  (g_state.cellRegistered && g_state.carrier.isEmpty()) ||
+                  (g_state.cpinStatus == "READY" && g_state.simTotal == 0) ||
+                  !isSystemTimeValid();
+  if (!needSlow) {
+    applyDhcpHostname(true);
+    return;
+  }
+  g_lastSlowModemPollMs = nowSlow;
 
   // Carrier Name (COPS)
   String copsResp = sendAT("AT+COPS?", 1500);
@@ -2261,74 +2301,31 @@ static void runModemWatchdogSupervisor() {
 // ============================================================================
 // PDU Encoding & Decoding Helpers (backed by host-tested/fuzzed pdu_core.h)
 // ============================================================================
-static String byteToHex(uint8_t b) {
-  std::string h = pdu_core::byteToHex(b);
-  return String(h.c_str());
-}
-
-static int utf8ToUcs2BeHex(const String& utf8, String& outHex) {
-  std::string hex;
-  int units = pdu_core::utf8ToUcs2BeHex(std::string(utf8.c_str(), utf8.length()), hex);
-  outHex = String(hex.c_str());
-  return units;
-}
-
-static String encodeRecipientBcd(const String& recipient, uint8_t& outDigits, uint8_t& outToa) {
-  std::string bcd = pdu_core::encodeRecipientBcd(std::string(recipient.c_str(), recipient.length()), outDigits, outToa);
-  return String(bcd.c_str());
-}
-
+// I1 & M8: Outbound SMS uses GSM-7 (160/153 septets, DCS 00) whenever possible,
+// falling back safely to UCS-2 (70/67 units, DCS 08) without splitting surrogate pairs,
+// capped at 10 parts with partial TPMRs preserved on mid-batch failure.
 bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs) {
-  String ucs2Hex;
-  int totalUnits = utf8ToUcs2BeHex(text, ucs2Hex);
-  uint8_t addrDigits = 0, addrToa = 0x91;
-  String addrBcd = encodeRecipientBcd(recipient, addrDigits, addrToa);
-  if (addrDigits == 0) {
-    outError = "Invalid recipient number";
+  uint8_t refNum = g_multipartRef++;
+  pdu_core::SubmitPduBatch batch;
+  if (!pdu_core::buildSubmitPdus(std::string(recipient.c_str(), recipient.length()),
+                                 std::string(text.c_str(), text.length()),
+                                 refNum, batch, 10)) {
+    outError = String(batch.error.c_str());
     return false;
   }
 
-  int maxUnitsPerPart = (totalUnits <= 70) ? 70 : 67;
-  int totalParts = (totalUnits + maxUnitsPerPart - 1) / maxUnitsPerPart;
-  if (totalParts < 1) totalParts = 1;
-  uint8_t refNum = g_multipartRef++;
+  const size_t totalParts = batch.fullPdus.size();
+  logEvent("SMS", "Sending %u-part %s SMS to %s (ref=%u)",
+           (unsigned)totalParts, batch.useGsm7 ? "GSM-7" : "UCS-2",
+           recipient.c_str(), (unsigned)refNum);
 
   // Ensure PDU mode is active before transmitting
   sendAT("AT+CMGF=0", 1000);
 
-  for (int part = 1; part <= totalParts; part++) {
+  for (size_t idx = 0; idx < totalParts; idx++) {
     feedWatchdog();
-    int startUnit = (part - 1) * maxUnitsPerPart;
-    int chunkUnits = min(maxUnitsPerPart, totalUnits - startUnit);
-    String chunkHex = ucs2Hex.substring(startUnit * 4, (startUnit + chunkUnits) * 4);
-
-    String tpdu;
-    // First octet: SMS-SUBMIT (0x01) + TP-VPF Relative (0x10) [+ TP-UDHI (0x40)]
-    tpdu += (totalParts > 1) ? "51" : "11";
-    tpdu += "00"; // TP-MR = 00 (let modem assign sequential reference)
-    tpdu += byteToHex(addrDigits);
-    tpdu += byteToHex(addrToa);
-    tpdu += addrBcd;
-    tpdu += "00"; // TP-PID
-    tpdu += "08"; // TP-DCS = UCS-2 (16-bit)
-    tpdu += "AA"; // TP-VP  = 4 days validity period
-
-    if (totalParts > 1) {
-      uint8_t udl = 6 + (chunkUnits * 2);
-      tpdu += byteToHex(udl);
-      tpdu += "050003";
-      tpdu += byteToHex(refNum);
-      tpdu += byteToHex((uint8_t)totalParts);
-      tpdu += byteToHex((uint8_t)part);
-      tpdu += chunkHex;
-    } else {
-      uint8_t udl = chunkUnits * 2;
-      tpdu += byteToHex(udl);
-      tpdu += chunkHex;
-    }
-
-    int tpduByteLen = tpdu.length() / 2;
-    String fullPdu = "00" + tpdu;
+    int tpduByteLen = batch.tpduByteLens[idx];
+    const String fullPdu(batch.fullPdus[idx].c_str());
 
     // N7: Never discard pending UART URCs; feed URC queue while waiting for '>' and '+CMGS:'
     drainSerialUrcs();
@@ -2831,23 +2828,22 @@ static bool wsSendFrame(uint8_t finOpcode, const String& payload) {
   }
   hlen += 4;
 
-  if (g_wsStream->write(header, hlen) != hlen) {
-    wsStopClient();
+  // P5: Assemble header + masked payload into a single contiguous buffer so TLS sends
+  // one record instead of fragmenting each chunk into separate TLS records.
+  size_t total = hlen + len;
+  std::unique_ptr<uint8_t[]> frameBuf(new (std::nothrow) uint8_t[total]);
+  if (!frameBuf) {
+    logEvent("WSS", "Out of heap allocating %u B WS frame", (unsigned)total);
     return false;
   }
-  uint8_t chunk[512];
-  size_t sent = 0;
-  while (sent < len) {
-    feedWatchdog();
-    size_t n = min((size_t)sizeof(chunk), len - sent);
-    for (size_t i = 0; i < n; i++) {
-      chunk[i] = ((uint8_t)payload[sent + i]) ^ mask[(sent + i) & 3];
-    }
-    if (g_wsStream->write(chunk, n) != n) {
-      wsStopClient();
-      return false;
-    }
-    sent += n;
+  memcpy(frameBuf.get(), header, hlen);
+  for (size_t i = 0; i < len; i++) {
+    frameBuf[hlen + i] = ((uint8_t)payload[i]) ^ mask[i & 3];
+  }
+  feedWatchdog();
+  if (g_wsStream->write(frameBuf.get(), total) != total) {
+    wsStopClient();
+    return false;
   }
   return true;
 }
@@ -3175,7 +3171,7 @@ static bool   probeUdpNtpServer(const String& ntpHost, String& outReport);
 static String formatDebugLogsReport();
 
 static uint32_t getLocateRemainingSec();
-static void sendHeartbeatTelemetry();
+static void sendHeartbeatTelemetry(bool fullModem = true);
 
 static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   if (typeVal) doc["type"] = typeVal;
@@ -3369,11 +3365,11 @@ static void sendCmdAckToServer(JsonDocument& ack) {
   }
 }
 
-static void sendHeartbeatTelemetry() {
+static void sendHeartbeatTelemetry(bool fullModem) {
   unsigned long hbStart = millis();
   // M9: Re-apply custom DNS if a DHCP lease renewal overwrote them
   ensureCustomDnsServers();
-  refreshModemTelemetry();
+  refreshModemTelemetry(fullModem);
   g_lastHeartbeatDurMs = (uint32_t)(millis() - hbStart);
   JsonDocument doc;
   populateStatusJson(doc, "hello");
@@ -5067,18 +5063,18 @@ static String formatDebugLogsReport() {
     char line[340];
     snprintf(line, sizeof(line), "#%03lu [%s] [%-5s] %s\n",
              (unsigned long)g_logRing[idx].seq,
-             g_logRing[idx].timeStr.c_str(),
-             g_logRing[idx].tag.c_str(),
-             g_logRing[idx].msg.c_str());
+             g_logRing[idx].timeStr,
+             g_logRing[idx].tag,
+             g_logRing[idx].msg);
     out += line;
   }
   return out;
 }
 
 // ============================================================================
-// On-Device Web UI (Wi-Fi, WSS/HTTPS, CA Certs, Network Troubleshooter, NTP, OTA & SIM800)
+// On-Device Web UI (P1: Pre-compressed gzip-9 PROGMEM image from web_ui.h)
 // ============================================================================
-#include "web_ui.h"
+#include "web_ui_gz.h"
 
 static String buildFullSimDiagnosticReport() {
   String rep;
@@ -5162,11 +5158,13 @@ static String buildFullSimDiagnosticReport() {
 
 static size_t g_otaUploadExpectedSize = UPDATE_SIZE_UNKNOWN;
 
-static void sendWebSecurityHeaders() {
+static void sendWebSecurityHeaders(bool noStore = true) {
   g_webServer.sendHeader("X-Frame-Options", "DENY");
   g_webServer.sendHeader("X-Content-Type-Options", "nosniff");
   g_webServer.sendHeader("Referrer-Policy", "no-referrer");
-  g_webServer.sendHeader("Cache-Control", "no-store");
+  if (noStore) {
+    g_webServer.sendHeader("Cache-Control", "no-store");
+  }
 }
 
 static bool isWebAuthorized() {
@@ -5233,8 +5231,8 @@ static bool isSameOriginRequest(bool requireJsonContentType) {
   return true;
 }
 
-static bool requireWebAuth() {
-  sendWebSecurityHeaders();
+static bool requireWebAuth(bool noStore = true) {
+  sendWebSecurityHeaders(noStore);
   if (isWebAuthorized()) {
     g_lastWebUiRequestMs = millis();
     return true;
@@ -5264,12 +5262,23 @@ static bool requireSensitiveWebAuth(bool checkCsrf, bool requireJsonContentType)
 }
 
 static void setupWebServer() {
-  static const char* kCollectedHeaders[] = {"Origin", "Content-Type", "X-OTA-Size"};
-  g_webServer.collectHeaders(kCollectedHeaders, 3);
+  static const char* kCollectedHeaders[] = {"Origin", "Content-Type", "X-OTA-Size", "If-None-Match"};
+  g_webServer.collectHeaders(kCollectedHeaders, 4);
 
+  // P1: Serve gzip-9 Web UI with ETag + Cache-Control: no-cache (304 Not Modified on reload)
   g_webServer.on("/", HTTP_GET, []() {
-    if (!requireWebAuth()) return;
-    g_webServer.send_P(200, "text/html", INDEX_HTML);
+    if (!requireWebAuth(false)) return;
+    static const char* kEtag = "\"" FIRMWARE_VERSION "\"";
+    if (g_webServer.header("If-None-Match") == kEtag) {
+      g_webServer.sendHeader("Cache-Control", "no-cache");
+      g_webServer.sendHeader("ETag", kEtag);
+      g_webServer.send(304);
+      return;
+    }
+    g_webServer.sendHeader("Cache-Control", "no-cache");
+    g_webServer.sendHeader("ETag", kEtag);
+    g_webServer.sendHeader("Content-Encoding", "gzip");
+    g_webServer.send_P(200, "text/html", (const char*)INDEX_HTML_GZ, INDEX_HTML_GZ_LEN);
   });
 
   g_webServer.on("/api/status", HTTP_GET, []() {
@@ -5316,23 +5325,44 @@ static void setupWebServer() {
     doc["builtin_cas"] = "ISRG Root X1, ISRG Root X2, ISRG Root YE, GTS Root R1, DigiCert Global Root G2";
     doc["has_custom_ca"] = (g_cfg.customCaPem.length() > 32);
     doc["custom_ca"] = g_cfg.customCaPem;
-    doc["active_bundle_bytes"] = g_activeCaPemBundle.length();
+    doc["active_bundle_bytes"] = getActiveCaBundleLen();
     String out;
     serializeJson(doc, out);
     g_webServer.send(200, "application/json", out);
   });
 
+  // P3: Omit duplicate `report` unless `?format=text`; support `?since=<seq>` incremental polling
   g_webServer.on("/api/logs", HTTP_GET, []() {
     if (!requireSensitiveWebAuth(false, false)) return;
+    uint32_t sinceSeq = 0;
+    bool incremental = false;
+    bool resetClient = false;
+    if (g_webServer.hasArg("since")) {
+      sinceSeq = (uint32_t)strtoul(g_webServer.arg("since").c_str(), nullptr, 10);
+      if (sinceSeq > 0) {
+        if (sinceSeq > g_logSeq) {
+          resetClient = true; // Device rebooted or log ring was cleared
+          sinceSeq = 0;
+        } else {
+          incremental = true;
+        }
+      }
+    }
     JsonDocument doc;
     doc["ok"] = true;
     doc["log_count"] = g_logCount;
+    doc["last_seq"] = g_logSeq;
+    doc["incremental"] = incremental;
+    if (resetClient) doc["reset"] = true;
     doc["last_ws_error"] = g_lastWsError;
-    doc["report"] = formatDebugLogsReport();
+    if (g_webServer.arg("format") == "text") {
+      doc["report"] = formatDebugLogsReport();
+    }
     JsonArray entries = doc["entries"].to<JsonArray>();
     int startIdx = (g_logHead - g_logCount + LOG_RING_SIZE) % LOG_RING_SIZE;
     for (int i = 0; i < g_logCount; i++) {
       int idx = (startIdx + i) % LOG_RING_SIZE;
+      if (sinceSeq > 0 && g_logRing[idx].seq <= sinceSeq) continue;
       JsonObject o = entries.add<JsonObject>();
       o["seq"] = g_logRing[idx].seq;
       o["time"] = g_logRing[idx].timeStr;
@@ -5834,7 +5864,7 @@ void setup() {
                 SIGNED_OTA_ENABLED ? "ENFORCED" : "OPTIONAL");
   logEvent("BOOT", "Node '%s' booted (FW %s, reason: %s, offline_reboots=%lu, CA bundle: %u B)",
            g_cfg.nodeId.c_str(), FIRMWARE_VERSION, g_bootResetReason.c_str(),
-           (unsigned long)s_rtcOfflineReboots, (unsigned)g_activeCaPemBundle.length());
+           (unsigned long)s_rtcOfflineReboots, (unsigned)getActiveCaBundleLen());
   initPMU();
   // Allow slow-ramping 5V USB adapters to stabilize before SIM800 power-on surge
   for (int i = 0; i < 10; i++) {
@@ -5843,6 +5873,8 @@ void setup() {
   }
   initSim800Modem();
   initWiFiAndPortal();
+  // M8: Seed outbound SMS concatenation reference randomly after Wi-Fi radio is up
+  g_multipartRef = (uint8_t)(esp_random() & 0xFF);
   setupWebServer();
   g_bootHttpReadyMs = millis();
   g_lastServerContactMs = millis();
@@ -6142,10 +6174,10 @@ void loop() {
     }
   }
 
-  // 7. Periodic Telemetry Heartbeat + Layer 2 & 3 Watchdog Supervisor
+  // 7. Periodic Telemetry Heartbeat (P2: fast AT every 15s, slow AT every 2m) + Watchdog Supervisor
   if (now - g_lastHeartbeatMs > HEARTBEAT_INTERVAL_MS) {
     g_lastHeartbeatMs = now;
-    sendHeartbeatTelemetry();
+    sendHeartbeatTelemetry(false);
     runModemWatchdogSupervisor();
     if (!g_locateActive) {
       digitalWrite(LED_GPIO, !digitalRead(LED_GPIO));
