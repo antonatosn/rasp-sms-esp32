@@ -65,6 +65,7 @@
 #else
   #include "config.example.h"
 #endif
+#include "pdu_core.h"
 
 #ifndef WEB_ADMIN_PASSWORD
   #define WEB_ADMIN_PASSWORD ""
@@ -422,8 +423,6 @@ static uint32_t         g_wsConnectCount         = 0;
 static uint32_t         g_lastHeartbeatDurMs     = 0;
 static uint32_t         g_loopMaxMs              = 0;
 static uint32_t         g_lastLoopMs             = 0;
-
-enum SmsAlphabet { ALPHA_GSM7, ALPHA_8BIT, ALPHA_UCS2 };
 
 // Forward declarations
 void initSim800Modem();
@@ -826,11 +825,7 @@ static bool connectTlsToIp(WiFiClientSecure& client, const IPAddress& ip, uint16
 }
 
 static bool isValidSimPin(const String& pin) {
-  if (pin.length() < 4 || pin.length() > 8) return false;
-  for (size_t i = 0; i < pin.length(); i++) {
-    if (!isDigit(pin[i])) return false;
-  }
-  return true;
+  return pdu_core::isValidSimPin(std::string(pin.c_str(), pin.length()));
 }
 
 static void applyWifiStationConfig() {
@@ -2101,180 +2096,23 @@ static void runModemWatchdogSupervisor() {
 }
 
 // ============================================================================
-// PDU Encoding & Decoding Helpers (UCS-2 + GSM-7 + Multipart UDH)
+// PDU Encoding & Decoding Helpers (backed by host-tested/fuzzed pdu_core.h)
 // ============================================================================
-static int hexVal(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return 0;
-}
-
-static uint8_t hexByte(const String& s, int pos) {
-  if (pos + 1 >= (int)s.length()) return 0;
-  return (uint8_t)((hexVal(s[pos]) << 4) | hexVal(s[pos + 1]));
-}
-
 static String byteToHex(uint8_t b) {
-  const char* hex = "0123456789ABCDEF";
-  char out[3] = { hex[(b >> 4) & 0x0F], hex[b & 0x0F], 0 };
-  return String(out);
-}
-
-static String decodeBcdPhone(const String& hexDigits, uint8_t toa) {
-  String out;
-  if ((toa & 0x70) == 0x10) out += "+";
-  for (int i = 0; i + 1 < (int)hexDigits.length(); i += 2) {
-    char low  = hexDigits[i + 1];
-    char high = hexDigits[i];
-    if (low != 'F' && low != 'f') out += low;
-    if (high != 'F' && high != 'f') out += high;
-  }
-  return out;
-}
-
-static void appendUtf8Codepoint(uint32_t codepoint, String& out) {
-  if (codepoint == 0 || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) {
-    return;
-  }
-  if (codepoint < 0x80) {
-    out += (char)codepoint;
-  } else if (codepoint < 0x800) {
-    out += (char)(0xC0 | (codepoint >> 6));
-    out += (char)(0x80 | (codepoint & 0x3F));
-  } else if (codepoint < 0x10000) {
-    out += (char)(0xE0 | (codepoint >> 12));
-    out += (char)(0x80 | ((codepoint >> 6) & 0x3F));
-    out += (char)(0x80 | (codepoint & 0x3F));
-  } else {
-    out += (char)(0xF0 | (codepoint >> 18));
-    out += (char)(0x80 | ((codepoint >> 12) & 0x3F));
-    out += (char)(0x80 | ((codepoint >> 6) & 0x3F));
-    out += (char)(0x80 | (codepoint & 0x3F));
-  }
-}
-
-static void utf16ToUtf8(uint16_t codepoint, String& out) {
-  appendUtf8Codepoint((uint32_t)codepoint, out);
-}
-
-// 3GPP TS 23.038 GSM 7-bit default alphabet -> Unicode code points
-static const uint16_t GSM7_BASIC_CP[128] = {
-  0x0040, 0x00A3, 0x0024, 0x00A5, 0x00E8, 0x00E9, 0x00F9, 0x00EC,
-  0x00F2, 0x00C7, 0x000A, 0x00D8, 0x00F8, 0x000D, 0x00C5, 0x00E5,
-  0x0394, 0x005F, 0x03A6, 0x0393, 0x039B, 0x03A9, 0x03A0, 0x03A8,
-  0x03A3, 0x0398, 0x039E, 0x001B, 0x00C6, 0x00E6, 0x00DF, 0x00C9,
-  0x0020, 0x0021, 0x0022, 0x0023, 0x00A4, 0x0025, 0x0026, 0x0027,
-  0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,
-  0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
-  0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
-  0x00A1, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047,
-  0x0048, 0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F,
-  0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
-  0x0058, 0x0059, 0x005A, 0x00C4, 0x00D6, 0x00D1, 0x00DC, 0x00A7,
-  0x00BF, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067,
-  0x0068, 0x0069, 0x006A, 0x006B, 0x006C, 0x006D, 0x006E, 0x006F,
-  0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077,
-  0x0078, 0x0079, 0x007A, 0x00E4, 0x00F6, 0x00F1, 0x00FC, 0x00E0
-};
-
-static uint16_t mapGsm7ExtensionCp(uint8_t ext) {
-  switch (ext) {
-    case 0x0A: return 0x000C; // Form feed
-    case 0x14: return 0x005E; // ^
-    case 0x28: return 0x007B; // {
-    case 0x29: return 0x007D; // }
-    case 0x2F: return 0x005C; // '\'
-    case 0x3C: return 0x005B; // [
-    case 0x3D: return 0x007E; // ~
-    case 0x3E: return 0x005D; // ]
-    case 0x40: return 0x007C; // |
-    case 0x65: return 0x20AC; // €
-    default:   return (ext < 128) ? GSM7_BASIC_CP[ext] : 0x0020;
-  }
-}
-
-static void decodeGsm7Packed(const String& pdu, int hexStart, int totalSeptets, int skipSeptets,
-                             bool trimTrailingZeroPad, String& out) {
-  int maxBytes = ((int)pdu.length() - hexStart) / 2;
-  int byteCount = min(maxBytes, (totalSeptets * 7 + 7) / 8);
-  bool escaped = false;
-  for (int s = skipSeptets; s < totalSeptets; s++) {
-    int bitIndex = s * 7;
-    int byteIndex = bitIndex / 8;
-    int shift = bitIndex % 8;
-    if (byteIndex >= byteCount) break;
-    uint8_t b0 = hexByte(pdu, hexStart + byteIndex * 2);
-    uint8_t b1 = (byteIndex + 1 < byteCount) ? hexByte(pdu, hexStart + (byteIndex + 1) * 2) : 0;
-    uint8_t septet = ((b0 >> shift) | (b1 << (8 - shift))) & 0x7F;
-    if (trimTrailingZeroPad && s == totalSeptets - 1 && septet == 0x00 && !escaped) {
-      break;
-    }
-    if (escaped) {
-      appendUtf8Codepoint(mapGsm7ExtensionCp(septet), out);
-      escaped = false;
-    } else if (septet == 0x1B) {
-      escaped = true;
-    } else {
-      appendUtf8Codepoint(GSM7_BASIC_CP[septet], out);
-    }
-  }
+  std::string h = pdu_core::byteToHex(b);
+  return String(h.c_str());
 }
 
 static int utf8ToUcs2BeHex(const String& utf8, String& outHex) {
-  int i = 0;
-  int len = utf8.length();
-  int units = 0;
-  while (i < len) {
-    uint8_t c = (uint8_t)utf8[i];
-    uint32_t cp = 0;
-    if (c < 0x80) {
-      cp = c;
-      i += 1;
-    } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
-      cp = ((c & 0x1F) << 6) | ((uint8_t)utf8[i + 1] & 0x3F);
-      i += 2;
-    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
-      cp = ((c & 0x0F) << 12) | (((uint8_t)utf8[i + 1] & 0x3F) << 6) | ((uint8_t)utf8[i + 2] & 0x3F);
-      i += 3;
-    } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
-      cp = ((c & 0x07) << 18) | (((uint8_t)utf8[i + 1] & 0x3F) << 12) |
-           (((uint8_t)utf8[i + 2] & 0x3F) << 6) | ((uint8_t)utf8[i + 3] & 0x3F);
-      i += 4;
-      cp -= 0x10000;
-      uint16_t high = 0xD800 | ((cp >> 10) & 0x3FF);
-      uint16_t low  = 0xDC00 | (cp & 0x3FF);
-      outHex += byteToHex(high >> 8) + byteToHex(high & 0xFF);
-      outHex += byteToHex(low >> 8) + byteToHex(low & 0xFF);
-      units += 2;
-      continue;
-    } else {
-      cp = '?';
-      i += 1;
-    }
-    outHex += byteToHex((cp >> 8) & 0xFF) + byteToHex(cp & 0xFF);
-    units += 1;
-  }
+  std::string hex;
+  int units = pdu_core::utf8ToUcs2BeHex(std::string(utf8.c_str(), utf8.length()), hex);
+  outHex = String(hex.c_str());
   return units;
 }
 
 static String encodeRecipientBcd(const String& recipient, uint8_t& outDigits, uint8_t& outToa) {
-  String clean;
-  bool plus = false;
-  for (size_t i = 0; i < recipient.length(); i++) {
-    char c = recipient[i];
-    if (c == '+' && i == 0) plus = true;
-    else if (c >= '0' && c <= '9') clean += c;
-  }
-  outDigits = clean.length();
-  outToa = plus ? 0x91 : 0x81;
-  if (clean.length() % 2 == 1) clean += 'F';
-  String swapped;
-  for (size_t i = 0; i + 1 < clean.length(); i += 2) {
-    swapped += clean[i + 1];
-    swapped += clean[i];
-  }
-  return swapped;
+  std::string bcd = pdu_core::encodeRecipientBcd(std::string(recipient.c_str(), recipient.length()), outDigits, outToa);
+  return String(bcd.c_str());
 }
 
 bool sendSmsPdu(const String& recipient, const String& text, String& outError, JsonArray* outTpmrs) {
@@ -2396,190 +2234,40 @@ bool sendSmsPdu(const String& recipient, const String& text, String& outError, J
   return true;
 }
 
-// L2: Full 3GPP TS 23.038 DCS alphabet mapping (fixes message-waiting 0xC0-0xEF & reserved 0x80-0xBF)
-static SmsAlphabet alphabetFromDcs(uint8_t dcs) {
-  switch (dcs >> 4) {
-    case 0x0: case 0x1: case 0x2: case 0x3:
-    case 0x4: case 0x5: case 0x6: case 0x7:
-      if (dcs & 0x20) {
-        logEvent("SMS", "Warning: compressed DCS 0x%02X decoded as uncompressed", dcs);
-      }
-      switch ((dcs >> 2) & 0x03) {
-        case 1:  return ALPHA_8BIT;
-        case 2:  return ALPHA_UCS2;
-        default: return ALPHA_GSM7;
-      }
-    case 0xC: case 0xD: return ALPHA_GSM7;   // Message waiting, GSM-7
-    case 0xE:           return ALPHA_UCS2;   // Message waiting, UCS-2
-    case 0xF:           return (dcs & 0x04) ? ALPHA_8BIT : ALPHA_GSM7;
-    default:            return ALPHA_GSM7;   // 0x8-0xB reserved
-  }
-}
-
-// L7: Decode 7-octet swapped-nibble BCD TP-SCTS into ISO-8601 ("20YY-MM-DDThh:mm:ss±HH:MM")
-static String decodeScts(const String& pdu, int idx) {
-  if (idx < 0 || idx + 14 > (int)pdu.length()) return "";
-  auto sw = [&](int i) -> int {
-    uint8_t b = hexByte(pdu, idx + i * 2);
-    int lo = b & 0x0F;
-    int hi = b >> 4;
-    if (lo > 9 || hi > 9) return -1;
-    return lo * 10 + hi;
-  };
-  int yy = sw(0), mo = sw(1), dd = sw(2), hh = sw(3), mi = sw(4), ss = sw(5);
-  if (yy < 0 || mo < 1 || mo > 12 || dd < 1 || dd > 31 ||
-      hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59) {
-    return "";
-  }
-  uint8_t tz = hexByte(pdu, idx + 12);
-  int tzLo = tz & 0x07;
-  int tzHi = tz >> 4;
-  int quarters = (tzLo <= 9 && tzHi <= 9) ? (tzLo * 10 + tzHi) : 0;
-  int offMin = quarters * 15 * ((tz & 0x08) ? -1 : 1);
-  char buf[32];
-  snprintf(buf, sizeof(buf), "20%02d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
-           yy, mo, dd, hh, mi, ss,
-           offMin < 0 ? '-' : '+', abs(offMin) / 60, abs(offMin) % 60);
-  return String(buf);
-}
-
 static bool decodeDeliverPdu(const String& pdu, String& outSender, String& outText,
                              String& outUdh, String& outSmsc, String& outSentAt) {
-  outSender = "";
-  outText = "";
-  outUdh = "";
-  outSmsc = "";
-  outSentAt = "";
-  if (pdu.length() < 20) return false;
-  int idx = 0;
-  uint8_t smscLen = hexByte(pdu, idx);
-  if (smscLen >= 2 && idx + 2 + (smscLen * 2) <= (int)pdu.length()) {
-    uint8_t smscToa = hexByte(pdu, idx + 2);
-    outSmsc = decodeBcdPhone(pdu.substring(idx + 4, idx + 2 + (smscLen * 2)), smscToa);
+  pdu_core::DecodedPdu d;
+  if (!pdu_core::decodeDeliverPdu(std::string(pdu.c_str(), pdu.length()), d)) {
+    outSender = "";
+    outText = "";
+    outUdh = "";
+    outSmsc = "";
+    outSentAt = "";
+    return false;
   }
-  idx += 2 + (smscLen * 2);
-  if (idx + 6 > (int)pdu.length()) return false;
-
-  uint8_t firstOctet = hexByte(pdu, idx);
-  idx += 2;
-  bool hasUdhi = (firstOctet & 0x40) != 0;
-
-  uint8_t oaDigits = hexByte(pdu, idx);
-  idx += 2;
-  uint8_t oaToa = hexByte(pdu, idx);
-  idx += 2;
-  int oaHexLen = (oaDigits + 1) & ~1;
-  if (idx + oaHexLen > (int)pdu.length()) return false;
-
-  if ((oaToa & 0x70) == 0x50) {
-    // Alphanumeric GSM-7 sender ID (e.g. Viva, CUinfo, GOVGR, Vodafone)
-    int septets = ((int)oaDigits * 4) / 7;
-    bool trimPad = ((((int)oaDigits * 4) % 7) == 0 && ((oaHexLen / 2) % 7 == 0));
-    decodeGsm7Packed(pdu, idx, septets, 0, trimPad, outSender);
-    outSender.trim();
-  } else {
-    outSender = decodeBcdPhone(pdu.substring(idx, idx + oaHexLen), oaToa);
+  if (d.compressedDcs) {
+    logEvent("SMS", "Warning: compressed DCS 0x%02X decoded as uncompressed", d.dcs);
   }
-  idx += oaHexLen;
-
-  if (idx + 20 > (int)pdu.length()) return false;
-  idx += 2; // PID
-  uint8_t dcs = hexByte(pdu, idx);
-  idx += 2;
-  outSentAt = decodeScts(pdu, idx);
-  idx += 14; // SCTS (7 bytes)
-  if (idx + 2 > (int)pdu.length()) return false;
-
-  uint8_t udl = hexByte(pdu, idx);
-  idx += 2;
-
-  int udStart = idx;
-  int udSkipBytes = 0;
-  if (hasUdhi && udStart + 2 <= (int)pdu.length()) {
-    uint8_t udhl = hexByte(pdu, udStart);
-    int skipCandidate = 1 + udhl;
-    if (udStart + (skipCandidate * 2) <= (int)pdu.length()) {
-      udSkipBytes = skipCandidate;
-      outUdh = pdu.substring(udStart, udStart + (udSkipBytes * 2));
-      outUdh.toUpperCase();
-    }
-  }
-
-  SmsAlphabet alpha = alphabetFromDcs(dcs);
-  if (alpha == ALPHA_UCS2) {
-    int pos = udStart + (udSkipBytes * 2);
-    int endPos = min((int)pdu.length(), udStart + (udl * 2));
-    while (pos + 3 < endPos) {
-      uint16_t cp = ((uint16_t)hexByte(pdu, pos) << 8) | hexByte(pdu, pos + 2);
-      pos += 4;
-      if (cp >= 0xD800 && cp <= 0xDBFF && pos + 3 < endPos) {
-        uint16_t low = ((uint16_t)hexByte(pdu, pos) << 8) | hexByte(pdu, pos + 2);
-        if (low >= 0xDC00 && low <= 0xDFFF) {
-          pos += 4;
-          uint32_t fullCp = 0x10000UL + (((uint32_t)(cp - 0xD800) << 10) | (low - 0xDC00));
-          appendUtf8Codepoint(fullCp, outText);
-          continue;
-        }
-      }
-      appendUtf8Codepoint((uint32_t)cp, outText);
-    }
-  } else if (alpha == ALPHA_8BIT) {
-    int pos = udStart + (udSkipBytes * 2);
-    int endPos = min((int)pdu.length(), udStart + (udl * 2));
-    while (pos + 1 < endPos) {
-      uint8_t b = hexByte(pdu, pos);
-      pos += 2;
-      if (b >= 0x20 || b == '\n' || b == '\r' || b == '\t') {
-        appendUtf8Codepoint((uint32_t)b, outText);
-      }
-    }
-  } else {
-    int skipSeptets = (udSkipBytes > 0) ? ((udSkipBytes * 8 + 6) / 7) : 0;
-    decodeGsm7Packed(pdu, udStart, (int)udl, skipSeptets, false, outText);
-  }
+  outSender = String(d.sender.c_str());
+  outText   = String(d.text.c_str());
+  outUdh    = String(d.udh.c_str());
+  outSmsc   = String(d.smsc.c_str());
+  outSentAt = String(d.sentAt.c_str());
   return true;
 }
 
 // M2: Safe USSD helper — validates code, captures full multi-line +CUSD reply + <dcs>, decodes UCS-2
 static bool isValidUssdCode(const String& code) {
-  if (code.isEmpty() || code.length() > 32) return false;
-  for (size_t i = 0; i < code.length(); i++) {
-    char c = code[i];
-    if (!isDigit(c) && c != '*' && c != '#') return false;
-  }
-  return true;
+  return pdu_core::isValidUssdCode(std::string(code.c_str(), code.length()));
 }
 
 static bool isPureUcs2Hex(const String& s) {
-  if (s.length() < 4 || (s.length() % 4) != 0) return false;
-  for (size_t i = 0; i < s.length(); i++) {
-    char c = s[i];
-    bool isHex = isDigit(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
-    if (!isHex) return false;
-  }
-  return true;
+  return pdu_core::isPureUcs2Hex(std::string(s.c_str(), s.length()));
 }
 
 static String decodeUcs2BeHex(const String& hexStr) {
-  String out;
-  out.reserve(hexStr.length() / 2);
-  int pos = 0;
-  int n = hexStr.length();
-  while (pos + 3 < n) {
-    uint16_t cp = ((uint16_t)hexByte(hexStr, pos) << 8) | hexByte(hexStr, pos + 2);
-    pos += 4;
-    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 3 < n) {
-      uint16_t low = ((uint16_t)hexByte(hexStr, pos) << 8) | hexByte(hexStr, pos + 2);
-      if (low >= 0xDC00 && low <= 0xDFFF) {
-        pos += 4;
-        uint32_t fullCp = 0x10000UL + (((uint32_t)(cp - 0xD800) << 10) | (low - 0xDC00));
-        appendUtf8Codepoint(fullCp, out);
-        continue;
-      }
-    }
-    if (cp != 0) appendUtf8Codepoint((uint32_t)cp, out);
-  }
-  return out;
+  std::string out = pdu_core::decodeUcs2BeHex(std::string(hexStr.c_str(), hexStr.length()));
+  return String(out.c_str());
 }
 
 static bool runUssdCommand(const String& rawCode, String& outResponse, String& outError) {

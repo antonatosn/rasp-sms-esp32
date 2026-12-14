@@ -77,7 +77,10 @@ jobs:
           SIGN_TOOL="$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/bin_signing.py"
           if [[ -n "${OTA_SIGNING_PRIVATE_KEY_PEM:-}" ]]; then
             echo "OTA_SIGNING_PRIVATE_KEY_PEM secret present — enabling ECDSA-P256 Signed OTA."
-            python3 -c 'import cryptography' 2>/dev/null || python3 -m pip install --quiet cryptography
+            if ! python3 -c 'import cryptography' 2>/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends python3-cryptography
+            fi
             umask 077
             printf '%s\n' "$OTA_SIGNING_PRIVATE_KEY_PEM" > "$KEY_PATH"
             python3 "$SIGN_TOOL" --extract-pubkey "$KEY_PATH" --out "$PUB_PEM"

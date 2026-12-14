@@ -43,3 +43,29 @@ jobs:
             --output-dir lilygo_tcall_relay/build \
             lilygo_tcall_relay
           ls -lh lilygo_tcall_relay/build/*.bin
+
+  host-tests-and-fuzz:
+    name: Host C++17 Unit Tests & libFuzzer (ASan/UBSan)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run C++17 PDU/Validator Unit Tests (ASan + UBSan)
+        run: |
+          clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined \
+            tests/test_pdu.cpp -o /tmp/test_pdu
+          /tmp/test_pdu
+
+      - name: Run libFuzzer on PDU & Validation Parsers (15s)
+        run: |
+          clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=fuzzer,address,undefined \
+            fuzz/fuzz_pdu.cpp -o /tmp/fuzz_pdu
+          /tmp/fuzz_pdu -max_total_time=15 -max_len=1024
