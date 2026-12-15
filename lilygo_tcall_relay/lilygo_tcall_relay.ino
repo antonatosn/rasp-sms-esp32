@@ -81,7 +81,7 @@
 #if __has_include("version.h")
   #include "version.h"
 #else
-  #define FIRMWARE_VERSION   "2.9.1-polish"
+  #define FIRMWARE_VERSION   "2.9.2-final"
 #endif
 
 // ============================================================================
@@ -309,13 +309,12 @@ struct ConfigChangeFlags {
   bool simPinChanged = false;
 };
 
-// R1: Per-slot SMS rejection state tied to PDU hash with hourly retry & diagnostics
+// R1: Per-slot SMS rejection state tied to PDU hash with hourly retry (compact 12 B/slot)
 struct SlotReject {
   uint32_t pduHash      = 0;
-  uint8_t  count        = 0;
   uint32_t lastRejectMs = 0;
-  int      lastHttpCode = 0;
-  char     eventId[40]  = {0};
+  int16_t  lastHttpCode = 0;
+  uint8_t  count        = 0;
 };
 
 // R9: Cached compact cmd_result replies so retried duplicate cmd_ids get a response
@@ -769,24 +768,33 @@ static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr
     if (caChanged) {
       nvs_stats_t nvsStats;
       if (nvs_get_stats(NULL, &nvsStats) == ESP_OK) {
-        // Each NVS entry stores 32 bytes; reserve small headroom for metadata + GC safety.
+        // S5: Use available_entries (excludes the 126-entry GC reserve page that free_entries counts).
+        // Each NVS entry stores 32 bytes; reserve small headroom for blob index/metadata entries.
         size_t neededEntries = (wantLen + 31U) / 32U + 4U;
-        if (nvsStats.free_entries < neededEntries) {
+        if (nvsStats.available_entries < neededEntries) {
           caOk = false;
           if (outErr) {
             *outErr = String("Insufficient NVS flash space for custom CA (need ") +
-                      String((unsigned)neededEntries) + " entries, free " +
-                      String((unsigned)nvsStats.free_entries) + ")";
+                      String((unsigned)neededEntries) + " entries, available " +
+                      String((unsigned)nvsStats.available_entries) + ")";
+            if (g_cfg.customCaPem.length() > 0) {
+              *outErr += " — clear the current custom CA first from the local Web UI";
+            }
           }
-          logEvent("CFG", "ERROR: NVS free_entries=%u < needed=%u for %u B CA blob",
-                   (unsigned)nvsStats.free_entries, (unsigned)neededEntries, (unsigned)wantLen);
+          logEvent("CFG", "ERROR: NVS available_entries=%u < needed=%u for %u B CA blob",
+                   (unsigned)nvsStats.available_entries, (unsigned)neededEntries, (unsigned)wantLen);
         }
       }
       if (caOk) {
         size_t wrote = g_prefs.putBytes("ca_blob", cfg.customCaPem.c_str(), wantLen);
         if (wrote != wantLen) {
           caOk = false;
-          if (outErr) *outErr = "Failed to write custom CA blob to NVS flash";
+          if (outErr) {
+            *outErr = "Failed to write custom CA blob to NVS flash";
+            if (g_cfg.customCaPem.length() > 0) {
+              *outErr += " — clear the current custom CA first from the local Web UI";
+            }
+          }
           logEvent("CFG", "ERROR: Failed to persist custom CA blob (%u/%u B) to NVS",
                    (unsigned)wrote, (unsigned)wantLen);
         } else {
@@ -831,10 +839,6 @@ static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr
   g_cfg = cfg;
   rebuildActiveCaBundle();
   return true;
-}
-
-static bool saveRuntimeConfig() {
-  return saveRuntimeConfig(g_cfg, nullptr);
 }
 
 static void applyCustomDnsServers() {
@@ -3391,18 +3395,23 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
     JsonArray qArr = doc["sms_quarantined_slots"].to<JsonArray>();
     for (int i = 0; i < SMS_SLOT_TRACK_MAX; i++) {
       if (g_slotRejects[i].count >= SMS_REJECT_QUARANTINE_THRESH) {
+        char hBuf[9];
+        snprintf(hBuf, sizeof(hBuf), "%08lx", (unsigned long)g_slotRejects[i].pduHash);
         JsonObject qo = qArr.add<JsonObject>();
         qo["index"]     = i;
         qo["count"]     = g_slotRejects[i].count;
-        qo["http_code"] = g_slotRejects[i].lastHttpCode;
-        if (g_slotRejects[i].eventId[0] != '\0') {
-          qo["event_id"] = g_slotRejects[i].eventId;
-        }
+        qo["http_code"] = (int)g_slotRejects[i].lastHttpCode;
+        qo["pdu_hash"]  = hBuf;
       }
     }
   }
   if (g_lastPowerUrcLine.length() > 0) {
     doc["last_power_urc"]   = g_lastPowerUrcLine;
+  }
+  nvs_stats_t nvsStats;
+  if (nvs_get_stats(NULL, &nvsStats) == ESP_OK) {
+    doc["nvs_used_entries"]      = (uint32_t)nvsStats.used_entries;
+    doc["nvs_available_entries"] = (uint32_t)nvsStats.available_entries;
   }
   doc["pwkey_inverted"]     = g_pwkeyInverted;
 }
@@ -3855,7 +3864,9 @@ static bool applyConfigJson(const JsonDocument& doc, RuntimeConfig& next,
     }
   }
 
-  if (doc["api_key"].is<const char*>()) {
+  if (doc["clear_api_key"].is<bool>() && doc["clear_api_key"].as<bool>()) {
+    if (next.apiKey.length() > 0) { next.apiKey = ""; flags.wsChanged = true; }
+  } else if (doc["api_key"].is<const char*>()) {
     String v = doc["api_key"].as<String>();
     v.trim();
     if (v.length() > 160) {
@@ -3933,35 +3944,46 @@ static void handleServerMessage(const String& payload) {
   String type = doc["type"] | "";
   String cmdId = doc["cmd_id"] | "";
 
-  // N14 & R9: Deduplicate retried server commands AND answer with the cached result
-  // (or a duplicate acknowledgement) so server retries do not hang waiting for a reply.
+  // N14, R9 & S2: Deduplicate retried server commands, searching the reply cache newest-first.
+  // If the original result aged out of the 8-entry cache, reply with result_unknown:true (no "ok").
   if (cmdId.length() > 0 && type != "ack" && type != "ping" && isRecentCmdId(cmdId)) {
     logEvent("WSS", "Duplicate server command '%s' (cmd_id=%s) -> replaying cached result",
              type.c_str(), cmdId.c_str());
-    for (int i = 0; i < CACHED_CMD_RESULT_RING; i++) {
-      if (g_cachedCmdResults[i].cmdId == cmdId && g_cachedCmdResults[i].json.length() > 0) {
-        sendRawCmdAckToServer(g_cachedCmdResults[i].json);
+    for (int k = 1; k <= CACHED_CMD_RESULT_RING; k++) {
+      const CachedCmdResult& r =
+          g_cachedCmdResults[(g_cachedCmdResultPos + CACHED_CMD_RESULT_RING - k) % CACHED_CMD_RESULT_RING];
+      if (r.cmdId == cmdId && r.json.length() > 0) {
+        sendRawCmdAckToServer(r.json);
         return;
       }
     }
     JsonDocument dupAck;
-    dupAck["type"]      = "cmd_result";
-    dupAck["cmd_id"]    = cmdId;
-    dupAck["ok"]        = true;
-    dupAck["duplicate"] = true;
+    dupAck["type"]           = "cmd_result";
+    dupAck["cmd_id"]         = cmdId;
+    dupAck["duplicate"]      = true;
+    dupAck["result_unknown"] = true;
     String dupOut;
     serializeJson(dupAck, dupOut);
     sendRawCmdAckToServer(dupOut);
     return;
   }
 
-  // M4 & N14: While an SMS batch is waiting for ACKs, handle only ack and ping immediately;
+  // M4, N14 & S2: While an SMS batch is waiting for ACKs, handle only ack and ping immediately;
   // defer all other commands (deduped by cmd_id) and send an immediate cmd_queued notice.
   if (g_deferCommands && type != "ack" && type != "ping") {
     if (cmdId.length() > 0) {
       for (int i = 0; i < g_deferredCmdCount; i++) {
         if (g_deferredCmdIds[i] == cmdId) {
-          logEvent("WSS", "Duplicate deferred '%s' (cmd_id=%s) ignored", type.c_str(), cmdId.c_str());
+          logEvent("WSS", "Duplicate deferred '%s' (cmd_id=%s) -> re-sending cmd_queued",
+                   type.c_str(), cmdId.c_str());
+          JsonDocument queuedDup;
+          queuedDup["type"]      = "cmd_queued";
+          queuedDup["cmd_id"]    = cmdId;
+          queuedDup["queued"]    = i + 1;
+          queuedDup["duplicate"] = true;
+          String qOut;
+          serializeJson(queuedDup, qOut);
+          sendRawCmdAckToServer(qOut);
           return;
         }
       }
@@ -3977,15 +3999,20 @@ static void handleServerMessage(const String& payload) {
         queued["type"]   = "cmd_queued";
         queued["cmd_id"] = cmdId;
         queued["queued"] = g_deferredCmdCount;
-        sendCmdAckToServer(queued);
+        String qOut;
+        serializeJson(queued, qOut);
+        sendRawCmdAckToServer(qOut);
       }
     } else {
+      // S2: Never cache transient "busy" replies so a retry runs normally and returns the real result
       JsonDocument busy;
       busy["type"]   = "cmd_result";
       busy["cmd_id"] = cmdId;
       busy["ok"]     = false;
       busy["error"]  = "busy: SMS batch in progress";
-      sendCmdAckToServer(busy);
+      String bOut;
+      serializeJson(busy, bOut);
+      sendRawCmdAckToServer(bOut);
     }
     return;
   }
@@ -4073,7 +4100,8 @@ static void handleServerMessage(const String& payload) {
     return;
   }
 
-  auto executeSafeFlushSim = [&](bool forceDelete, JsonDocument& ackOut) {
+  auto executeSafeFlushSim = [&](bool forceDelete, bool allowUnconfirmed,
+                                 JsonArrayConst confirmArr, JsonDocument& ackOut) {
     refreshModemTelemetry();
     int beforeUsed = g_state.simUsed;
     // N2: Repeat poll passes while making progress (up to 60s) so healthy queues >5 SMS are delivered first
@@ -4102,14 +4130,87 @@ static void handleServerMessage(const String& payload) {
       return;
     }
 
-    // N2 & R4: Snapshot exact remaining (index, PDU, hash) once (do not duplicate PDUs in a second array);
-    // never call AT+CMGD=1,4 so newly arrived SMS survive.
+    const bool hasConfirmList = (!confirmArr.isNull() && confirmArr.size() > 0);
+    auto confirmedHashForIndex = [&](int slotIdx) -> String {
+      if (!hasConfirmList) return String();
+      for (JsonObjectConst c : confirmArr) {
+        if ((c["index"] | -1) == slotIdx) {
+          String h = c["pdu_hash"] | "";
+          h.trim();
+          h.toLowerCase();
+          return h;
+        }
+      }
+      return String();
+    };
+
+    String cmgl = sendAT("AT+CMGL=4", 5000);
+
+    // S4: Two-phase confirmed force-delete: delete ONLY slots whose live PDU FNV-1a hash matches
+    // what the server already archived. Reply stays compact (no PDUs) so it fits the dedup cache.
+    if (forceDelete && hasConfirmList) {
+      JsonArray deletedIdx = ackOut["deleted_indexes"].to<JsonArray>();
+      JsonArray keptIdx    = ackOut["kept_indexes"].to<JsonArray>();
+      bool allDelOk = true;
+      int undeliveredDeleted = 0;
+      int pPos = 0;
+      while (true) {
+        int hdr = cmgl.indexOf("+CMGL:", pPos);
+        if (hdr < 0) break;
+        int lineEnd = cmgl.indexOf('\n', hdr);
+        if (lineEnd < 0) break;
+        String hdrLine = cmgl.substring(hdr + 6, lineEnd);
+        hdrLine.trim();
+        int c1 = hdrLine.indexOf(',');
+        int idx = (c1 > 0) ? hdrLine.substring(0, c1).toInt() : -1;
+
+        int pduStart = lineEnd + 1;
+        int pduEnd = cmgl.indexOf('\n', pduStart);
+        if (pduEnd < 0) pduEnd = cmgl.length();
+        String pduLine = cmgl.substring(pduStart, pduEnd);
+        pduLine.trim();
+        pPos = pduEnd + 1;
+
+        if (idx >= 0 && pduLine.length() > 0) {
+          uint32_t h = pdu_core::fnv1a32(pduLine.c_str(), pduLine.length());
+          char hBuf[9];
+          snprintf(hBuf, sizeof(hBuf), "%08lx", (unsigned long)h);
+          String want = confirmedHashForIndex(idx);
+          if (want.length() > 0 && want == String(hBuf)) {
+            feedWatchdog();
+            String delResp = sendAT(String("AT+CMGD=") + String(idx), 5000);
+            if (delResp.indexOf("OK") >= 0) {
+              undeliveredDeleted++;
+              deletedIdx.add(idx);
+              if (idx < SMS_SLOT_TRACK_MAX) g_slotRejects[idx] = SlotReject{};
+            } else {
+              allDelOk = false;
+              keptIdx.add(idx);
+            }
+          } else {
+            keptIdx.add(idx);
+          }
+        }
+      }
+      refreshModemTelemetry();
+      ackOut["ok"]                  = allDelOk;
+      if (!allDelOk) ackOut["error"]= "One or more confirmed AT+CMGD calls failed";
+      ackOut["deleted"]             = deliveredDeleted + undeliveredDeleted;
+      ackOut["undelivered_deleted"] = undeliveredDeleted;
+      ackOut["sim_used"]            = g_state.simUsed;
+      ackOut["sim_size"]            = g_state.simTotal;
+      ackOut["report"]              = "Two-phase force flush completed. Delivered: " + String(deliveredDeleted) +
+                                      " | Confirmed deleted: " + String(undeliveredDeleted) +
+                                      " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+      return;
+    }
+
+    // N2, R4 & S4: Snapshot exact remaining (index, PDU, hash) once; never call AT+CMGD=1,4.
     constexpr int kMaxFlushSnap = 32;
     int snapIndices[kMaxFlushSnap];
     int snapCount = 0;
     bool hasOverflow = false;
 
-    String cmgl = sendAT("AT+CMGL=4", 5000);
     JsonArray remList = ackOut["remaining"].to<JsonArray>();
     int pPos = 0;
     while (true) {
@@ -4147,14 +4248,26 @@ static void handleServerMessage(const String& payload) {
 
     if (!forceDelete) {
       ackOut["ok"]                    = false;
-      ackOut["error"]                 = "Undelivered SMS remain on SIM; pass force=true to delete listed indexes";
+      ackOut["error"]                 = "Undelivered SMS remain on SIM; archive remaining[] then pass force=true with confirm=[{index,pdu_hash}]";
       ackOut["deleted"]               = deliveredDeleted;
       ackOut["undelivered_remaining"] = afterPollUsed;
       ackOut["undelivered_deleted"]   = 0;
       ackOut["sim_used"]              = afterPollUsed;
       ackOut["sim_size"]              = g_state.simTotal;
       ackOut["report"]                = "Delivered " + String(deliveredDeleted) + " SMS, but " + String(afterPollUsed) +
-                                        " undelivered SMS remain on SIM (exact indexes + PDUs attached). Re-run with force=true to delete listed items.";
+                                        " undelivered SMS remain on SIM (indexes + PDUs + pdu_hash attached). Re-run with force=true and confirm[].";
+      return;
+    }
+
+    if (!allowUnconfirmed) {
+      ackOut["ok"]                    = false;
+      ackOut["error"]                 = "force=true requires confirm=[{index,pdu_hash},...] (or explicit unconfirmed=true)";
+      ackOut["deleted"]               = deliveredDeleted;
+      ackOut["undelivered_remaining"] = afterPollUsed;
+      ackOut["undelivered_deleted"]   = 0;
+      ackOut["sim_used"]              = afterPollUsed;
+      ackOut["sim_size"]              = g_state.simTotal;
+      ackOut["report"]                = "Refused unconfirmed force delete: pass confirm[] from the snapshot (or unconfirmed=true).";
       return;
     }
 
@@ -4190,17 +4303,19 @@ static void handleServerMessage(const String& payload) {
     ackOut["undelivered_deleted"] = undeliveredDeleted;
     ackOut["sim_used"]            = g_state.simUsed;
     ackOut["sim_size"]            = g_state.simTotal;
-    ackOut["report"]              = "Force-flushed listed SIM indexes safely. Delivered: " + String(deliveredDeleted) +
+    ackOut["report"]              = "Unconfirmed force-flush completed. Delivered: " + String(deliveredDeleted) +
                                     " | Undelivered deleted: " + String(undeliveredDeleted) +
                                     " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
   };
 
   if (type == "flush_sim") {
     bool forceDelete = doc["force"] | false;
+    bool allowUnconfirmed = doc["unconfirmed"] | false;
+    JsonArrayConst confirmArr = doc["confirm"].as<JsonArrayConst>();
     JsonDocument ack;
     ack["type"]   = "cmd_result";
     ack["cmd_id"] = cmdId;
-    executeSafeFlushSim(forceDelete, ack);
+    executeSafeFlushSim(forceDelete, allowUnconfirmed, confirmArr, ack);
     sendCmdAckToServer(ack);
     return;
   }
@@ -4450,7 +4565,9 @@ static void handleServerMessage(const String& payload) {
       ack["led_gpio"] = LED_GPIO;
     } else if (action == "flush_sim") {
       bool forceDelete = doc["force"] | false;
-      executeSafeFlushSim(forceDelete, ack);
+      bool allowUnconfirmed = doc["unconfirmed"] | false;
+      JsonArrayConst confirmArr = doc["confirm"].as<JsonArrayConst>();
+      executeSafeFlushSim(forceDelete, allowUnconfirmed, confirmArr, ack);
     } else if (action == "hard_reset" || action == "reset_modem" || action == "reinit") {
       hardResetSim800("Remote Server Diag Reset");
       ack["ok"]     = g_state.modemReady;
@@ -4468,6 +4585,16 @@ static void handleServerMessage(const String& payload) {
     sendCmdAckToServer(ack);
     sendHeartbeatTelemetry();
     return;
+  }
+
+  // S2: Always answer unrecognized command types with ok:false instead of silently dropping
+  if (cmdId.length() > 0 && type != "ack" && type != "ping") {
+    JsonDocument ack;
+    ack["type"]   = "cmd_result";
+    ack["cmd_id"] = cmdId;
+    ack["ok"]     = false;
+    ack["error"]  = String("unknown command: ") + type;
+    sendCmdAckToServer(ack);
   }
 }
 
@@ -4744,9 +4871,7 @@ void pollSimSmsMessages() {
         slot.pduHash = pduHash;
         if (slot.count < 255) slot.count++;
         slot.lastRejectMs = millis();
-        slot.lastHttpCode = g_lastSmsHttpCode;
-        strncpy(slot.eventId, eventId.c_str(), sizeof(slot.eventId) - 1);
-        slot.eventId[sizeof(slot.eventId) - 1] = '\0';
+        slot.lastHttpCode = (int16_t)g_lastSmsHttpCode;
         cnt = slot.count;
         if (cnt == SMS_REJECT_QUARANTINE_THRESH) {
           reportModemEventToServer("sms_quarantined",
@@ -5653,8 +5778,18 @@ static void setupWebServer() {
                          "{\"ok\":false,\"setup_required\":true,\"message\":\"First-run security lock: set a Web UI admin password (8-64 characters) first.\"}");
         return;
       }
-      g_cfg.webPass = initWebPass;
-      saveRuntimeConfig();
+      RuntimeConfig next = g_cfg;
+      next.webPass = initWebPass;
+      String saveErr;
+      if (!saveRuntimeConfig(next, &saveErr)) {
+        JsonDocument errDoc;
+        errDoc["ok"] = false;
+        errDoc["message"] = saveErr.length() ? saveErr : "Failed to persist admin password to NVS flash";
+        String errOut;
+        serializeJson(errDoc, errOut);
+        g_webServer.send(500, "application/json", errOut);
+        return;
+      }
       g_lastWebUiRequestMs = millis();
       logEvent("SEC", "Initial Web UI admin password configured via LAN UI");
       g_webServer.send(200, "application/json",
@@ -6003,8 +6138,12 @@ static void setupWebServer() {
 static void startRescueAP() {
   if (g_apActive) return;
   if (g_cfg.apPass.length() < 8) {
-    g_cfg.apPass = generateRandomApPass();
-    saveRuntimeConfig();
+    RuntimeConfig next = g_cfg;
+    next.apPass = generateRandomApPass();
+    if (!saveRuntimeConfig(next, nullptr)) {
+      g_cfg.apPass = next.apPass;
+      logEvent("WIFI", "WARNING: Could not persist generated Rescue AP passphrase to NVS");
+    }
   }
   WiFi.mode(WIFI_AP_STA);
   WiFi.setSleep(false);
@@ -6217,7 +6356,8 @@ static void serviceQueuedUrcs() {
       }
     }
     if (clipCaller.isEmpty()) clipCaller = "Unknown";
-    logEvent("CALL", "Incoming RING/+CLIP from '%s' -> hanging up (ATH)", clipCaller.c_str());
+    std::string maskedCaller = pdu_core::maskPhoneForLog(std::string(clipCaller.c_str(), clipCaller.length()));
+    logEvent("CALL", "Incoming RING/+CLIP from '%s' -> hanging up (ATH)", maskedCaller.c_str());
     sendAT("ATH", 1500);
     reportIncomingCallToServer(clipCaller);
   }
