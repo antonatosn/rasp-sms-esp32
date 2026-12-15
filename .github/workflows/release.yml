@@ -91,6 +91,7 @@ jobs:
             fi
             umask 077
             printf '%s\n' "$OTA_SIGNING_PRIVATE_KEY_PEM" > "$KEY_PATH"
+            umask 022
             python3 "$SIGN_TOOL" --extract-pubkey "$KEY_PATH" --out "$PUB_PEM"
             cp "$PUB_HDR" lilygo_tcall_relay/ota_public_key.h
             printf '%s\n' '-DUPDATE_SIGN' > lilygo_tcall_relay/build_opt.h
@@ -165,6 +166,10 @@ jobs:
             '{version: $version, signed_ota: $signed_ota, app_bin: $app_bin, app_size: $app_size, app_sha256: $app_sha256, merged_bin: $merged_bin, merged_size: $merged_size, merged_sha256: $merged_sha256}' \
             > "dist/rasp-sms-esp32_${TAG}_manifest.json"
           cp lilygo_tcall_relay/build/*.bin "stage/rasp-sms-esp32_${TAG}/"
+          BOOT_APP0="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/partitions/boot_app0.bin"
+          if [ -f "$BOOT_APP0" ]; then
+            cp "$BOOT_APP0" "stage/rasp-sms-esp32_${TAG}/boot_app0.bin"
+          fi
           if [[ "$SIGNED_OTA" == "true" ]]; then
             cp "dist/rasp-sms-esp32_${TAG}_ota.bin" "stage/rasp-sms-esp32_${TAG}/"
           fi

@@ -738,10 +738,10 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <div class="field span-2"><label for="cf_http">HTTP base URL (fallback &amp; OTA)</label><input class="input mono" id="cf_http" placeholder="https://sms.example.com"></div>
                 <div class="field"><label for="cf_node">Node ID <span class="xs subtle">(1-19 chars: A-Z, 0-9, -, _)</span></label><input class="input mono" id="cf_node" maxlength="19" placeholder="tcall-1"></div>
                 <div class="field">
-                  <label for="cf_key">Server API key (X-ESP32-Key)</label>
+                  <label for="cf_key">Server API key (X-ESP32-Key) <span class="xs subtle" id="cf_key_state"></span></label>
                   <input class="input mono" id="cf_key" type="password" placeholder="Leave blank to keep existing">
-                  <label class="row" style="gap:6px;align-items:center;margin-top:4px;cursor:pointer">
-                    <input type="checkbox" id="cf_clear_key">
+                  <label class="row" id="cf_clear_key_wrap" hidden style="gap:6px;align-items:center;margin-top:4px;cursor:pointer">
+                    <input type="checkbox" id="cf_clear_key" onchange="const i=$('cf_key');if(i){i.disabled=this.checked;if(this.checked)i.value='';}">
                     <span class="sm">Clear saved API key on save</span>
                   </label>
                 </div>
@@ -1162,6 +1162,10 @@ async function loadStatus() {
     const clrOtaWrap = $('cf_clear_otapass_wrap');
     if (clrOtaWrap) clrOtaWrap.hidden = !hasOtaPass;
     setText('cf_ap_pass_state', d.ap_pass ? '(' + d.ap_pass + ')' : '(set Web UI password to view)');
+    const hasApiKey = Boolean(d.has_api_key);
+    setText('cf_key_state', hasApiKey ? '(saved)' : '(none)');
+    const clrKeyWrap = $('cf_clear_key_wrap');
+    if (clrKeyWrap) clrKeyWrap.hidden = !hasApiKey;
     const hasSimPin = Boolean(d.has_sim_pin);
     setText('cf_pin_state', hasSimPin ? '(saved)' : '(none)');
     const clrPinWrap = $('cf_clear_pin_wrap');
@@ -1602,6 +1606,7 @@ async function saveConfig() {
     $('cf_pass').value = '';
     if ($('cf_clear_wifi_pass')) $('cf_clear_wifi_pass').checked = false;
     $('cf_key').value = '';
+    $('cf_key').disabled = false;
     if ($('cf_clear_key')) $('cf_clear_key').checked = false;
     $('cf_otapass').value = '';
     if ($('cf_clear_otapass')) $('cf_clear_otapass').checked = false;
