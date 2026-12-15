@@ -66,13 +66,19 @@ flowchart LR
   - `ArduinoOTA` (`<hostname>.local:3232`) — **disabled by default until an OTA password is set**.
 - Dual SNTP sync with HTTP `Date` header and SIM800 NITZ (`AT+CLTS=1` / `AT+CCLK?`) clock fallbacks.
 
-### Upgrading from 2.7.x / 2.8.x to 2.9.x
-- **Update `rasp-sms-backend` first** so `sms_undecodable`, `modem_event`, `sent_at`, and stable `event_id` idempotency are supported.
-- **Default Node IDs (`tcall-xxxxxx`)**: Freshly flashed boards with no prior NVS state derive a unique MAC-based ID (`tcall-<6hex>`) and persist it to NVS on first boot. Devices upgrading from `2.8.x` keep their existing ID automatically; if upgrading straight from `2.7.x` with `tcall-1` and settings were never saved to NVS, send `set_config {"node_id":"tcall-1"}` (or save settings once) before updating.
+### Upgrading from 2.7.x / 2.8.x / 2.9.0 to 2.9.2
+- **Update `rasp-sms-backend` first** (v1.2.0+) so `sms_undecodable`, `modem_event`, `sent_at`, `cmd_queued`, `sms_config_error`, and stable `event_id` idempotency are supported.
+- **Default Node IDs (`tcall-xxxxxx`) & NVS pinning**:
+  - Freshly flashed boards with no prior NVS state derive a unique MAC-based ID (`tcall-<6hex>`) and persist it to NVS on first boot. Once stored in NVS, editing `TCALL_NODE_ID` in `config.h` and reflashing will not change the ID — use `set_config`, the Web UI, or erase flash.
+  - Devices upgrading from `2.8.x` keep their existing ID automatically.
+  - **If upgrading from `2.9.0` on a headless board whose settings were never saved to NVS**, `2.9.0` derived `tcall-xxxxxx` without saving it, so `2.9.1+` will fall back to `tcall-1` unless pinned first: send `set_config {"node_id":"<current_id>"}` before updating.
+  - If upgrading straight from `2.7.x` with `tcall-1` and settings were never saved to NVS, also send `set_config {"node_id":"tcall-1"}` before updating.
+- **Replacing a large custom CA (>4 KB)**: Because ESP-IDF NVS writes a new blob before erasing the old one inside the 20 KB NVS partition, replacing an existing CA over ~4 KB requires clearing the current CA first from the local Web UI (`clear_custom_ca`), then saving the new one.
 - **Note the Rescue AP WPA2 passphrase** (shown in the serial boot banner and in the authenticated Web UI / `get_config`) before relying on the Rescue AP — the AP is no longer open.
 - **Set a Web UI admin password (min 8 chars)** if you did not have one; config, logs, diagnostics, and OTA remain locked (`403`) until set.
 - **ArduinoOTA** stays disabled until an OTA password (min 8 chars) is configured.
 - Existing devices retain their NVS `tls_insecure` setting on upgrade; freshly flashed devices default to strict TLS verification.
+- See [CHANGELOG.md](CHANGELOG.md) for the complete server-facing JSON protocol changes per version.
 
 ---
 

@@ -173,14 +173,20 @@ inline uint32_t fnv1a32(const char* data, size_t len) {
   return h;
 }
 
-// R11: Mask numeric phone numbers in logs (preserve last 4 digits and alphanumeric sender names).
+// R11 & S7: Mask only phone-like strings (+, digits, spaces, hyphens with >4 digits) so
+// sender names in any script (ASCII, Greek, CJK, symbols) remain intact and valid UTF-8.
 inline std::string maskPhoneForLog(const std::string& s) {
-  if (s.size() <= 4) return s;
-  for (char c : s) {
-    if (std::isalpha(static_cast<unsigned char>(c))) return s;
+  size_t digits = 0;
+  for (size_t i = 0; i < s.size(); i++) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c >= '0' && c <= '9') {
+      digits++;
+    } else if (!(c == '+' && i == 0) && c != ' ' && c != '-') {
+      return s;
+    }
   }
-  std::string prefix = (!s.empty() && s[0] == '+') ? "+" : "";
-  return prefix + "***" + s.substr(s.size() - 4);
+  if (digits <= 4) return s;
+  return std::string((!s.empty() && s[0] == '+') ? "+" : "") + "***" + s.substr(s.size() - 4);
 }
 
 // R11: Strict UTF-8 decoder validating continuation bytes (0x80..0xBF), overlongs, and surrogates.
@@ -490,13 +496,23 @@ inline std::string decodeUssdReply(const std::string& body, int dcs) {
     return body;
   }
   if (dcs == 0x11 && body.size() >= 8) {
-    // R6: Accept both layouts for DCS 0x11:
-    //   - "00xx00yy..." (2-char ISO-639 language code encoded as UCS-2 letters)
-    //   - 3GPP TS 23.038 §5: 2 GSM-7 language chars packed into 2 octets (4 hex chars), then UCS-2
-    const bool ucs2Lang = (body.compare(0, 2, "00") == 0 && body.compare(4, 2, "00") == 0);
-    std::string text = decodeUcs2BeHex(body.substr(ucs2Lang ? 8 : 4));
-    trimInPlace(text);
-    if (!text.empty()) return text;
+    // R6 & S3: Strip a DCS 0x11 language prefix ONLY when bytes actually encode two lowercase
+    // ISO 639-1 letters:
+    //   - 3GPP TS 23.038 §5: 2 GSM-7 lowercase letters packed into 2 octets (top 2 padding bits = 0)
+    //   - Non-standard layout: 2 lowercase letters as UCS-2 ("00xx00yy")
+    auto isLower = [](uint8_t c) { return c >= 'a' && c <= 'z'; };
+    const uint8_t b0 = hexByte(body, 0);
+    const uint8_t b1 = hexByte(body, 2);
+    const bool packedLang = isLower(static_cast<uint8_t>(b0 & 0x7F)) &&
+                            ((b1 & 0xC0) == 0) &&
+                            isLower(static_cast<uint8_t>(((b1 << 1) | (b0 >> 7)) & 0x7F));
+    const bool ucs2Lang = (b0 == 0x00) && isLower(b1) &&
+                          (hexByte(body, 4) == 0x00) && isLower(hexByte(body, 6));
+    if (packedLang || ucs2Lang) {
+      std::string text = decodeUcs2BeHex(body.substr(ucs2Lang ? 8 : 4));
+      trimInPlace(text);
+      if (!text.empty()) return text;
+    }
   }
   std::string decoded = decodeUcs2BeHex(body);
   if (decoded.empty()) return body;
@@ -578,8 +594,9 @@ inline bool isValidNtpTz(const std::string& s) {
   return true;
 }
 
-// R8: min_spiffs NVS partition is 20 KB (5 pages, 1 reserved for GC, shared with Wi-Fi & keys).
-// Cap custom CA PEM to 8192 bytes so saving or replacing a CA blob fits cleanly inside NVS.
+// R8 & S5: min_spiffs NVS partition is 20 KB (5 pages, 1 reserved for GC, shared with Wi-Fi/PHY & keys).
+// One custom CA up to 8192 B fits cleanly; replacing an existing CA > ~4 KB requires clearing it first
+// because NVS writes the new blob before erasing the old one.
 static constexpr size_t MAX_CUSTOM_CA_PEM_BYTES = 8192;
 
 inline bool isValidCustomCaPem(const std::string& s) {

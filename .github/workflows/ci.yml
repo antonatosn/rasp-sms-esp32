@@ -136,10 +136,14 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             tests/test_pdu.cpp -o /tmp/test_pdu
           /tmp/test_pdu
-          # R13: Verify CHECK() assertions remain active even under -DNDEBUG
+          # R13: Verify CHECK() assertions remain active even under -DNDEBUG, and compile cleanly with g++ too
           clang++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Werror \
             tests/test_pdu.cpp -o /tmp/test_pdu_ndebug
           /tmp/test_pdu_ndebug
+          g++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            tests/test_pdu.cpp -o /tmp/test_pdu_gcc
+          /tmp/test_pdu_gcc
 
       - name: Run libFuzzer on PDU & Validation Parsers (15s, seeded, fatal UBSan)
         run: |

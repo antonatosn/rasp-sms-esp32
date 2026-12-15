@@ -385,6 +385,12 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
             <button type="button" class="btn btn-ghost btn-icon btn-sm" onclick="hideEl('ov_banner')" aria-label="Dismiss"><svg class="ic" width="14" height="14"><use href="#i-x"/></svg></button>
           </div>
 
+          <div id="sms_alert_banner" class="banner" style="border-color:var(--warn,#d97706)" hidden>
+            <svg class="ic" width="16" height="16"><use href="#i-info"/></svg>
+            <span class="grow mono sm" id="sms_alert_txt"></span>
+            <button type="button" class="btn btn-sm" onclick="setTab('config')">Check config</button>
+          </div>
+
           <div class="panel-grid">
             <section class="panel">
               <div class="panel-head">
@@ -419,6 +425,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                   <dt>Battery</dt><dd class="mono" id="st_bat">—</dd>
                   <dt>VBUS rail</dt><dd class="mono" id="st_vbus">—</dd>
                   <dt>SIM800 VBAT</dt><dd class="mono" id="st_vbat">—</dd>
+                  <dt>Last power URC</dt><dd class="mono" id="st_pwr_urc">—</dd>
                   <dt>Hostname</dt><dd class="mono" id="st_host">—</dd>
                   <dt>MAC address</dt><dd class="mono" id="st_mac">—</dd>
                   <dt>Rescue AP</dt><dd class="mono" id="st_ap">—</dd>
@@ -461,6 +468,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                   <dt>Last WDT event</dt><dd class="mono" id="wd_event">—</dd>
                   <dt>Uptime</dt><dd class="mono" id="wd_up">—</dd>
                   <dt>Heap (free/min/max)</dt><dd class="mono" id="wd_heap">—</dd>
+                  <dt>NVS flash entries</dt><dd class="mono" id="wd_nvs">—</dd>
                   <dt>Boot (HTTP/NTP/WS)</dt><dd class="mono" id="wd_boot_ms">—</dd>
                   <dt>Loop / HB / WS</dt><dd class="mono" id="wd_perf">—</dd>
                 </dl>
@@ -729,7 +737,14 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <div class="field span-2"><label for="cf_ws">WebSocket URL (ws:// or wss://)</label><input class="input mono" id="cf_ws" placeholder="wss://sms.example.com/api/esp32/ws"></div>
                 <div class="field span-2"><label for="cf_http">HTTP base URL (fallback &amp; OTA)</label><input class="input mono" id="cf_http" placeholder="https://sms.example.com"></div>
                 <div class="field"><label for="cf_node">Node ID <span class="xs subtle">(1-19 chars: A-Z, 0-9, -, _)</span></label><input class="input mono" id="cf_node" maxlength="19" placeholder="tcall-1"></div>
-                <div class="field"><label for="cf_key">Server API key (X-ESP32-Key)</label><input class="input mono" id="cf_key" type="password" placeholder="Leave blank to keep existing"></div>
+                <div class="field">
+                  <label for="cf_key">Server API key (X-ESP32-Key)</label>
+                  <input class="input mono" id="cf_key" type="password" placeholder="Leave blank to keep existing">
+                  <label class="row" style="gap:6px;align-items:center;margin-top:4px;cursor:pointer">
+                    <input type="checkbox" id="cf_clear_key">
+                    <span class="sm">Clear saved API key on save</span>
+                  </label>
+                </div>
                 <div class="field span-2">
                   <label for="cf_tls">TLS certificate verification</label>
                   <select class="select" id="cf_tls">
@@ -744,7 +759,7 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                     <input type="checkbox" id="cf_clear_ca">
                     <span class="sm">Clear saved custom CA on save</span>
                   </label>
-                  <span class="field-hint">Built-in bundle: ISRG Root X1/X2/YE, GTS Root R1, DigiCert Global Root G2. Stored as NVS blob (up to 8 KB).</span>
+                  <span class="field-hint">Built-in bundle: ISRG Root X1/X2/YE, GTS Root R1, DigiCert Global Root G2. Stored as NVS blob (up to 8 KB; to replace a CA over 4 KB, clear it first).</span>
                 </div>
               </div>
             </div>
@@ -1051,7 +1066,30 @@ async function loadStatus() {
     setText('st_imsi', d.imsi || '—');
     setText('st_iccid', d.iccid || '—');
     setText('st_imei', d.imei || '—');
-    setText('st_slots', (d.sim_used ?? 0) + ' / ' + (d.sim_total ?? 0));
+    setText('st_slots', (d.sim_used ?? 0) + ' / ' + (d.sim_total ?? 0) +
+      ((d.sms_quarantined_count || 0) > 0 ? (' · ' + d.sms_quarantined_count + ' quarantined') : ''));
+
+    // S6: Surface SMS forwarding configuration errors & quarantined slots prominently
+    const smsAlertBanner = $('sms_alert_banner');
+    if (smsAlertBanner) {
+      const alertParts = [];
+      if (d.sms_config_error) {
+        alertParts.push('Server refuses SMS events (' + d.sms_config_error + ') — check API key & server URL.');
+      }
+      if ((d.sms_quarantined_count || 0) > 0) {
+        let qDetail = d.sms_quarantined_count + ' SMS slot(s) quarantined (retried hourly)';
+        if (Array.isArray(d.sms_quarantined_slots) && d.sms_quarantined_slots.length > 0) {
+          qDetail += ': ' + d.sms_quarantined_slots.map((s) => '#' + s.index + (s.http_code ? ' (HTTP ' + s.http_code + ')' : '')).join(', ');
+        }
+        alertParts.push(qDetail);
+      }
+      if (alertParts.length > 0) {
+        setText('sms_alert_txt', alertParts.join(' | '));
+        smsAlertBanner.hidden = false;
+      } else {
+        smsAlertBanner.hidden = true;
+      }
+    }
 
     setText('st_pmu', rev + ' · ' + (d.pmu_type || 'Unknown'));
     setText('st_pwr_src', pwrSrc + (d.battery_full ? ' (full)' : ''));
@@ -1072,6 +1110,7 @@ async function loadStatus() {
     } else {
       vbatEl.textContent = '—';
     }
+    setText('st_pwr_urc', d.last_power_urc || 'None');
     setText('st_host', d.hostname || '—');
     setText('st_mac', d.mac_address || '—');
     const apParts = [d.ap_ip || '—'];
@@ -1091,10 +1130,14 @@ async function loadStatus() {
 
     setText('wd_boot', d.boot_reason || '—');
     setText('wd_streak', (d.at_fail_streak ?? 0) + ' / 5 before hard-reset');
-    setText('wd_resets', (d.hard_resets ?? 0) + ' hard · ' + (d.cell_resets ?? 0) + ' cell');
+    setText('wd_resets', (d.hard_resets ?? 0) + ' hard · ' + (d.cell_resets ?? 0) + ' cell · ' + (d.offline_reboots ?? 0) + ' offline');
     setText('wd_event', d.last_wdt_event || 'None');
     setText('wd_up', fmtUptime(d.uptime_s) + ' (' + (d.uptime_s ?? 0) + 's)');
-    setText('wd_heap', fmtKb(d.free_heap) + ' / ' + fmtKb(d.min_free_heap) + ' / ' + fmtKb(d.max_alloc_heap));
+    setText('wd_heap', fmtKb(d.free_heap) + ' / ' + fmtKb(d.min_free_heap) + ' / ' + fmtKb(d.max_alloc_heap) +
+      (d.stack_hwm_bytes != null ? (' · stack ' + d.stack_hwm_bytes + ' B') : ''));
+    setText('wd_nvs', (d.nvs_used_entries != null && d.nvs_available_entries != null)
+      ? (d.nvs_used_entries + ' used · ' + d.nvs_available_entries + ' available')
+      : '—');
     setText('wd_boot_ms', (d.boot_http_ready_ms ?? '—') + ' / ' + (d.boot_ntp_sync_ms ?? '—') + ' / ' + (d.boot_ws_ready_ms ?? '—') + ' ms');
     setText('wd_perf', (d.loop_last_ms ?? 0) + '/' + (d.loop_max_ms ?? 0) + ' ms · hb ' + (d.last_heartbeat_ms ?? 0) + ' ms · ws ' + (d.last_ws_connect_ms ?? 0) + ' ms');
 
@@ -1527,6 +1570,7 @@ async function saveConfig() {
     clear_custom_ca: Boolean($('cf_clear_ca') && $('cf_clear_ca').checked),
     clear_sim_pin: Boolean($('cf_clear_pin') && $('cf_clear_pin').checked),
     api_key: $('cf_key').value.trim(),
+    clear_api_key: Boolean($('cf_clear_key') && $('cf_clear_key').checked),
     ota_pass: newOtaPass,
     clear_ota_pass: clearOtaPass,
     web_pass: newWebPass,
@@ -1558,6 +1602,7 @@ async function saveConfig() {
     $('cf_pass').value = '';
     if ($('cf_clear_wifi_pass')) $('cf_clear_wifi_pass').checked = false;
     $('cf_key').value = '';
+    if ($('cf_clear_key')) $('cf_clear_key').checked = false;
     $('cf_otapass').value = '';
     if ($('cf_clear_otapass')) $('cf_clear_otapass').checked = false;
     $('cf_webpass').value = '';
