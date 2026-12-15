@@ -60,18 +60,20 @@ flowchart LR
 
 ### 4. Secure Transport (`wss://` / `https://`), Triple OTA & NTP
 - Strict TLS verification **enabled by default** (`TLS_INSECURE_SKIP_VERIFY 0`) using the built-in Root CA bundle + custom PEM CA blob in NVS (note: mbedTLS in core 3.3.10 verifies chain & hostname, not certificate dates).
-- **Triple OTA (with opt-in ECDSA-P256 Signed OTA)**:
+- **Triple OTA (with ECDSA-P256 Signed OTA in official v2.9.3+ releases)**:
   - Direct `.bin` upload (`/api/ota/upload`, sends `X-OTA-Size` header required when Signed OTA `-DUPDATE_SIGN` is enabled).
   - HTTP/HTTPS URL pull (`/api/ota/pull` or server `ota_update` WS command) with streaming SHA-256 verification.
   - `ArduinoOTA` (`<hostname>.local:3232`) — **disabled by default until an OTA password is set**.
 - Dual SNTP sync with HTTP `Date` header and SIM800 NITZ (`AT+CLTS=1` / `AT+CCLK?`) clock fallbacks.
 
-### Upgrading from 2.7.x / 2.8.x / 2.9.0 to 2.9.2
-- **Update `rasp-sms-backend` first** (v1.2.0+) so `sms_undecodable`, `modem_event`, `sent_at`, `cmd_queued`, `sms_config_error`, and stable `event_id` idempotency are supported.
+### Upgrading from 2.7.x / 2.8.x / 2.9.x to 2.9.3
+- **Update `rasp-sms-backend` first (`v1.2.1+`)** so `sms_undecodable`, `modem_event`, `sent_at`, `cmd_queued`, `sms_config_error`, `result_unknown`, two-phase `flush_sim` (`confirm[]`, `mismatched_indexes[]`, DB archiving), and stable `event_id` idempotency are supported.
+- **ECDSA-P256 Signed OTA (`v2.9.3+`)**: Official GitHub Releases from `v2.9.3` onward are compiled with `-DUPDATE_SIGN`, embed the release public key (`rasp-sms-esp32_<tag>_ota_public_key.pem`), and sign `_ota.bin` (`"signed_ota": true`). Unsigned `2.9.x` boards accept signed `v2.9.3` over OTA seamlessly; once running `v2.9.3+`, all subsequent HTTP pull, Web UI upload, and ArduinoOTA updates must be signed with the matching ECDSA-P256 key (USB flashing via `esptool` / Web Serial remains available for recovery). Always deploy the official SLSA-attested GitHub Release binaries to your OTA server rather than local builds.
 - **Default Node IDs (`tcall-xxxxxx`) & NVS pinning**:
   - Freshly flashed boards with no prior NVS state derive a unique MAC-based ID (`tcall-<6hex>`) and persist it to NVS on first boot. Once stored in NVS, editing `TCALL_NODE_ID` in `config.h` and reflashing will not change the ID — use `set_config`, the Web UI, or erase flash.
   - Devices upgrading from `2.8.x` keep their existing ID automatically.
   - **If upgrading from `2.9.0` on a headless board whose settings were never saved to NVS**, `2.9.0` derived `tcall-xxxxxx` without saving it, so `2.9.1+` will fall back to `tcall-1` unless pinned first: send `set_config {"node_id":"<current_id>"}` before updating.
+  - **Repairing boards that already moved from `2.9.0` to `2.9.1+` without pinning**: Find each affected board on the LAN (the local Web UI Overview tab displays its Wi-Fi MAC address and DHCP hostname), restore its original `node_id` in the local Web UI Settings tab (Save to NVS & apply), and verify in the backend logs/dashboard that each `node_id` has a single active WebSocket session with no duplicate-session takeover warnings.
   - If upgrading straight from `2.7.x` with `tcall-1` and settings were never saved to NVS, also send `set_config {"node_id":"tcall-1"}` before updating.
 - **Replacing a large custom CA (>4 KB)**: Because ESP-IDF NVS writes a new blob before erasing the old one inside the 20 KB NVS partition, replacing an existing CA over ~4 KB requires clearing the current CA first from the local Web UI (`clear_custom_ca`), then saving the new one.
 - **Note the Rescue AP WPA2 passphrase** (shown in the serial boot banner and in the authenticated Web UI / `get_config`) before relying on the Rescue AP — the AP is no longer open.

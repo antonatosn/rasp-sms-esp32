@@ -81,7 +81,7 @@
 #if __has_include("version.h")
   #include "version.h"
 #else
-  #define FIRMWARE_VERSION   "2.9.2-final"
+  #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 
 // ============================================================================
@@ -758,7 +758,11 @@ static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr
   // R8: Persist custom CA blob FIRST and check NVS free entries so a failed CA write
   // never destroys an existing legacy ca_pem key or partially commits new config into NVS.
   bool caOk = true;
-  g_prefs.begin("tcall_ca", false);
+  if (!g_prefs.begin("tcall_ca", false)) {
+    if (outErr) *outErr = "Failed to open NVS namespace 'tcall_ca'";
+    logEvent("CFG", "ERROR: Failed to open NVS namespace 'tcall_ca'");
+    return false;
+  }
   if (cfg.customCaPem.isEmpty()) {
     g_prefs.remove("ca_blob");
     g_prefs.remove("ca_pem");
@@ -778,7 +782,7 @@ static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr
                       String((unsigned)neededEntries) + " entries, available " +
                       String((unsigned)nvsStats.available_entries) + ")";
             if (g_cfg.customCaPem.length() > 0) {
-              *outErr += " — clear the current custom CA first from the local Web UI";
+              *outErr += " - clear the current custom CA first from the local Web UI";
             }
           }
           logEvent("CFG", "ERROR: NVS available_entries=%u < needed=%u for %u B CA blob",
@@ -792,7 +796,7 @@ static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr
           if (outErr) {
             *outErr = "Failed to write custom CA blob to NVS flash";
             if (g_cfg.customCaPem.length() > 0) {
-              *outErr += " — clear the current custom CA first from the local Web UI";
+              *outErr += " - clear the current custom CA first from the local Web UI";
             }
           }
           logEvent("CFG", "ERROR: Failed to persist custom CA blob (%u/%u B) to NVS",
@@ -809,32 +813,77 @@ static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr
     return false;
   }
 
-  g_prefs.begin("tcall_cfg", false);
-  g_prefs.putString("wifi_ssid", cfg.wifiSsid);
-  g_prefs.putString("wifi_pass", cfg.wifiPass);
-  g_prefs.putString("static_ip", cfg.staticIp);
-  g_prefs.putString("gateway",   cfg.gateway);
-  g_prefs.putString("subnet",    cfg.subnet);
-  g_prefs.putString("dns1",      cfg.dns1);
-  g_prefs.putString("dns2",      cfg.dns2);
-  g_prefs.putString("ws_url",    cfg.serverWsUrl);
-  g_prefs.putString("http_base", cfg.serverHttpBase);
-  g_prefs.putString("node_id",   cfg.nodeId);
-  g_prefs.putString("api_key",   cfg.apiKey);
-  g_prefs.putString("ota_pass",  cfg.otaPass);
-  g_prefs.putString("web_pass",  cfg.webPass);
-  g_prefs.putString("ap_pass",   cfg.apPass);
-  g_prefs.putString("sim_pin",   cfg.simPin);
-  g_prefs.putString("ntp_1",     cfg.ntpServer1);
-  g_prefs.putString("ntp_2",     cfg.ntpServer2);
-  g_prefs.putString("ntp_tz",    cfg.ntpTz);
-  g_prefs.putBool("tls_insec",   cfg.tlsInsecure);
-  g_prefs.putBool("ipv6_en",     cfg.enableIpv6);
-  g_prefs.putInt("board_rev",    cfg.boardRev);
-  if (g_cachedHostSuffix.length() == 4) {
-    g_prefs.putString("host_sfx", g_cachedHostSuffix);
+  // T5: Write all keys via ESP-IDF NVS APIs directly so every esp_err_t (including empty strings
+  // and nvs_commit) is verified before mutating live g_cfg. Types match Preferences::get*.
+  nvs_handle_t cfgHandle = 0;
+  esp_err_t nvsErr = nvs_open("tcall_cfg", NVS_READWRITE, &cfgHandle);
+  if (nvsErr != ESP_OK) {
+    if (outErr) {
+      *outErr = String("Failed to open NVS namespace 'tcall_cfg' (err=") + String((int)nvsErr) + ")";
+    }
+    logEvent("CFG", "ERROR: nvs_open(tcall_cfg) failed (err=%d)", (int)nvsErr);
+    return false;
   }
-  g_prefs.end();
+
+  const char* failedKey = nullptr;
+  auto setStr = [&](const char* k, const String& v) -> bool {
+    if (nvsErr != ESP_OK) return false;
+    nvsErr = nvs_set_str(cfgHandle, k, v.c_str());
+    if (nvsErr != ESP_OK) { failedKey = k; return false; }
+    return true;
+  };
+  auto setU8 = [&](const char* k, bool v) -> bool {
+    if (nvsErr != ESP_OK) return false;
+    nvsErr = nvs_set_u8(cfgHandle, k, v ? 1 : 0);
+    if (nvsErr != ESP_OK) { failedKey = k; return false; }
+    return true;
+  };
+  auto setI32 = [&](const char* k, int32_t v) -> bool {
+    if (nvsErr != ESP_OK) return false;
+    nvsErr = nvs_set_i32(cfgHandle, k, v);
+    if (nvsErr != ESP_OK) { failedKey = k; return false; }
+    return true;
+  };
+
+  setStr("wifi_ssid", cfg.wifiSsid);
+  setStr("wifi_pass", cfg.wifiPass);
+  setStr("static_ip", cfg.staticIp);
+  setStr("gateway",   cfg.gateway);
+  setStr("subnet",    cfg.subnet);
+  setStr("dns1",      cfg.dns1);
+  setStr("dns2",      cfg.dns2);
+  setStr("ws_url",    cfg.serverWsUrl);
+  setStr("http_base", cfg.serverHttpBase);
+  setStr("node_id",   cfg.nodeId);
+  setStr("api_key",   cfg.apiKey);
+  setStr("ota_pass",  cfg.otaPass);
+  setStr("web_pass",  cfg.webPass);
+  setStr("ap_pass",   cfg.apPass);
+  setStr("sim_pin",   cfg.simPin);
+  setStr("ntp_1",     cfg.ntpServer1);
+  setStr("ntp_2",     cfg.ntpServer2);
+  setStr("ntp_tz",    cfg.ntpTz);
+  setU8("tls_insec",  cfg.tlsInsecure);
+  setU8("ipv6_en",    cfg.enableIpv6);
+  setI32("board_rev", cfg.boardRev);
+  if (nvsErr == ESP_OK && g_cachedHostSuffix.length() == 4) {
+    setStr("host_sfx", g_cachedHostSuffix);
+  }
+  if (nvsErr == ESP_OK) {
+    nvsErr = nvs_commit(cfgHandle);
+    if (nvsErr != ESP_OK) failedKey = "commit";
+  }
+  nvs_close(cfgHandle);
+
+  if (nvsErr != ESP_OK) {
+    if (outErr) {
+      *outErr = String("Failed to save config to NVS flash (") +
+                (failedKey ? failedKey : "unknown") + ", err=" + String((int)nvsErr) + ")";
+    }
+    logEvent("CFG", "ERROR: NVS save failed at '%s' (err=%d)",
+             failedKey ? failedKey : "unknown", (int)nvsErr);
+    return false;
+  }
 
   g_cfg = cfg;
   rebuildActiveCaBundle();
@@ -3384,6 +3433,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   if (includeApPass) {
     doc["ap_pass"]          = g_cfg.apPass;
   }
+  doc["has_api_key"]        = (g_cfg.apiKey.length() > 0);
   doc["has_sim_pin"]        = (g_cfg.simPin.length() > 0);
   doc["undecodable_sms_count"] = g_undecodableSmsCount;
   uint32_t qCount           = countQuarantinedSms();
@@ -4146,11 +4196,13 @@ static void handleServerMessage(const String& payload) {
 
     String cmgl = sendAT("AT+CMGL=4", 5000);
 
-    // S4: Two-phase confirmed force-delete: delete ONLY slots whose live PDU FNV-1a hash matches
-    // what the server already archived. Reply stays compact (no PDUs) so it fits the dedup cache.
+    // S4 & T4: Two-phase confirmed force-delete: delete ONLY slots whose live PDU FNV-1a hash matches
+    // what the server already archived. Report mismatched confirmed slots explicitly and set ok=false,
+    // partial=true whenever any confirmed slot mismatched or failed AT+CMGD.
     if (forceDelete && hasConfirmList) {
-      JsonArray deletedIdx = ackOut["deleted_indexes"].to<JsonArray>();
-      JsonArray keptIdx    = ackOut["kept_indexes"].to<JsonArray>();
+      JsonArray deletedIdx    = ackOut["deleted_indexes"].to<JsonArray>();
+      JsonArray keptIdx       = ackOut["kept_indexes"].to<JsonArray>();
+      JsonArray mismatchedIdx = ackOut["mismatched_indexes"].to<JsonArray>();
       bool allDelOk = true;
       int undeliveredDeleted = 0;
       int pPos = 0;
@@ -4176,16 +4228,22 @@ static void handleServerMessage(const String& payload) {
           char hBuf[9];
           snprintf(hBuf, sizeof(hBuf), "%08lx", (unsigned long)h);
           String want = confirmedHashForIndex(idx);
-          if (want.length() > 0 && want == String(hBuf)) {
-            feedWatchdog();
-            String delResp = sendAT(String("AT+CMGD=") + String(idx), 5000);
-            if (delResp.indexOf("OK") >= 0) {
-              undeliveredDeleted++;
-              deletedIdx.add(idx);
-              if (idx < SMS_SLOT_TRACK_MAX) g_slotRejects[idx] = SlotReject{};
+          if (want.length() > 0) {
+            if (want == String(hBuf)) {
+              feedWatchdog();
+              String delResp = sendAT(String("AT+CMGD=") + String(idx), 5000);
+              if (delResp.indexOf("OK") >= 0) {
+                undeliveredDeleted++;
+                deletedIdx.add(idx);
+                if (idx < SMS_SLOT_TRACK_MAX) g_slotRejects[idx] = SlotReject{};
+              } else {
+                allDelOk = false;
+                keptIdx.add(idx);
+              }
             } else {
-              allDelOk = false;
+              // T4: Confirmed slot's live PDU hash changed -> keep safely and flag mismatch
               keptIdx.add(idx);
+              mismatchedIdx.add(idx);
             }
           } else {
             keptIdx.add(idx);
@@ -4193,14 +4251,27 @@ static void handleServerMessage(const String& payload) {
         }
       }
       refreshModemTelemetry();
-      ackOut["ok"]                  = allDelOk;
-      if (!allDelOk) ackOut["error"]= "One or more confirmed AT+CMGD calls failed";
+      const bool hasMismatch = (mismatchedIdx.size() > 0);
+      const bool fullOk      = (allDelOk && !hasMismatch);
+      ackOut["ok"]           = fullOk;
+      if (!fullOk) {
+        ackOut["partial"]    = true;
+        if (!allDelOk && hasMismatch) {
+          ackOut["error"]    = "Some confirmed slots failed AT+CMGD and others had mismatched PDU hashes";
+        } else if (hasMismatch) {
+          ackOut["error"]    = "One or more confirmed slots had mismatched PDU hashes and were kept";
+        } else {
+          ackOut["error"]    = "One or more confirmed AT+CMGD calls failed";
+        }
+      }
       ackOut["deleted"]             = deliveredDeleted + undeliveredDeleted;
       ackOut["undelivered_deleted"] = undeliveredDeleted;
       ackOut["sim_used"]            = g_state.simUsed;
       ackOut["sim_size"]            = g_state.simTotal;
       ackOut["report"]              = "Two-phase force flush completed. Delivered: " + String(deliveredDeleted) +
                                       " | Confirmed deleted: " + String(undeliveredDeleted) +
+                                      " | Mismatched: " + String((unsigned)mismatchedIdx.size()) +
+                                      " | Kept: " + String((unsigned)keptIdx.size()) +
                                       " | Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
       return;
     }
@@ -4254,6 +4325,7 @@ static void handleServerMessage(const String& payload) {
       ackOut["undelivered_deleted"]   = 0;
       ackOut["sim_used"]              = afterPollUsed;
       ackOut["sim_size"]              = g_state.simTotal;
+      if (hasOverflow) ackOut["truncated"] = true;
       ackOut["report"]                = "Delivered " + String(deliveredDeleted) + " SMS, but " + String(afterPollUsed) +
                                         " undelivered SMS remain on SIM (indexes + PDUs + pdu_hash attached). Re-run with force=true and confirm[].";
       return;
@@ -4874,8 +4946,11 @@ void pollSimSmsMessages() {
         slot.lastHttpCode = (int16_t)g_lastSmsHttpCode;
         cnt = slot.count;
         if (cnt == SMS_REJECT_QUARANTINE_THRESH) {
+          char qHashBuf[9];
+          snprintf(qHashBuf, sizeof(qHashBuf), "%08lx", (unsigned long)pduHash);
           reportModemEventToServer("sms_quarantined",
                                    String("idx=") + String(msgIndex) +
+                                   " pdu_hash=" + String(qHashBuf) +
                                    " event_id=" + eventId +
                                    " http=" + String(g_lastSmsHttpCode));
         }

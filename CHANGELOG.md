@@ -2,6 +2,14 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.3
+
+### Firmware, Security & Supply-Chain Fixes
+- **ECDSA-P256 Signed OTA Releases (`T1`)**: Official GitHub Releases now build with `-DUPDATE_SIGN`, embed the release ECDSA-P256 public key (`_ota_public_key.pem`), sign `_ota.bin`, verify the exact ASN.1 DER signature with OpenSSL (plus a negative 1-byte tamper test), bundle `boot_app0.bin` in `_firmware.zip`, and restore `umask 022` immediately after writing the ephemeral signing key. Local builds without `version.h` now report `"0.0.0-local"` so they cannot be confused with an attested release.
+- **Two-phase `flush_sim` mismatch reporting (`T4`)**: Confirmed force-flush (`force: true` with `confirm[]`) now reports `mismatched_indexes[]` for confirmed slots whose live `pdu_hash` changed before deletion, and returns `"ok": false, "partial": true` whenever any confirmed slot mismatched or failed `AT+CMGD`. Phase-1 snapshots add `"truncated": true` if more than 32 undelivered messages remain.
+- **Full per-key NVS write verification (`T5`)**: `saveRuntimeConfig()` now persists all `tcall_cfg` keys directly via ESP-IDF `nvs_open` / `nvs_set_*` / `nvs_commit`, checking `esp_err_t` on every key (including empty strings) before mutating live `g_cfg`, so first-run password setup (`HTTP 500`), `/api/config`, and `set_config` reliably detect NVS write/full failures.
+- **Web UI & diagnostics polish**: Exposed `has_api_key` in status and the on-device Web UI (`(saved)` / `(none)` badge, hides clear checkbox when unset, disables the input while `clear_api_key` is ticked), replaced non-ASCII dashes in custom CA error strings with plain ASCII ` - `, and added `pdu_hash` to `sms_quarantined` modem event details.
+
 ## v2.9.2
 
 ### Firmware & Security Fixes
@@ -13,21 +21,21 @@ All notable firmware, security, and server-facing JSON protocol changes for `ras
 - **UTF-8-safe phone masking (`S7`)**: `maskPhoneForLog()` masks only phone-like strings (`+`, digits, spaces, `-` with >4 digits) so non-Latin sender names stay valid UTF-8, and incoming call logs (`CALL`) are masked too.
 - **Config & RAM polish**: Added `clear_api_key`, checked `saveRuntimeConfig()` return value during first-run password setup (returns HTTP `500` on NVS failure), shrunk `SlotReject` from 56 B to 12 B (~2.8 KB static RAM saved), and fixed `tests/test_pdu.cpp` for `g++ -Wall -Wextra -Werror`.
 
-### Server-Facing Protocol Summary (2.9.0 → 2.9.2)
+### Server-Facing Protocol Summary (2.9.0 → 2.9.3)
 | Message / Field | Version | Notes |
 |---|---|---|
-| `flush_sim` reply `remaining[]` | 2.9.1+ | `remaining_pdus` removed; each `remaining[]` object has `index`, `pdu`, `pdu_hash` (FNV-1a 32-bit, 8 lowercase hex digits). |
-| `flush_sim` `force` request | 2.9.2+ | Pass `confirm: [{index, pdu_hash}, ...]` (from phase 1) to delete verified slots safely; returns `deleted_indexes[]` & `kept_indexes[]`. |
+| `flush_sim` reply `remaining[]` | 2.9.1+ | `remaining_pdus` removed; each `remaining[]` object has `index`, `pdu`, `pdu_hash` (FNV-1a 32-bit, 8 lowercase hex digits). `2.9.3+` adds `"truncated": true` when >32 undelivered messages remain. |
+| `flush_sim` `force` request | 2.9.2 / 2.9.3 | Pass `confirm: [{index, pdu_hash}, ...]` (from phase 1) to delete verified slots safely; returns `deleted_indexes[]`, `kept_indexes[]`, and (`2.9.3+`) `mismatched_indexes[]` with `"ok": false, "partial": true` if any confirmed slot mismatched or failed `AT+CMGD`. |
 | `cmd_result` `duplicate` / `result_unknown` | 2.9.1 / 2.9.2 | Retried `cmd_id` returns cached result with `"duplicate": true`, or `"duplicate": true, "result_unknown": true` (no `ok`) when evicted from the 8-entry cache. |
 | `cmd_queued` | 2.8.2 / 2.9.2 | Sent when a command is queued behind an active SMS batch (and resent with `"duplicate": true` on retry while still queued). |
 | `send_sms` `cmd_result` `parts`, `encoding` | 2.9.1+ | Planned part count (`1..10`) and `"gsm7"` or `"ucs2"`; compare `parts` against `tpmrs.length` to detect partial sends. |
 | Status `sms_config_error` | 2.9.1+ | Present (e.g. `"HTTP 401"`) when HTTPS fallback hits auth/routing error (`401/403/404/405/407/426`); omitted when healthy. |
-| Status `sms_quarantined_count` / `sms_quarantined_slots[]` | 2.9.0 / 2.9.1 / 2.9.2 | Slots rejected 3× by payload 4xx or WS `ok:false`; retried hourly and cleared on config save or WS reconnect. Each slot has `index`, `count`, `http_code`, `pdu_hash`. |
-| Modem event `sms_quarantined` | 2.9.1+ | Emitted once when a slot reaches 3 rejections (`detail: "idx=<n> event_id=<id> http=<code>"`). |
+| Status `sms_quarantined_count` / `sms_quarantined_slots[]` | 2.9.0 / 2.9.1 / 2.9.2 | Slots rejected 3× by payload 4xx or WS `ok:false`; retried hourly and cleared on config save or WS reconnect. `2.9.2+` replaced `event_id` with `pdu_hash` (`index`, `count`, `http_code`, `pdu_hash`). |
+| Modem event `sms_quarantined` | 2.9.1 / 2.9.3 | Emitted once when a slot reaches 3 rejections (`2.9.3+` detail: `"idx=<n> pdu_hash=<8hex> event_id=<id> http=<code>"`). |
 | Status `last_power_urc` | 2.9.1+ | Last SIM800 voltage/power URC (`POWER DOWN` URCs are never rate-limited). |
-| Status `stack_hwm_bytes`, `offline_reboots`, `nvs_used_entries`, `nvs_available_entries`, `has_ap_pass`, `has_custom_ca`, `custom_ca_len` | 2.9.0 / 2.9.2 | Runtime health and security posture fields (`ap_pass` is omitted from periodic heartbeats and only sent in `get_config` / authenticated LAN `/api/status`). |
+| Status `stack_hwm_bytes`, `offline_reboots`, `nvs_used_entries`, `nvs_available_entries`, `has_ap_pass`, `has_api_key`, `has_custom_ca`, `custom_ca_len` | 2.9.0 / 2.9.2 / 2.9.3 | Runtime health and security posture fields (`ap_pass` is omitted from periodic `hello` heartbeats and sent only in `get_config`, status-based `cmd_result` replies including `set_config`, and authenticated LAN `/api/status`; `has_api_key` added in `2.9.3`). |
 | `/api/logs` `boot_id` | 2.9.1+ | Random per-boot integer; pass `?since=<seq>&boot_id=<id>` so hidden browser tabs reset cleanly across reboots. |
-| `set_config` / `/api/config` | 2.9.1 / 2.9.2 | Supports `clear_wifi_pass`, `clear_api_key`, `clear_sim_pin`, `clear_ota_pass`, `clear_web_pass`, `clear_custom_ca`; `ota_pass` 8–64 chars; `custom_ca` ≤ 8,192 B; `wifi_ssid` untrimmed (control chars rejected); NVS write is validated before mutating live config. |
+| `set_config` / `/api/config` | 2.9.1 / 2.9.2 / 2.9.3 | Supports `clear_wifi_pass`, `clear_api_key`, `clear_sim_pin`, `clear_ota_pass`, `clear_web_pass`, `clear_custom_ca`; `ota_pass` 8–64 chars; `custom_ca` ≤ 8,192 B; `wifi_ssid` untrimmed (control chars rejected); `2.9.2` validated CA blob NVS writes and `2.9.3` validates every NVS key + `nvs_commit` before mutating live config. |
 | Web Flasher `manifest.json` | 2.9.1+ | Every entry in `parts[]` MUST provide a valid 64-char hex `sha256` (fail-closed). |
 
 ## v2.9.1
