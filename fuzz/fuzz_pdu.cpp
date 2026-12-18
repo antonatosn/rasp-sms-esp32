@@ -48,5 +48,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   pdu_core::SubmitPduBatch batch;
   (void)pdu_core::buildSubmitPdus("+3069000000", raw, data[0], batch, 10);
 
+  uint32_t seqOut = 0;
+  std::string otaErr;
+  (void)pdu_core::checkOtaHeaderAntiDowngrade(data, size, 20904, (data[0] & 1) != 0, (data[0] & 2) != 0, &seqOut, otaErr);
+
   return 0;
 }

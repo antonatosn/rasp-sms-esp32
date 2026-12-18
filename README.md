@@ -66,9 +66,13 @@ flowchart LR
   - `ArduinoOTA` (`<hostname>.local:3232`) — **disabled by default until an OTA password is set**.
 - Dual SNTP sync with HTTP `Date` header and SIM800 NITZ (`AT+CLTS=1` / `AT+CCLK?`) clock fallbacks.
 
-### Upgrading from 2.7.x / 2.8.x / 2.9.x to 2.9.3
-- **Update `rasp-sms-backend` first (`v1.2.1+`)** so `sms_undecodable`, `modem_event`, `sent_at`, `cmd_queued`, `sms_config_error`, `result_unknown`, two-phase `flush_sim` (`confirm[]`, `mismatched_indexes[]`, DB archiving), and stable `event_id` idempotency are supported.
-- **ECDSA-P256 Signed OTA (`v2.9.3+`)**: Official GitHub Releases from `v2.9.3` onward are compiled with `-DUPDATE_SIGN`, embed the release public key (`rasp-sms-esp32_<tag>_ota_public_key.pem`), and sign `_ota.bin` (`"signed_ota": true`). Unsigned `2.9.x` boards accept signed `v2.9.3` over OTA seamlessly; once running `v2.9.3+`, all subsequent HTTP pull, Web UI upload, and ArduinoOTA updates must be signed with the matching ECDSA-P256 key (USB flashing via `esptool` / Web Serial remains available for recovery). Always deploy the official SLSA-attested GitHub Release binaries to your OTA server rather than local builds.
+### Upgrading from 2.7.x / 2.8.x / 2.9.x to 2.9.4
+- **Update `rasp-sms-backend` first (`v1.2.2+`)** so `sms_undecodable`, `modem_event`, `sent_at`, `cmd_queued`, `sms_config_error`, `result_unknown`, two-phase `flush_sim` (`confirm[]`, `mismatched_indexes[]`, encrypted DB archiving + `/sim-archive` API), and stable `event_id` idempotency are supported.
+- **ECDSA-P256 Signed OTA, Anti-Downgrade & Automatic Rollback (`v2.9.3+` / `v2.9.4+`)**: Official GitHub Releases from `v2.9.3` onward are compiled with `-DUPDATE_SIGN`, embed the release public key (`rasp-sms-esp32_<tag>_ota_public_key.pem`), and sign `_ota.bin` (`"signed_ota": true`). Unsigned `2.9.x` boards accept signed `v2.9.4` over OTA seamlessly; once running `v2.9.4+`:
+  - All subsequent HTTP pull, Web UI upload, and ArduinoOTA updates must be signed with the matching ECDSA-P256 key (USB flashing via `esptool` / Web Serial remains available for recovery).
+  - HTTP pull and Web UI uploads also enforce anti-downgrade verification against the embedded `TCV1` descriptor at image offset `0x120` (remote `ota_update` never allows downgrades; authenticated LAN `/api/ota/pull` and `/api/ota/upload` offer an explicit `allow_downgrade` override).
+  - Bootloader rollback stays armed (`ota_pending_verify: true`) until the new firmware confirms server connectivity or local admin interaction, automatically reverting to the previous OTA partition if a bad update crash-loops or fails Wi-Fi/TLS.
+  - Always deploy the official SLSA-attested GitHub Release binaries to your OTA server rather than local builds.
 - **Default Node IDs (`tcall-xxxxxx`) & NVS pinning**:
   - Freshly flashed boards with no prior NVS state derive a unique MAC-based ID (`tcall-<6hex>`) and persist it to NVS on first boot. Once stored in NVS, editing `TCALL_NODE_ID` in `config.h` and reflashing will not change the ID — use `set_config`, the Web UI, or erase flash.
   - Devices upgrading from `2.8.x` keep their existing ID automatically.

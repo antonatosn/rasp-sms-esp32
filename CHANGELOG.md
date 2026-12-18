@@ -2,6 +2,14 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.4
+
+### Firmware, Rollback & Release Security Fixes
+- **Automatic OTA Bootloader Rollback (`U8`)**: Overrode `verifyRollbackLater() { return true; }` so freshly flashed OTA images boot in `ESP_OTA_IMG_PENDING_VERIFY`. The firmware cancels rollback (`esp_ota_mark_app_valid_cancel_rollback()`) only after proving healthy (WebSocket connected, HTTP 2xx server reply, authenticated local Web UI config/first-run setup, manual admin reboot, or 60 s stable Rescue AP on unconfigured boards) — never before watchdog resets, so a broken update automatically reverts to the previous OTA partition. Exposes `ota_pending_verify` in status.
+- **Signed OTA Anti-Downgrade Protection (`U6`)**: Embedded a 32-byte `OtaVersionDesc` (`magic = "TCV1"`, monotonic `fw_seq`, version string) in `.rodata_custom_desc` at fixed image offset `0x120` (verified in CI and Release builds). Both `performHttpUrlOta()` and `/api/ota/upload` inspect the streamed header before committing and reject downgrades (`incoming.fw_seq < running.fw_seq`) or pre-2.9.4 images missing `TCV1` on signed builds. Server `ota_update` never permits downgrades; authenticated LAN `/api/ota/pull` (`allow_downgrade: true`) and `/api/ota/upload` (`X-OTA-Allow-Downgrade: 1`) retain a local recovery escape hatch. Exposes `fw_seq` in status.
+- **Rollback-Safe NVS Config Saves (`U5`)**: `saveRuntimeConfig()` now pre-checks `nvsStats.available_entries` for the combined custom CA and changed `tcall_cfg` keys before modifying flash, and performs a best-effort restore of previous `g_cfg` and `customCaPem` if any mid-write error occurs so NVS does not remain half-old / half-new across reboots.
+- **Isolated Signing Pipeline & Protected Tags (`U4`)**: Split `.github/workflows/release.yml` into an unprivileged `build` job (using only the non-secret `OTA_SIGNING_PUBLIC_KEY_PEM` variable; zero private key access during compilation) and a `sign-and-release` job scoped to the `release` GitHub Environment (restricted to `v*.*.*` tags, paired with an active `v*` tag protection ruleset). The signing step verifies the derived public key matches the compiled binary's key bit-for-bit, signs with ECDSA-P256, verifies DER length + 1-byte tamper rejection, and deletes the temporary key file before SBOM/Cosign/SLSA steps run.
+
 ## v2.9.3
 
 ### Firmware, Security & Supply-Chain Fixes
@@ -21,9 +29,10 @@ All notable firmware, security, and server-facing JSON protocol changes for `ras
 - **UTF-8-safe phone masking (`S7`)**: `maskPhoneForLog()` masks only phone-like strings (`+`, digits, spaces, `-` with >4 digits) so non-Latin sender names stay valid UTF-8, and incoming call logs (`CALL`) are masked too.
 - **Config & RAM polish**: Added `clear_api_key`, checked `saveRuntimeConfig()` return value during first-run password setup (returns HTTP `500` on NVS failure), shrunk `SlotReject` from 56 B to 12 B (~2.8 KB static RAM saved), and fixed `tests/test_pdu.cpp` for `g++ -Wall -Wextra -Werror`.
 
-### Server-Facing Protocol Summary (2.9.0 → 2.9.3)
+### Server-Facing Protocol Summary (2.9.0 → 2.9.4)
 | Message / Field | Version | Notes |
 |---|---|---|
+| Status `fw_seq`, `ota_pending_verify` | 2.9.4+ | Monotonic anti-downgrade sequence number (`major*10000 + minor*100 + patch`, also embedded at image offset `0x120`) and whether automatic bootloader rollback is still armed (`ESP_OTA_IMG_PENDING_VERIFY`). |
 | `flush_sim` reply `remaining[]` | 2.9.1+ | `remaining_pdus` removed; each `remaining[]` object has `index`, `pdu`, `pdu_hash` (FNV-1a 32-bit, 8 lowercase hex digits). `2.9.3+` adds `"truncated": true` when >32 undelivered messages remain. |
 | `flush_sim` `force` request | 2.9.2 / 2.9.3 | Pass `confirm: [{index, pdu_hash}, ...]` (from phase 1) to delete verified slots safely; returns `deleted_indexes[]`, `kept_indexes[]`, and (`2.9.3+`) `mismatched_indexes[]` with `"ok": false, "partial": true` if any confirmed slot mismatched or failed `AT+CMGD`. |
 | `cmd_result` `duplicate` / `result_unknown` | 2.9.1 / 2.9.2 | Retried `cmd_id` returns cached result with `"duplicate": true`, or `"duplicate": true, "result_unknown": true` (no `ok`) when evicted from the 8-entry cache. |
