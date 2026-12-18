@@ -43,6 +43,7 @@
 #include <esp_sntp.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
 #include <bootloader_random.h>
 #include <nvs.h>
 #include <memory>
@@ -83,6 +84,19 @@
 #else
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
+#ifndef FIRMWARE_VERSION_SEQ
+  #define FIRMWARE_VERSION_SEQ 20904UL
+#endif
+
+// U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
+// immediately after esp_app_desc_t. Authenticated by ECDSA-P256 verification on signed OTA builds.
+extern const pdu_core::OtaVersionDesc g_otaVersionDesc
+    __attribute__((section(".rodata_custom_desc"), used, aligned(4))) = {
+  pdu_core::kOtaCustomDescMagic,
+  (uint32_t)FIRMWARE_VERSION_SEQ,
+  (uint32_t)FIRMWARE_VERSION_SEQ,
+  FIRMWARE_VERSION
+};
 
 // ============================================================================
 // Built-in Public Root CA Bundle (Let's Encrypt ISRG X1, X2 & Root YE, GTS R1, DigiCert G2)
@@ -281,6 +295,12 @@ static bool             g_arduinoOtaActive = false;
 static bool             g_otaInProgress = false;
 static bool             g_otaUploadAuthed = false;
 static String           g_otaUploadError = "";
+static bool             g_otaPendingVerify = false;
+static void             confirmRunningOtaValid(const char* reason);
+static uint8_t          g_otaUploadHdrBuf[pdu_core::kOtaHeaderCheckBytes];
+static size_t           g_otaUploadHdrLen = 0;
+static bool             g_otaUploadHdrChecked = false;
+static bool             g_otaUploadAllowDowngrade = false;
 
 // ============================================================================
 // Circular Debug & Connection Event Log Ring Buffer (P6: fixed arrays, zero heap allocs)
@@ -754,74 +774,41 @@ static void loadRuntimeConfig() {
   rebuildActiveCaBundle();
 }
 
-static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr) {
-  // R8: Persist custom CA blob FIRST and check NVS free entries so a failed CA write
-  // never destroys an existing legacy ca_pem key or partially commits new config into NVS.
-  bool caOk = true;
-  if (!g_prefs.begin("tcall_ca", false)) {
-    if (outErr) *outErr = "Failed to open NVS namespace 'tcall_ca'";
-    logEvent("CFG", "ERROR: Failed to open NVS namespace 'tcall_ca'");
-    return false;
-  }
-  if (cfg.customCaPem.isEmpty()) {
-    g_prefs.remove("ca_blob");
-    g_prefs.remove("ca_pem");
-  } else {
-    size_t wantLen = cfg.customCaPem.length();
-    bool caChanged = (cfg.customCaPem != g_cfg.customCaPem) || (g_prefs.getBytesLength("ca_blob") != wantLen);
-    if (caChanged) {
-      nvs_stats_t nvsStats;
-      if (nvs_get_stats(NULL, &nvsStats) == ESP_OK) {
-        // S5: Use available_entries (excludes the 126-entry GC reserve page that free_entries counts).
-        // Each NVS entry stores 32 bytes; reserve small headroom for blob index/metadata entries.
-        size_t neededEntries = (wantLen + 31U) / 32U + 4U;
-        if (nvsStats.available_entries < neededEntries) {
-          caOk = false;
-          if (outErr) {
-            *outErr = String("Insufficient NVS flash space for custom CA (need ") +
-                      String((unsigned)neededEntries) + " entries, available " +
-                      String((unsigned)nvsStats.available_entries) + ")";
-            if (g_cfg.customCaPem.length() > 0) {
-              *outErr += " - clear the current custom CA first from the local Web UI";
-            }
-          }
-          logEvent("CFG", "ERROR: NVS available_entries=%u < needed=%u for %u B CA blob",
-                   (unsigned)nvsStats.available_entries, (unsigned)neededEntries, (unsigned)wantLen);
-        }
-      }
-      if (caOk) {
-        size_t wrote = g_prefs.putBytes("ca_blob", cfg.customCaPem.c_str(), wantLen);
-        if (wrote != wantLen) {
-          caOk = false;
-          if (outErr) {
-            *outErr = "Failed to write custom CA blob to NVS flash";
-            if (g_cfg.customCaPem.length() > 0) {
-              *outErr += " - clear the current custom CA first from the local Web UI";
-            }
-          }
-          logEvent("CFG", "ERROR: Failed to persist custom CA blob (%u/%u B) to NVS",
-                   (unsigned)wrote, (unsigned)wantLen);
-        } else {
-          // Drop legacy key ONLY after ca_blob is safely persisted
-          g_prefs.remove("ca_pem");
-        }
-      }
-    }
-  }
-  g_prefs.end();
-  if (!caOk) {
-    return false;
-  }
+static size_t estimateCfgWriteEntries(const RuntimeConfig& cfg, const RuntimeConfig& prev) {
+  size_t need = 0;
+  auto addStr = [&](const String& nextVal, const String& prevVal) {
+    if (nextVal != prevVal) need += pdu_core::estimateNvsStringEntries(nextVal.length());
+  };
+  addStr(cfg.wifiSsid,       prev.wifiSsid);
+  addStr(cfg.wifiPass,       prev.wifiPass);
+  addStr(cfg.staticIp,       prev.staticIp);
+  addStr(cfg.gateway,        prev.gateway);
+  addStr(cfg.subnet,         prev.subnet);
+  addStr(cfg.dns1,           prev.dns1);
+  addStr(cfg.dns2,           prev.dns2);
+  addStr(cfg.serverWsUrl,    prev.serverWsUrl);
+  addStr(cfg.serverHttpBase, prev.serverHttpBase);
+  addStr(cfg.nodeId,         prev.nodeId);
+  addStr(cfg.apiKey,         prev.apiKey);
+  addStr(cfg.otaPass,        prev.otaPass);
+  addStr(cfg.webPass,        prev.webPass);
+  addStr(cfg.apPass,         prev.apPass);
+  addStr(cfg.simPin,         prev.simPin);
+  addStr(cfg.ntpServer1,     prev.ntpServer1);
+  addStr(cfg.ntpServer2,     prev.ntpServer2);
+  addStr(cfg.ntpTz,          prev.ntpTz);
+  if (cfg.tlsInsecure != prev.tlsInsecure) need += 1U;
+  if (cfg.enableIpv6  != prev.enableIpv6)  need += 1U;
+  if (cfg.boardRev    != prev.boardRev)    need += 1U;
+  return need + 4U; // Headroom for metadata / first-time keys
+}
 
-  // T5: Write all keys via ESP-IDF NVS APIs directly so every esp_err_t (including empty strings
-  // and nvs_commit) is verified before mutating live g_cfg. Types match Preferences::get*.
+static bool writeTcallCfgToNvs(const RuntimeConfig& cfg, const char** outFailedKey, esp_err_t* outNvsErr) {
   nvs_handle_t cfgHandle = 0;
   esp_err_t nvsErr = nvs_open("tcall_cfg", NVS_READWRITE, &cfgHandle);
   if (nvsErr != ESP_OK) {
-    if (outErr) {
-      *outErr = String("Failed to open NVS namespace 'tcall_cfg' (err=") + String((int)nvsErr) + ")";
-    }
-    logEvent("CFG", "ERROR: nvs_open(tcall_cfg) failed (err=%d)", (int)nvsErr);
+    if (outFailedKey) *outFailedKey = "open";
+    if (outNvsErr) *outNvsErr = nvsErr;
     return false;
   }
 
@@ -875,12 +862,118 @@ static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr
   }
   nvs_close(cfgHandle);
 
-  if (nvsErr != ESP_OK) {
+  if (outFailedKey) *outFailedKey = failedKey;
+  if (outNvsErr) *outNvsErr = nvsErr;
+  return (nvsErr == ESP_OK);
+}
+
+static bool saveRuntimeConfig(const RuntimeConfig& cfg, String* outErr = nullptr) {
+  // U5: Pre-check combined NVS available_entries for both custom CA (if growing/changing) and
+  // changed tcall_cfg keys BEFORE modifying flash, and best-effort rollback on any mid-write failure.
+  const size_t cfgNeededEntries = estimateCfgWriteEntries(cfg, g_cfg);
+  bool caModified = false;
+
+  bool caOk = true;
+  if (!g_prefs.begin("tcall_ca", false)) {
+    if (outErr) *outErr = "Failed to open NVS namespace 'tcall_ca'";
+    logEvent("CFG", "ERROR: Failed to open NVS namespace 'tcall_ca'");
+    return false;
+  }
+  if (cfg.customCaPem.isEmpty()) {
+    if (!g_cfg.customCaPem.isEmpty() || g_prefs.getBytesLength("ca_blob") > 0) {
+      g_prefs.remove("ca_blob");
+      g_prefs.remove("ca_pem");
+      caModified = true;
+    }
+  } else {
+    size_t wantLen = cfg.customCaPem.length();
+    bool caChanged = (cfg.customCaPem != g_cfg.customCaPem) || (g_prefs.getBytesLength("ca_blob") != wantLen);
+    if (caChanged) {
+      nvs_stats_t nvsStats;
+      if (nvs_get_stats(NULL, &nvsStats) == ESP_OK) {
+        // S5 & U5: Use available_entries (excludes the 126-entry GC reserve page) and include cfg headroom.
+        size_t neededEntries = (wantLen + 31U) / 32U + 4U + cfgNeededEntries;
+        if (nvsStats.available_entries < neededEntries) {
+          caOk = false;
+          if (outErr) {
+            *outErr = String("Insufficient NVS flash space for custom CA (need ") +
+                      String((unsigned)neededEntries) + " entries, available " +
+                      String((unsigned)nvsStats.available_entries) + ")";
+            if (g_cfg.customCaPem.length() > 0) {
+              *outErr += " - clear the current custom CA first from the local Web UI";
+            }
+          }
+          logEvent("CFG", "ERROR: NVS available_entries=%u < needed=%u for %u B CA blob",
+                   (unsigned)nvsStats.available_entries, (unsigned)neededEntries, (unsigned)wantLen);
+        }
+      }
+      if (caOk) {
+        size_t wrote = g_prefs.putBytes("ca_blob", cfg.customCaPem.c_str(), wantLen);
+        if (wrote != wantLen) {
+          caOk = false;
+          if (outErr) {
+            *outErr = "Failed to write custom CA blob to NVS flash";
+            if (g_cfg.customCaPem.length() > 0) {
+              *outErr += " - clear the current custom CA first from the local Web UI";
+            }
+          }
+          logEvent("CFG", "ERROR: Failed to persist custom CA blob (%u/%u B) to NVS",
+                   (unsigned)wrote, (unsigned)wantLen);
+        } else {
+          // Drop legacy key ONLY after ca_blob is safely persisted
+          g_prefs.remove("ca_pem");
+          caModified = true;
+        }
+      }
+    }
+  }
+  g_prefs.end();
+  if (!caOk) {
+    return false;
+  }
+
+  // U5: Pre-check NVS space for tcall_cfg keys before writing
+  nvs_stats_t cfgStats;
+  if (nvs_get_stats(NULL, &cfgStats) == ESP_OK && cfgStats.available_entries < cfgNeededEntries) {
+    if (caModified) {
+      if (g_prefs.begin("tcall_ca", false)) {
+        if (g_cfg.customCaPem.isEmpty()) {
+          g_prefs.remove("ca_blob");
+        } else {
+          g_prefs.putBytes("ca_blob", g_cfg.customCaPem.c_str(), g_cfg.customCaPem.length());
+        }
+        g_prefs.end();
+      }
+    }
+    if (outErr) {
+      *outErr = String("Insufficient NVS flash space for config (need ") +
+                String((unsigned)cfgNeededEntries) + " entries, available " +
+                String((unsigned)cfgStats.available_entries) + ")";
+    }
+    logEvent("CFG", "ERROR: NVS available_entries=%u < needed=%u for tcall_cfg",
+             (unsigned)cfgStats.available_entries, (unsigned)cfgNeededEntries);
+    return false;
+  }
+
+  // T5 & U5: Write all keys via ESP-IDF NVS APIs directly; on any failure, best-effort restore g_cfg
+  // and previous customCaPem so NVS does not remain half-old / half-new across reboots.
+  const char* failedKey = nullptr;
+  esp_err_t nvsErr = ESP_OK;
+  if (!writeTcallCfgToNvs(cfg, &failedKey, &nvsErr)) {
+    (void)writeTcallCfgToNvs(g_cfg, nullptr, nullptr);
+    if (caModified && g_prefs.begin("tcall_ca", false)) {
+      if (g_cfg.customCaPem.isEmpty()) {
+        g_prefs.remove("ca_blob");
+      } else {
+        g_prefs.putBytes("ca_blob", g_cfg.customCaPem.c_str(), g_cfg.customCaPem.length());
+      }
+      g_prefs.end();
+    }
     if (outErr) {
       *outErr = String("Failed to save config to NVS flash (") +
                 (failedKey ? failedKey : "unknown") + ", err=" + String((int)nvsErr) + ")";
     }
-    logEvent("CFG", "ERROR: NVS save failed at '%s' (err=%d)",
+    logEvent("CFG", "ERROR: NVS save failed at '%s' (err=%d) - rolled back to prior config",
              failedKey ? failedKey : "unknown", (int)nvsErr);
     return false;
   }
@@ -3057,6 +3150,7 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
     g_lastServerContactMs = millis();
     if (code >= 200 && code < 300) {
       s_rtcOfflineReboots = 0;
+      confirmRunningOtaValid("http_ok");
     }
   } else if (code < 0) {
     logEvent("HTTP", "POST %s failed: %s (%d)", fullUrl.c_str(), http.errorToString(code).c_str(), code);
@@ -3068,6 +3162,43 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
 // ============================================================================
 // OTA Firmware Update Engine (HTTP/HTTPS URL Pull + ArduinoOTA)
 // ============================================================================
+// U6: Read via const volatile pointer so GCC emits a real relocation and --gc-sections preserves .rodata_custom_desc.
+static uint32_t getRunningFirmwareSeq() {
+  const volatile pdu_core::OtaVersionDesc* desc = &g_otaVersionDesc;
+  return desc->fw_seq;
+}
+
+// U8: Defer OTA image validation past initArduino() so boot/Wi-Fi/TLS failures trigger automatic
+// bootloader rollback to the previous working OTA partition.
+bool verifyRollbackLater() {
+  return true;
+}
+
+// U8: OTA Rollback State Tracking & Validation
+static void initOtaRollbackState() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
+  if (running && esp_ota_get_state_partition(running, &otaState) == ESP_OK) {
+    g_otaPendingVerify = (otaState == ESP_OTA_IMG_PENDING_VERIFY);
+    if (g_otaPendingVerify) {
+      Serial.println("[OTA] Running image is PENDING_VERIFY (automatic bootloader rollback armed)");
+      logEvent("OTA", "Running firmware is PENDING_VERIFY (automatic rollback armed until confirmed healthy)");
+    }
+  }
+}
+
+static void confirmRunningOtaValid(const char* reason) {
+  if (!g_otaPendingVerify) return;
+  esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+  if (err == ESP_OK) {
+    g_otaPendingVerify = false;
+    Serial.printf("[OTA] Confirmed running firmware valid (%s) - rollback cancelled\n", reason);
+    logEvent("OTA", "Confirmed running firmware valid (%s) - rollback cancelled", reason);
+  } else {
+    logEvent("OTA", "WARNING: esp_ota_mark_app_valid_cancel_rollback failed (err=%d)", (int)err);
+  }
+}
+
 #if SIGNED_OTA_ENABLED
 static UpdaterECDSAVerifier& otaSignatureVerifier() {
   static UpdaterECDSAVerifier verifier(PUBLIC_KEY, PUBLIC_KEY_LEN, HASH_SHA256);
@@ -3075,7 +3206,7 @@ static UpdaterECDSAVerifier& otaSignatureVerifier() {
 }
 #endif
 
-bool performHttpUrlOta(const String& binUrl, String& outError, const String& expectedSha256) {
+bool performHttpUrlOta(const String& binUrl, String& outError, const String& expectedSha256, bool allowDowngrade = false) {
   if (WiFi.status() != WL_CONNECTED) {
     outError = "Wi-Fi not connected";
     return false;
@@ -3174,6 +3305,9 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
 
   WiFiClient* stream = http.getStreamPtr();
   uint8_t buf[1024];
+  uint8_t otaHdrBuf[pdu_core::kOtaHeaderCheckBytes];
+  size_t otaHdrLen = 0;
+  bool otaHdrChecked = false;
   int remaining = contentLen;
   size_t totalWritten = 0;
   unsigned long lastRx = millis();
@@ -3203,6 +3337,23 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
       ok = false;
       break;
     }
+    if (otaHdrLen < pdu_core::kOtaHeaderCheckBytes) {
+      size_t take = min((size_t)rd, pdu_core::kOtaHeaderCheckBytes - otaHdrLen);
+      memcpy(otaHdrBuf + otaHdrLen, buf, take);
+      otaHdrLen += take;
+      if (otaHdrLen == pdu_core::kOtaHeaderCheckBytes && !otaHdrChecked) {
+        otaHdrChecked = true;
+        std::string descErr;
+        uint32_t incSeq = 0;
+        if (!pdu_core::checkOtaHeaderAntiDowngrade(
+                otaHdrBuf, otaHdrLen, getRunningFirmwareSeq(),
+                SIGNED_OTA_ENABLED != 0, allowDowngrade, &incSeq, descErr)) {
+          outError = descErr.c_str();
+          ok = false;
+          break;
+        }
+      }
+    }
     mbedtls_sha256_update(&shaCtx, buf, (size_t)rd);
     if (Update.write(buf, (size_t)rd) != (size_t)rd) {
       outError = String("Update.write failed: ") + Update.errorString();
@@ -3211,6 +3362,11 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
     }
     totalWritten += (size_t)rd;
     remaining -= rd;
+  }
+
+  if (ok && !otaHdrChecked) {
+    outError = "OTA rejected: firmware image too short for anti-downgrade header";
+    ok = false;
   }
 
   uint8_t digest[32];
@@ -3424,6 +3580,8 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["has_ota_pass"]       = (g_cfg.otaPass.length() > 0);
   doc["arduino_ota_enabled"]= g_arduinoOtaActive;
   doc["signed_ota_enforced"]= (SIGNED_OTA_ENABLED != 0);
+  doc["fw_seq"]             = getRunningFirmwareSeq();
+  doc["ota_pending_verify"] = g_otaPendingVerify;
   doc["ap_ssid"]            = String("T-Call-Relay-") + g_cfg.nodeId;
   doc["has_ap_pass"]        = (g_cfg.apPass.length() >= 8);
   // N10: Never include cleartext Rescue AP WPA2 key in periodic heartbeats ("hello");
@@ -4405,6 +4563,7 @@ static void handleServerMessage(const String& payload) {
   }
 
   if (type == "reboot_esp32") {
+    confirmRunningOtaValid("manual_server_reboot");
     JsonDocument ack;
     ack["type"]   = "cmd_result";
     ack["cmd_id"] = cmdId;
@@ -4437,7 +4596,8 @@ static void handleServerMessage(const String& payload) {
     String url = doc["url"] | "";
     String sha = doc["sha256"] | "";
     String err;
-    bool ok = performHttpUrlOta(url, err, sha);
+    // U6: Remote server OTA never allows downgrades (only local LAN admin can override).
+    bool ok = performHttpUrlOta(url, err, sha, false);
     JsonDocument ack;
     ack["type"]   = "cmd_result";
     ack["cmd_id"] = cmdId;
@@ -5690,8 +5850,8 @@ static bool requireSensitiveWebAuth(bool checkCsrf, bool requireJsonContentType)
 }
 
 static void setupWebServer() {
-  static const char* kCollectedHeaders[] = {"Origin", "Content-Type", "X-OTA-Size", "If-None-Match"};
-  g_webServer.collectHeaders(kCollectedHeaders, 4);
+  static const char* kCollectedHeaders[] = {"Origin", "Content-Type", "X-OTA-Size", "X-OTA-Allow-Downgrade", "If-None-Match"};
+  g_webServer.collectHeaders(kCollectedHeaders, 5);
 
   // P1 & R5: Serve gzip-9 Web UI with content-hash ETag + Cache-Control: no-cache (304 Not Modified)
   g_webServer.on("/", HTTP_GET, []() {
@@ -5719,6 +5879,8 @@ static void setupWebServer() {
       int effectiveRev = (g_state.detectedRev == 13 || g_state.detectedRev == 14) ? g_state.detectedRev : g_cfg.boardRev;
       doc["fw_version"]         = FIRMWARE_VERSION;
       doc["firmware_version"]   = FIRMWARE_VERSION;
+      doc["fw_seq"]             = getRunningFirmwareSeq();
+      doc["ota_pending_verify"] = g_otaPendingVerify;
       doc["node_id"]            = g_cfg.nodeId;
       doc["board_rev"]          = effectiveRev;
       doc["board_revision"]     = (effectiveRev == 14) ? "v1.4" : "v1.3";
@@ -5866,6 +6028,7 @@ static void setupWebServer() {
         return;
       }
       g_lastWebUiRequestMs = millis();
+      confirmRunningOtaValid("first_run_setup");
       logEvent("SEC", "Initial Web UI admin password configured via LAN UI");
       g_webServer.send(200, "application/json",
                        "{\"ok\":true,\"password_initialized\":true,\"message\":\"Admin password saved! Sign in as 'admin' to configure the device.\"}");
@@ -5901,6 +6064,7 @@ static void setupWebServer() {
     }
     // R1: Clear SMS rejection quarantine on config change (e.g. corrected API key or server URL)
     clearSmsRejectState();
+    confirmRunningOtaValid("web_config_saved");
     if (flags.apPassRotated) {
       logEvent("SEC", "Rescue SoftAP passphrase rotated via Web UI");
     }
@@ -5975,6 +6139,10 @@ static void setupWebServer() {
         const bool sameOrg = isSameOriginRequest(false);
         g_otaUploadAuthed = authed && sameOrg;
         g_otaUploadExpectedSize = UPDATE_SIZE_UNKNOWN;
+        g_otaUploadHdrLen = 0;
+        g_otaUploadHdrChecked = false;
+        g_otaUploadAllowDowngrade = (g_webServer.header("X-OTA-Allow-Downgrade") == "1") ||
+                                    (g_webServer.hasArg("allow_downgrade") && g_webServer.arg("allow_downgrade") == "1");
         if (!g_otaUploadAuthed) {
           g_otaInProgress = false;
           g_otaUploadError = !hasPass
@@ -6023,6 +6191,24 @@ static void setupWebServer() {
         }
       } else if (upload.status == UPLOAD_FILE_WRITE) {
         if (g_otaUploadAuthed && g_otaUploadError.isEmpty()) {
+          if (g_otaUploadHdrLen < pdu_core::kOtaHeaderCheckBytes) {
+            size_t take = min(upload.currentSize, pdu_core::kOtaHeaderCheckBytes - g_otaUploadHdrLen);
+            memcpy(g_otaUploadHdrBuf + g_otaUploadHdrLen, upload.buf, take);
+            g_otaUploadHdrLen += take;
+            if (g_otaUploadHdrLen == pdu_core::kOtaHeaderCheckBytes && !g_otaUploadHdrChecked) {
+              g_otaUploadHdrChecked = true;
+              std::string descErr;
+              uint32_t incSeq = 0;
+              if (!pdu_core::checkOtaHeaderAntiDowngrade(
+                      g_otaUploadHdrBuf, g_otaUploadHdrLen, getRunningFirmwareSeq(),
+                      SIGNED_OTA_ENABLED != 0, g_otaUploadAllowDowngrade, &incSeq, descErr)) {
+                g_otaUploadError = descErr.c_str();
+                Update.abort();
+                Serial.printf("[WebOTA] Rejected: %s\n", g_otaUploadError.c_str());
+                return;
+              }
+            }
+          }
           if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             g_otaUploadError = Update.errorString();
           }
@@ -6030,6 +6216,11 @@ static void setupWebServer() {
       } else if (upload.status == UPLOAD_FILE_END) {
         g_otaInProgress = false;
         if (g_otaUploadAuthed && g_otaUploadError.isEmpty()) {
+          if (!g_otaUploadHdrChecked) {
+            g_otaUploadError = "OTA rejected: uploaded firmware image too short for version header";
+            Update.abort();
+            return;
+          }
           bool allowRemaining = (g_otaUploadExpectedSize == UPDATE_SIZE_UNKNOWN);
           if (!Update.end(allowRemaining)) {
 #if SIGNED_OTA_ENABLED
@@ -6063,8 +6254,9 @@ static void setupWebServer() {
     deserializeJson(req, g_webServer.arg("plain"));
     String url = req["url"] | "";
     String sha = req["sha256"] | "";
+    bool allowDowngrade = (req["allow_downgrade"].is<bool>() && req["allow_downgrade"].as<bool>());
     String err;
-    bool ok = performHttpUrlOta(url, err, sha);
+    bool ok = performHttpUrlOta(url, err, sha, allowDowngrade);
     JsonDocument res;
     res["ok"] = ok;
     res["message"] = ok ? "OTA Updated! Rebooting..." : err;
@@ -6169,6 +6361,7 @@ static void setupWebServer() {
       hardResetSim800("Manual Web UI Hard Reset");
       res["report"] = "SIM800 Hard Reset completed.\n\n" + buildFullSimDiagnosticReport();
     } else if (action == "reboot_esp") {
+      confirmRunningOtaValid("manual_web_reboot");
       g_webServer.send(200, "application/json", "{\"ok\":true,\"report\":\"Rebooting ESP32 now...\"}");
       delay(300);
       ESP.restart();
@@ -6313,13 +6506,15 @@ void setup() {
   initHardwareWatchdog();
   initRtcOfflineBackoff();
   loadRuntimeConfig();
-  Serial.printf("[SEC] Rescue SoftAP SSID='T-Call-Relay-%s' WPA2 Pass='%s' | TLS=%s | WebAuth=%s | SignedOTA=%s\n",
+  initOtaRollbackState();
+  Serial.printf("[SEC] Rescue SoftAP SSID='T-Call-Relay-%s' WPA2 Pass='%s' | TLS=%s | WebAuth=%s | SignedOTA=%s | FwSeq=%lu\n",
                 g_cfg.nodeId.c_str(), g_cfg.apPass.c_str(),
                 g_cfg.tlsInsecure ? "INSECURE" : "STRICT",
                 g_cfg.webPass.length() > 0 ? "ENABLED" : "FIRST_RUN_LOCK",
-                SIGNED_OTA_ENABLED ? "ENFORCED" : "OPTIONAL");
-  logEvent("BOOT", "Node '%s' booted (FW %s, reason: %s, offline_reboots=%lu, CA bundle: %u B)",
-           g_cfg.nodeId.c_str(), FIRMWARE_VERSION, g_bootResetReason.c_str(),
+                SIGNED_OTA_ENABLED ? "ENFORCED" : "OPTIONAL",
+                (unsigned long)getRunningFirmwareSeq());
+  logEvent("BOOT", "Node '%s' booted (FW %s seq=%lu, reason: %s, offline_reboots=%lu, CA bundle: %u B)",
+           g_cfg.nodeId.c_str(), FIRMWARE_VERSION, (unsigned long)getRunningFirmwareSeq(), g_bootResetReason.c_str(),
            (unsigned long)s_rtcOfflineReboots, (unsigned)getActiveCaBundleLen());
   initPMU();
   // Allow slow-ramping 5V USB adapters to stabilize before SIM800 power-on surge
@@ -6587,6 +6782,11 @@ void loop() {
     }
   }
 
+  // U8: Unconfigured fresh/bench boards (no Wi-Fi SSID) confirm OTA valid after 60s of stable Rescue AP uptime
+  if (g_otaPendingVerify && g_cfg.wifiSsid.isEmpty() && now >= 60000UL) {
+    confirmRunningOtaValid("unconfigured_ap_stable_60s");
+  }
+
   // 4. Maintain WebSocket (ws:// or wss://) connection with exponential backoff + jitter
   if (WiFi.status() == WL_CONNECTED) {
     if (!g_wsConnected && (now - g_lastWsAttemptMs > g_wsBackoffMs)) {
@@ -6596,6 +6796,7 @@ void loop() {
         s_rtcOfflineReboots = 0;
         clearSmsRejectState(); // R1: Re-enable any quarantined SMS slots after fresh WS reconnect
         sendHeartbeatTelemetry();
+        confirmRunningOtaValid("ws_connected");
       } else {
         uint32_t nextBackoff = (g_wsBackoffMs >= 30000UL) ? WS_BACKOFF_MAX_MS : (g_wsBackoffMs * 2UL);
         if (nextBackoff > WS_BACKOFF_MAX_MS) nextBackoff = WS_BACKOFF_MAX_MS;

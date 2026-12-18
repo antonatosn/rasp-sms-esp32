@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -831,6 +832,60 @@ inline bool buildSubmitPdus(const std::string& recipient, const std::string& tex
     }
     out.tpduByteLens.push_back(static_cast<int>(tpdu.size() / 2));
     out.fullPdus.push_back("00" + tpdu);
+  }
+  return true;
+}
+
+// U5: Worst-case NVS entries needed for one string key (1 entry header + ceil((len+1)/32) data entries).
+inline size_t estimateNvsStringEntries(size_t strLen) {
+  return 1U + ((strLen + 1U + 31U) / 32U);
+}
+
+// U6: Fixed-offset firmware version descriptor in .rodata_custom_desc (image offset 0x120 right after esp_app_desc_t).
+// Cryptographically authenticated once Update.end() verifies the ECDSA-P256 image signature.
+static constexpr size_t   kOtaCustomDescOffset = 0x120U;
+static constexpr uint32_t kOtaCustomDescMagic  = 0x31564354UL; // "TCV1" little-endian
+
+struct __attribute__((packed)) OtaVersionDesc {
+  uint32_t magic;
+  uint32_t fw_seq;
+  uint32_t min_seq;
+  char     version[20];
+};
+static_assert(sizeof(OtaVersionDesc) == 32, "OtaVersionDesc must be 32 bytes");
+static constexpr size_t kOtaHeaderCheckBytes = kOtaCustomDescOffset + sizeof(OtaVersionDesc);
+
+// Validate the first kOtaHeaderCheckBytes of a streamed ESP32 firmware image against downgrades.
+inline bool checkOtaHeaderAntiDowngrade(const uint8_t* hdr, size_t hdrLen,
+                                        uint32_t currentSeq, bool requireDesc,
+                                        bool allowDowngrade,
+                                        uint32_t* outIncomingSeq,
+                                        std::string& outErr) {
+  if (!hdr || hdrLen < kOtaHeaderCheckBytes) {
+    outErr = "OTA rejected: firmware image truncated before version descriptor";
+    return false;
+  }
+  if (hdr[0] != 0xE9) {
+    outErr = "Verify Bin Header Failed (not an ESP32 firmware image)";
+    return false;
+  }
+  uint32_t magic = 0;
+  uint32_t incomingSeq = 0;
+  std::memcpy(&magic, hdr + kOtaCustomDescOffset, sizeof(magic));
+  std::memcpy(&incomingSeq, hdr + kOtaCustomDescOffset + 4U, sizeof(incomingSeq));
+  if (magic != kOtaCustomDescMagic) {
+    if (requireDesc && !allowDowngrade) {
+      outErr = "OTA rejected: image missing anti-downgrade descriptor (pre-2.9.4 image)";
+      return false;
+    }
+    if (outIncomingSeq) *outIncomingSeq = 0;
+    return true;
+  }
+  if (outIncomingSeq) *outIncomingSeq = incomingSeq;
+  if (!allowDowngrade && incomingSeq < currentSeq) {
+    outErr = "OTA downgrade rejected (image seq " + std::to_string(incomingSeq) +
+             " < running seq " + std::to_string(currentSeq) + ")";
+    return false;
   }
   return true;
 }

@@ -444,7 +444,53 @@ int main() {
     CHECK(!pdu_core::decodeDeliverPdu("FF040A9103960000000000622141810150800AE8", d));
   }
 
-  // 10. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)
+  // 10. U5 & U6: NVS entry estimator and OTA anti-downgrade header descriptor checks
+  {
+    CHECK(pdu_core::estimateNvsStringEntries(0) == 2);
+    CHECK(pdu_core::estimateNvsStringEntries(31) == 2);
+    CHECK(pdu_core::estimateNvsStringEntries(32) == 3);
+
+    std::vector<uint8_t> img(pdu_core::kOtaHeaderCheckBytes, 0);
+    img[0] = 0xE9;
+    std::string err;
+    uint32_t incSeq = 999;
+
+    // Missing magic: refused when requireDesc=true, allowed with allowDowngrade=true or requireDesc=false
+    CHECK(!pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, true, false, &incSeq, err));
+    CHECK(err.find("missing anti-downgrade") != std::string::npos);
+    CHECK(pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, true, true, &incSeq, err));
+    CHECK(pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, false, false, &incSeq, err));
+
+    // Write valid TCV1 descriptor at 0x120
+    auto writeDesc = [&](uint32_t seq) {
+      pdu_core::OtaVersionDesc d{};
+      d.magic = pdu_core::kOtaCustomDescMagic;
+      d.fw_seq = seq;
+      d.min_seq = seq;
+      std::memcpy(img.data() + pdu_core::kOtaCustomDescOffset, &d, sizeof(d));
+    };
+
+    // Upgrade (20905 >= 20904) and same-version reinstall (20904 == 20904) pass
+    writeDesc(20905);
+    CHECK(pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, true, false, &incSeq, err));
+    CHECK(incSeq == 20905);
+    writeDesc(20904);
+    CHECK(pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, true, false, &incSeq, err));
+    CHECK(incSeq == 20904);
+
+    // Downgrade (20903 < 20904) rejected unless allowDowngrade=true
+    writeDesc(20903);
+    CHECK(!pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, true, false, &incSeq, err));
+    CHECK(err.find("downgrade rejected") != std::string::npos);
+    CHECK(pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, true, true, &incSeq, err));
+
+    // Truncated buffer or bad ESP32 magic byte always rejected
+    CHECK(!pdu_core::checkOtaHeaderAntiDowngrade(img.data(), 100, 20904, true, true, &incSeq, err));
+    img[0] = 0x00;
+    CHECK(!pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, false, true, &incSeq, err));
+  }
+
+  // 11. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)
   runPropertyTests();
 
   std::cout << "All pdu_core host unit & property tests passed!\n";

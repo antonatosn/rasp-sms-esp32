@@ -18,30 +18,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Compile ESP32 Firmware, Attest & Publish Release
+  build:
+    name: Compile ESP32 Firmware (Isolated, No Signing Key)
     runs-on: ubuntu-latest
     env:
       ESP32_CORE_VERSION: "3.3.10"
       ARDUINOJSON_VERSION: "7.4.3"
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      fw_seq: ${{ steps.meta.outputs.fw_seq }}
+      signed_ota: ${{ steps.compile.outputs.signed_ota }}
 
     steps:
-      - name: Resolve release tag
+      - name: Resolve release tag and monotonic sequence
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           tag="${INPUT_TAG:-$REF_NAME}"
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+          if [[ ! "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)([-.][0-9A-Za-z.]+)?$ ]]; then
             echo "Invalid semantic version tag: $tag" >&2
             exit 1
           fi
+          fw_seq=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "fw_seq=$fw_seq" >> "$GITHUB_OUTPUT"
 
       - name: Checkout tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,43 +65,55 @@ jobs:
           arduino-cli lib install "ArduinoJson@${ARDUINOJSON_VERSION}"
 
       - name: Compile LILYGO T-Call ESP32 Firmware
+        id: compile
         env:
           TAG: ${{ steps.meta.outputs.tag }}
-          OTA_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.OTA_SIGNING_PRIVATE_KEY_PEM }}
+          FW_SEQ: ${{ steps.meta.outputs.fw_seq }}
+          OTA_SIGNING_PUBLIC_KEY_PEM: ${{ vars.OTA_SIGNING_PUBLIC_KEY_PEM }}
         run: |
           set -euo pipefail
-          KEY_PATH="$RUNNER_TEMP/ota_private_key.pem"
-          PUB_PEM="$RUNNER_TEMP/ota_public_key.pem"
-          PUB_HDR="$RUNNER_TEMP/ota_public_key.h"
           cleanup() {
-            rm -f "$KEY_PATH" "$PUB_PEM" "$PUB_HDR" \
-              lilygo_tcall_relay/ota_public_key.h \
+            rm -f lilygo_tcall_relay/ota_public_key.h \
               lilygo_tcall_relay/build_opt.h \
               lilygo_tcall_relay/version.h
           }
           trap cleanup EXIT
 
-          # I3: Derive FIRMWARE_VERSION directly from the release tag
-          printf '#pragma once\n#define FIRMWARE_VERSION "%s"\n' "${TAG#v}" > lilygo_tcall_relay/version.h
+          # I3 & U6: Derive FIRMWARE_VERSION and FIRMWARE_VERSION_SEQ directly from the release tag
+          printf '#pragma once\n#define FIRMWARE_VERSION "%s"\n#define FIRMWARE_VERSION_SEQ %sUL\n' \
+            "${TAG#v}" "$FW_SEQ" > lilygo_tcall_relay/version.h
           python3 scripts/gen_web_ui_gz.py --check
 
+          mkdir -p build_out
           SIGNED_OTA=false
-          SIGN_TOOL="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/bin_signing.py"
-          if [[ -n "${OTA_SIGNING_PRIVATE_KEY_PEM:-}" ]]; then
-            echo "OTA_SIGNING_PRIVATE_KEY_PEM secret present — enabling ECDSA-P256 Signed OTA."
-            if ! python3 -c 'import cryptography' 2>/dev/null; then
-              sudo apt-get update -qq
-              sudo apt-get install -y --no-install-recommends python3-cryptography
-            fi
-            umask 077
-            printf '%s\n' "$OTA_SIGNING_PRIVATE_KEY_PEM" > "$KEY_PATH"
-            umask 022
-            python3 "$SIGN_TOOL" --extract-pubkey "$KEY_PATH" --out "$PUB_PEM"
-            cp "$PUB_HDR" lilygo_tcall_relay/ota_public_key.h
+          # U4: Compile job uses ONLY the non-secret public key variable; the private key is never present here.
+          if [[ -n "${OTA_SIGNING_PUBLIC_KEY_PEM:-}" ]]; then
+            echo "OTA_SIGNING_PUBLIC_KEY_PEM variable present - embedding ECDSA-P256 public key (-DUPDATE_SIGN)."
+            python3 - build_out/ota_public_key.pem lilygo_tcall_relay/ota_public_key.h <<'EOF'
+          import os, pathlib, sys
+          pem_text = os.environ["OTA_SIGNING_PUBLIC_KEY_PEM"].strip() + "\n"
+          if "BEGIN PUBLIC KEY" not in pem_text or "END PUBLIC KEY" not in pem_text:
+              sys.exit("OTA_SIGNING_PUBLIC_KEY_PEM is not a valid PEM public key")
+          pem_bytes = pem_text.encode("ascii")
+          pathlib.Path(sys.argv[1]).write_bytes(pem_bytes)
+          c_bytes = pem_bytes + b"\x00"
+          lines = [
+              "// Public key for OTA signature verification",
+              "// Generated from OTA_SIGNING_PUBLIC_KEY_PEM",
+              "",
+              "const uint8_t PUBLIC_KEY[] PROGMEM = {",
+          ]
+          for i in range(0, len(c_bytes), 16):
+              chunk = c_bytes[i : i + 16]
+              lines.append("  " + ", ".join(f"0x{b:02x}" for b in chunk) + ",")
+          lines.append("};")
+          lines.append(f"const size_t PUBLIC_KEY_LEN = {len(c_bytes)};")
+          pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="ascii")
+          EOF
             printf '%s\n' '-DUPDATE_SIGN' > lilygo_tcall_relay/build_opt.h
             SIGNED_OTA=true
           else
-            echo "OTA_SIGNING_PRIVATE_KEY_PEM not set — building unsigned OTA artifact (signed_ota=false)."
+            echo "OTA_SIGNING_PUBLIC_KEY_PEM not set - building unsigned OTA artifact (signed_ota=false)."
           fi
 
           arduino-cli compile \
@@ -110,13 +126,116 @@ jobs:
             exit 1
           fi
 
-          mkdir -p dist "stage/rasp-sms-esp32_${TAG}"
+          # U6: Verify anti-downgrade descriptor sits at fixed image offset 0x120 with exact FW_SEQ
+          python3 - lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin "$FW_SEQ" "${TAG#v}" <<'EOF'
+          import pathlib, struct, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          want_seq = int(sys.argv[2])
+          want_ver = sys.argv[3]
+          magic, fw_seq, min_seq = struct.unpack_from("<III", data, 0x120)
+          ver = data[0x12C:0x140].split(b"\x00", 1)[0].decode("ascii", "replace")
+          assert magic == 0x31564354, f"Missing TCV1 magic at 0x120: {magic:#x}"
+          assert fw_seq == want_seq, f"fw_seq mismatch at 0x124: got {fw_seq}, want {want_seq}"
+          assert ver == want_ver, f"version mismatch at 0x12C: got {ver!r}, want {want_ver!r}"
+          print(f"Verified TCV1 descriptor at 0x120: fw_seq={fw_seq} min_seq={min_seq} version={ver!r}")
+          EOF
+
+          cp lilygo_tcall_relay/build/*.bin build_out/
+          BOOT_APP0="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/partitions/boot_app0.bin"
+          if [ -f "$BOOT_APP0" ]; then
+            cp "$BOOT_APP0" build_out/boot_app0.bin
+          fi
+          echo "signed_ota=$SIGNED_OTA" >> "$GITHUB_OUTPUT"
+          ls -lh build_out/
+
+      - name: Upload compiled build outputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: esp32-build
+          path: build_out/
+          retention-days: 1
+
+  sign-and-release:
+    name: Sign, Attest & Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+          persist-credentials: false
+
+      - name: Download compiled build outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: esp32-build
+          path: build_out/
+
+      - name: Sign OTA Binary & Verify ECDSA-P256 Signature (Isolated Key Step)
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          SIGNED_OTA: ${{ needs.build.outputs.signed_ota }}
+          OTA_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.OTA_SIGNING_PRIVATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          KEY_PATH="$RUNNER_TEMP/ota_private_key.pem"
+          PUB_DERIVED="$RUNNER_TEMP/ota_public_key_derived.pem"
+          cleanup() {
+            rm -f "$KEY_PATH" "$PUB_DERIVED" "$RUNNER_TEMP/sig.der" "$RUNNER_TEMP/body.bin" "$RUNNER_TEMP/bad.bin"
+          }
+          trap cleanup EXIT
+
+          mkdir -p dist
           if [[ "$SIGNED_OTA" == "true" ]]; then
-            python3 "$SIGN_TOOL" \
-              --bin lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin \
-              --key "$KEY_PATH" \
-              --out "dist/rasp-sms-esp32_${TAG}_ota.bin"
-            # R2: Verify exact ASN.1 DER signature length with OpenSSL + negative tamper check
+            if [[ -z "${OTA_SIGNING_PRIVATE_KEY_PEM:-}" ]]; then
+              echo "ERROR: Build embedded public key (-DUPDATE_SIGN) but OTA_SIGNING_PRIVATE_KEY_PEM is missing in 'release' environment!" >&2
+              exit 1
+            fi
+            if ! python3 -c 'import cryptography' 2>/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends python3-cryptography
+            fi
+            umask 077
+            printf '%s\n' "$OTA_SIGNING_PRIVATE_KEY_PEM" > "$KEY_PATH"
+            umask 022
+
+            # Verify derived public key matches build_out/ota_public_key.pem bit-for-bit, then sign
+            python3 - "$KEY_PATH" build_out/ota_public_key.pem "$PUB_DERIVED" \
+              build_out/lilygo_tcall_relay.ino.bin "dist/rasp-sms-esp32_${TAG}_ota.bin" <<'EOF'
+          import pathlib, sys
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import ec
+
+          key_path, built_pub_path, derived_pub_path, bin_path, out_path = [pathlib.Path(p) for p in sys.argv[1:6]]
+          priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+          if not isinstance(priv, ec.EllipticCurvePrivateKey):
+              sys.exit("Signing key must be an ECDSA private key")
+          derived_pub = priv.public_key().public_bytes(
+              encoding=serialization.Encoding.PEM,
+              format=serialization.PublicFormat.SubjectPublicKeyInfo,
+          )
+          derived_pub_path.write_bytes(derived_pub)
+          built_pub = built_pub_path.read_bytes()
+          if derived_pub.strip() != built_pub.strip():
+              sys.exit("FATAL: OTA_SIGNING_PRIVATE_KEY_PEM does not match OTA_SIGNING_PUBLIC_KEY_PEM compiled into binary!")
+
+          body = bin_path.read_bytes()
+          sig = priv.sign(body, ec.ECDSA(hashes.SHA256()))
+          if len(sig) > 512:
+              sys.exit("ECDSA signature exceeds 512-byte trailer")
+          padded = sig + (b"\x00" * (512 - len(sig)))
+          out_path.write_bytes(body + padded)
+          print(f"Signed binary saved to: {out_path} (body={len(body)}, sig={len(sig)}, total={len(body) + 512})")
+          EOF
+
+            # R2: Verify exact ASN.1 DER signature length with OpenSSL + negative 1-byte tamper check
             python3 - "dist/rasp-sms-esp32_${TAG}_ota.bin" "$RUNNER_TEMP" <<'EOF'
           import pathlib, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
@@ -132,19 +251,28 @@ jobs:
           body[4096] ^= 0xFF
           (out_dir / "bad.bin").write_bytes(body)
           EOF
-            openssl dgst -sha256 -verify "$PUB_PEM" \
+            openssl dgst -sha256 -verify "$PUB_DERIVED" \
               -signature "$RUNNER_TEMP/sig.der" "$RUNNER_TEMP/body.bin"
-            if openssl dgst -sha256 -verify "$PUB_PEM" \
+            if openssl dgst -sha256 -verify "$PUB_DERIVED" \
               -signature "$RUNNER_TEMP/sig.der" "$RUNNER_TEMP/bad.bin" 2>/dev/null; then
               echo "ERROR: tampered release image unexpectedly verified!" >&2
               exit 1
             fi
-            cp "$PUB_PEM" "dist/rasp-sms-esp32_${TAG}_ota_public_key.pem"
+            cp "$PUB_DERIVED" "dist/rasp-sms-esp32_${TAG}_ota_public_key.pem"
           else
-            cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin "dist/rasp-sms-esp32_${TAG}_ota.bin"
+            cp build_out/lilygo_tcall_relay.ino.bin "dist/rasp-sms-esp32_${TAG}_ota.bin"
           fi
-          if [ -f lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin ]; then
-            cp lilygo_tcall_relay/build/lilygo_tcall_relay.ino.merged.bin "dist/rasp-sms-esp32_${TAG}_merged.bin"
+
+      - name: Package Release Artifacts & Manifest
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          FW_SEQ: ${{ needs.build.outputs.fw_seq }}
+          SIGNED_OTA: ${{ needs.build.outputs.signed_ota }}
+        run: |
+          set -euo pipefail
+          mkdir -p "stage/rasp-sms-esp32_${TAG}"
+          if [ -f build_out/lilygo_tcall_relay.ino.merged.bin ]; then
+            cp build_out/lilygo_tcall_relay.ino.merged.bin "dist/rasp-sms-esp32_${TAG}_merged.bin"
           fi
           app_sha="$(sha256sum "dist/rasp-sms-esp32_${TAG}_ota.bin" | awk '{print $1}')"
           app_size="$(stat -c%s "dist/rasp-sms-esp32_${TAG}_ota.bin")"
@@ -156,6 +284,7 @@ jobs:
           fi
           jq -n \
             --arg version "${TAG#v}" \
+            --argjson fw_seq "$FW_SEQ" \
             --arg app_bin "rasp-sms-esp32_${TAG}_ota.bin" \
             --arg app_sha256 "$app_sha" \
             --argjson app_size "$app_size" \
@@ -163,13 +292,9 @@ jobs:
             --arg merged_bin "rasp-sms-esp32_${TAG}_merged.bin" \
             --arg merged_sha256 "$merged_sha" \
             --argjson merged_size "$merged_size" \
-            '{version: $version, signed_ota: $signed_ota, app_bin: $app_bin, app_size: $app_size, app_sha256: $app_sha256, merged_bin: $merged_bin, merged_size: $merged_size, merged_sha256: $merged_sha256}' \
+            '{version: $version, fw_seq: $fw_seq, signed_ota: $signed_ota, app_bin: $app_bin, app_size: $app_size, app_sha256: $app_sha256, merged_bin: $merged_bin, merged_size: $merged_size, merged_sha256: $merged_sha256}' \
             > "dist/rasp-sms-esp32_${TAG}_manifest.json"
-          cp lilygo_tcall_relay/build/*.bin "stage/rasp-sms-esp32_${TAG}/"
-          BOOT_APP0="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/partitions/boot_app0.bin"
-          if [ -f "$BOOT_APP0" ]; then
-            cp "$BOOT_APP0" "stage/rasp-sms-esp32_${TAG}/boot_app0.bin"
-          fi
+          cp build_out/*.bin "stage/rasp-sms-esp32_${TAG}/"
           if [[ "$SIGNED_OTA" == "true" ]]; then
             cp "dist/rasp-sms-esp32_${TAG}_ota.bin" "stage/rasp-sms-esp32_${TAG}/"
           fi
@@ -197,7 +322,7 @@ jobs:
 
       - name: Finalize SBOMs and SHA256SUMS
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           mv dist/sbom.spdx.json "dist/rasp-sms-esp32_${TAG}.spdx.json"
@@ -225,7 +350,7 @@ jobs:
 
       - name: Export SLSA provenance bundle for release assets
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
         run: |
           set -euo pipefail
@@ -236,7 +361,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           gh release create "$TAG" dist/* \
