@@ -39,11 +39,19 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           tag="${INPUT_TAG:-$REF_NAME}"
-          if [[ ! "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "Invalid semantic version tag: $tag" >&2
+          # V5: Enforce strict major.minor.patch (minor/patch <= 99) so fw_seq is strictly monotonic
+          if [[ ! "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Invalid release tag (expected vMAJOR.MINOR.PATCH without pre-release suffix): $tag" >&2
             exit 1
           fi
-          fw_seq=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
+          maj=$((10#${BASH_REMATCH[1]}))
+          min=$((10#${BASH_REMATCH[2]}))
+          pat=$((10#${BASH_REMATCH[3]}))
+          if (( min > 99 || pat > 99 )); then
+            echo "ERROR: minor ($min) and patch ($pat) must be <= 99 for monotonic fw_seq encoding" >&2
+            exit 1
+          fi
+          fw_seq=$(( maj * 10000 + min * 100 + pat ))
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "fw_seq=$fw_seq" >> "$GITHUB_OUTPUT"
 
@@ -140,6 +148,11 @@ jobs:
           print(f"Verified TCV1 descriptor at 0x120: fw_seq={fw_seq} min_seq={min_seq} version={ver!r}")
           EOF
 
+          # V1: Verify extern "C" verifyRollbackLater overrides core's weak symbol (strong T, never W)
+          NM_BIN="$(ls "$HOME"/.arduino15/packages/esp32/tools/esp-x32/*/bin/xtensa-esp32-elf-nm | head -n 1)"
+          "$NM_BIN" lilygo_tcall_relay/build/lilygo_tcall_relay.ino.elf | grep -E ' [TW] verifyRollbackLater$'
+          "$NM_BIN" lilygo_tcall_relay/build/lilygo_tcall_relay.ino.elf | grep -Eq '^[0-9a-f]+ T verifyRollbackLater$'
+
           cp lilygo_tcall_relay/build/*.bin build_out/
           BOOT_APP0="$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}/tools/partitions/boot_app0.bin"
           if [ -f "$BOOT_APP0" ]; then
@@ -227,6 +240,9 @@ jobs:
               sys.exit("FATAL: OTA_SIGNING_PRIVATE_KEY_PEM does not match OTA_SIGNING_PUBLIC_KEY_PEM compiled into binary!")
 
           body = bin_path.read_bytes()
+          # Verify the compiled firmware binary itself embeds the exact derived public key PEM bytes
+          if derived_pub not in body:
+              sys.exit("FATAL: Derived OTA public key PEM bytes were not found inside compiled firmware binary!")
           sig = priv.sign(body, ec.ECDSA(hashes.SHA256()))
           if len(sig) > 512:
               sys.exit("ECDSA signature exceeds 512-byte trailer")
