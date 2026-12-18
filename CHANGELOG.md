@@ -2,10 +2,23 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.5
+
+### Rollback Linkage, Confirmation Hardening & CI Guards
+- **Automatic OTA Rollback Linkage Fix (`V1`)**: Added `extern "C"` to `verifyRollbackLater() { return true; }` so the linker overrides core `esp32-hal-misc.c`'s weak C symbol (`T verifyRollbackLater` instead of discarded C++-mangled `_Z19verifyRollbackLaterv`), enabling real bootloader rollback on freshly flashed OTA images. Added an `xtensa-esp32-elf-nm` check in both `ci.yml` and `release.yml` asserting `T verifyRollbackLater`.
+- **Hardened Rollback Confirmation & Fallback Protection (`V3`)**:
+  - Removed premature confirmation from `setup()` HTTP heartbeats, `wsConnect()`, and `reboot_esp32` / `reboot_esp` reboot buttons. A `PENDING_VERIFY` image now confirms valid only in `loop()` after >=60 s uptime plus confirmed server contact AND at least one completed SMS poll cycle (or 60 s stable Rescue AP on unconfigured boards, or explicit admin config/setup/confirm action).
+  - Added authenticated LAN `/api/diag` actions `rollback_ota` (calls `esp_ota_mark_app_invalid_rollback_and_reboot()` while pending) and `confirm_ota`.
+  - Refuses new OTA updates while the running image is `PENDING_VERIFY` (so the rollback fallback partition cannot be overwritten), unless the authenticated LAN caller explicitly passes `force: true` (`/api/ota/pull`) or `X-OTA-Force-Pending: 1` / `?force=1` (`/api/ota/upload`).
+- **Release & Code Hygiene (`V5`, Section 7)**:
+  - `release.yml` now enforces strict `vMAJOR.MINOR.PATCH` tags with `minor <= 99` and `patch <= 99` (keeping `fw_seq` strictly monotonic) and verifies the compiled `.bin` itself contains the exact derived public key PEM bytes.
+  - `ci.yml` verifies the fallback `FIRMWARE_VERSION_SEQ` matches the top `CHANGELOG.md` version heading.
+  - Unified `performHttpUrlOta()` forward declaration to 4 parameters and improved `saveRuntimeConfig()` rollback logging & fresh-NVS entry headroom.
+
 ## v2.9.4
 
 ### Firmware, Rollback & Release Security Fixes
-- **Automatic OTA Bootloader Rollback (`U8`)**: Overrode `verifyRollbackLater() { return true; }` so freshly flashed OTA images boot in `ESP_OTA_IMG_PENDING_VERIFY`. The firmware cancels rollback (`esp_ota_mark_app_valid_cancel_rollback()`) only after proving healthy (WebSocket connected, HTTP 2xx server reply, authenticated local Web UI config/first-run setup, manual admin reboot, or 60 s stable Rescue AP on unconfigured boards) — never before watchdog resets, so a broken update automatically reverts to the previous OTA partition. Exposes `ota_pending_verify` in status.
+- **Automatic OTA Bootloader Rollback (`U8`) — Note**: `v2.9.4` defined `verifyRollbackLater()` without `extern "C"`, so C++ name-mangling prevented it from overriding the core's weak C default (`ota_pending_verify` stayed `false` in `v2.9.4`). Fixed in **`v2.9.5`** (`V1`).
 - **Signed OTA Anti-Downgrade Protection (`U6`)**: Embedded a 32-byte `OtaVersionDesc` (`magic = "TCV1"`, monotonic `fw_seq`, version string) in `.rodata_custom_desc` at fixed image offset `0x120` (verified in CI and Release builds). Both `performHttpUrlOta()` and `/api/ota/upload` inspect the streamed header before committing and reject downgrades (`incoming.fw_seq < running.fw_seq`) or pre-2.9.4 images missing `TCV1` on signed builds. Server `ota_update` never permits downgrades; authenticated LAN `/api/ota/pull` (`allow_downgrade: true`) and `/api/ota/upload` (`X-OTA-Allow-Downgrade: 1`) retain a local recovery escape hatch. Exposes `fw_seq` in status.
 - **Rollback-Safe NVS Config Saves (`U5`)**: `saveRuntimeConfig()` now pre-checks `nvsStats.available_entries` for the combined custom CA and changed `tcall_cfg` keys before modifying flash, and performs a best-effort restore of previous `g_cfg` and `customCaPem` if any mid-write error occurs so NVS does not remain half-old / half-new across reboots.
 - **Isolated Signing Pipeline & Protected Tags (`U4`)**: Split `.github/workflows/release.yml` into an unprivileged `build` job (using only the non-secret `OTA_SIGNING_PUBLIC_KEY_PEM` variable; zero private key access during compilation) and a `sign-and-release` job scoped to the `release` GitHub Environment (restricted to `v*.*.*` tags, paired with an active `v*` tag protection ruleset). The signing step verifies the derived public key matches the compiled binary's key bit-for-bit, signs with ECDSA-P256, verifies DER length + 1-byte tamper rejection, and deletes the temporary key file before SBOM/Cosign/SLSA steps run.
@@ -29,10 +42,11 @@ All notable firmware, security, and server-facing JSON protocol changes for `ras
 - **UTF-8-safe phone masking (`S7`)**: `maskPhoneForLog()` masks only phone-like strings (`+`, digits, spaces, `-` with >4 digits) so non-Latin sender names stay valid UTF-8, and incoming call logs (`CALL`) are masked too.
 - **Config & RAM polish**: Added `clear_api_key`, checked `saveRuntimeConfig()` return value during first-run password setup (returns HTTP `500` on NVS failure), shrunk `SlotReject` from 56 B to 12 B (~2.8 KB static RAM saved), and fixed `tests/test_pdu.cpp` for `g++ -Wall -Wextra -Werror`.
 
-### Server-Facing Protocol Summary (2.9.0 → 2.9.4)
+### Server-Facing Protocol Summary (2.9.0 → 2.9.5)
 | Message / Field | Version | Notes |
 |---|---|---|
-| Status `fw_seq`, `ota_pending_verify` | 2.9.4+ | Monotonic anti-downgrade sequence number (`major*10000 + minor*100 + patch`, also embedded at image offset `0x120`) and whether automatic bootloader rollback is still armed (`ESP_OTA_IMG_PENDING_VERIFY`). |
+| Status `fw_seq`, `ota_pending_verify`, `signed_ota_enforced` | 2.9.3 / 2.9.4 / 2.9.5 | Monotonic anti-downgrade sequence number (`major*10000 + minor*100 + patch`, also embedded at image offset `0x120`), whether automatic bootloader rollback is still armed (`v2.9.5+` with `extern "C"`), and whether ECDSA-P256 OTA verification is enforced. |
+| `/api/diag` `rollback_ota` / `confirm_ota` | 2.9.5+ | Authenticated LAN actions to explicitly roll back (`esp_ota_mark_app_invalid_rollback_and_reboot()`) or manually confirm a `PENDING_VERIFY` image. |
 | `flush_sim` reply `remaining[]` | 2.9.1+ | `remaining_pdus` removed; each `remaining[]` object has `index`, `pdu`, `pdu_hash` (FNV-1a 32-bit, 8 lowercase hex digits). `2.9.3+` adds `"truncated": true` when >32 undelivered messages remain. |
 | `flush_sim` `force` request | 2.9.2 / 2.9.3 | Pass `confirm: [{index, pdu_hash}, ...]` (from phase 1) to delete verified slots safely; returns `deleted_indexes[]`, `kept_indexes[]`, and (`2.9.3+`) `mismatched_indexes[]` with `"ok": false, "partial": true` if any confirmed slot mismatched or failed `AT+CMGD`. |
 | `cmd_result` `duplicate` / `result_unknown` | 2.9.1 / 2.9.2 | Retried `cmd_id` returns cached result with `"duplicate": true`, or `"duplicate": true, "result_unknown": true` (no `ok`) when evicted from the 8-entry cache. |

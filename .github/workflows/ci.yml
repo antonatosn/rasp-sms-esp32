@@ -54,16 +54,23 @@ jobs:
             echo "ERROR: Sketch compiled with warnings!" >&2
             exit 1
           fi
-          # U6: Verify anti-downgrade version descriptor sits at fixed image offset 0x120
-          python3 - lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin <<'EOF'
-          import pathlib, struct, sys
+          # U6 & V5: Verify anti-downgrade descriptor at 0x120 and fallback FIRMWARE_VERSION_SEQ synced with CHANGELOG
+          python3 - lilygo_tcall_relay/build/lilygo_tcall_relay.ino.bin CHANGELOG.md <<'EOF'
+          import pathlib, re, struct, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
           magic, fw_seq, min_seq = struct.unpack_from("<III", data, 0x120)
           ver = data[0x12C:0x140].split(b"\x00", 1)[0].decode("ascii", "replace")
           assert magic == 0x31564354, f"Missing TCV1 magic at 0x120: {magic:#x}"
-          assert fw_seq >= 20904, f"Unexpected fw_seq at 0x124: {fw_seq}"
+          m = re.search(r"^##\s+v(\d+)\.(\d+)\.(\d+)\b", pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"), re.M)
+          assert m, "Could not parse top version heading in CHANGELOG.md"
+          want_seq = int(m.group(1)) * 10000 + int(m.group(2)) * 100 + int(m.group(3))
+          assert fw_seq == want_seq, f"Fallback fw_seq={fw_seq} out of sync with CHANGELOG v{m.group(1)}.{m.group(2)}.{m.group(3)} ({want_seq})"
           print(f"Verified TCV1 descriptor at 0x120: fw_seq={fw_seq} min_seq={min_seq} version={ver!r}")
           EOF
+          # V1: Verify extern "C" verifyRollbackLater overrides core's weak symbol (strong T, never W)
+          NM_BIN="$(ls "$HOME"/.arduino15/packages/esp32/tools/esp-x32/*/bin/xtensa-esp32-elf-nm | head -n 1)"
+          "$NM_BIN" lilygo_tcall_relay/build/lilygo_tcall_relay.ino.elf | grep -E ' [TW] verifyRollbackLater$'
+          "$NM_BIN" lilygo_tcall_relay/build/lilygo_tcall_relay.ino.elf | grep -Eq '^[0-9a-f]+ T verifyRollbackLater$'
           ls -lh lilygo_tcall_relay/build/*.bin
 
       - name: Verify Signed-OTA Build (-DUPDATE_SIGN) & ECDSA-P256 Verification
@@ -96,6 +103,8 @@ jobs:
             echo "ERROR: Signed-OTA sketch compiled with warnings!" >&2
             exit 1
           fi
+          NM_BIN="$(ls "$HOME"/.arduino15/packages/esp32/tools/esp-x32/*/bin/xtensa-esp32-elf-nm | head -n 1)"
+          "$NM_BIN" lilygo_tcall_relay/build_signed/lilygo_tcall_relay.ino.elf | grep -Eq '^[0-9a-f]+ T verifyRollbackLater$'
           python3 "$SIGN_TOOL" \
             --bin lilygo_tcall_relay/build_signed/lilygo_tcall_relay.ino.bin \
             --key "$KEY_PATH" \
