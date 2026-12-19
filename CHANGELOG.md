@@ -2,6 +2,21 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.6
+
+### Pre-OTA Capability Snapshot, Web UI Rollback Controls & ArduinoOTA Guard
+- **Pre-OTA Capability Snapshot & Stricter Confirmation (`W1`)**:
+  - Right before rebooting into a newly flashed OTA image (HTTP pull, Web UI upload, or ArduinoOTA), the running firmware persists a one-shot `tcall_ota` NVS record (`had_wifi`, `had_modem_sim`, `from_seq`) that the new image consumes and erases at boot (zero flash writes on ordinary boots).
+  - Confirmation timing now counts `>= 60 s` of `loop()` execution (not boot time), and `pollSimSmsMessages()` only marks a poll healthy when `AT+CMGL=4` finishes with a standalone `OK` terminator and no server outage.
+  - Confirmation exceptions (`unconfigured_ap_stable_60s` when no Wi-Fi SSID is configured, and `loop_stable_server_ok_no_sim` when modem/SIM is not `READY`) now apply **only** if the previous firmware lacked Wi-Fi or a ready modem/SIM too (or when upgrading from `<= v2.9.5` without a pre-OTA record). If an update loses a previously configured Wi-Fi SSID (3 min, no AP client/LAN UI) or breaks a previously `READY` modem/SIM so `AT+CMGL=4` never returns `OK` (4 min, no LAN UI), the board automatically rolls back via `esp_ota_mark_app_invalid_rollback_and_reboot()`.
+- **On-Device Web UI Rollback Banner & Controls (`W3`)**:
+  - Displays `fw_seq` and `ota_pending_verify` / `ota_rollback_possible` in the Firmware tab and a persistent top banner while `PENDING_VERIFY`, with **Keep this firmware** (`confirm_ota`) and **Roll back** (`rollback_ota`) buttons, a `Reboot (rolls back)` label warning while pending, and collapsed recovery override checkboxes (`allow_downgrade` / `force`) with a USB-access warning.
+- **ArduinoOTA Deferred While Pending (`W4`)**:
+  - `initArduinoOTA()` now defers starting port `3232` while `g_otaPendingVerify` is true so ArduinoOTA cannot overwrite the rollback fallback slot, automatically starting once `confirmRunningOtaValid()` succeeds.
+- **Diagnostics & Release Consistency (Section 7)**:
+  - `/api/diag` `rollback_ota` checks `esp_ota_check_rollback_is_possible()` before returning HTTP 200 (returning HTTP 409 if no valid fallback partition exists) and logs any rollback error; `confirm_ota` returns `already_confirmed: true` when nothing was pending.
+  - `release.yml` now verifies that the release tag matches both the top `CHANGELOG.md` heading and the sketch's fallback `FIRMWARE_VERSION_SEQ`.
+
 ## v2.9.5
 
 ### Rollback Linkage, Confirmation Hardening & CI Guards

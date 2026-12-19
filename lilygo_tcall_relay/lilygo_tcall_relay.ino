@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20905UL
+  #define FIRMWARE_VERSION_SEQ 20906UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -298,7 +298,14 @@ static String           g_otaUploadError = "";
 static bool             g_otaPendingVerify = false;
 static bool             g_serverConfirmedOnce = false;
 static bool             g_smsPollCompletedOnce = false;
+static bool             g_cmglSucceededOnce = false;
+static unsigned long    g_firstLoopMs = 0;
+static bool             g_preOtaRecordPresent = false;
+static bool             g_preOtaHadWifi = false;
+static bool             g_preOtaHadModemSim = false;
+static uint32_t         g_preOtaFromSeq = 0;
 static void             confirmRunningOtaValid(const char* reason);
+static void             initArduinoOTA();
 static uint8_t          g_otaUploadHdrBuf[pdu_core::kOtaHeaderCheckBytes];
 static size_t           g_otaUploadHdrLen = 0;
 static bool             g_otaUploadHdrChecked = false;
@@ -3185,14 +3192,74 @@ extern "C" bool verifyRollbackLater() {
   return true;
 }
 
-// U8: OTA Rollback State Tracking & Validation
+// W1: Record pre-OTA capability snapshot right before rebooting into a newly flashed OTA image
+// so the next boot knows whether Wi-Fi SSID and modem+SIM were previously working.
+static void savePreOtaCapabilityRecord() {
+  nvs_handle_t h = 0;
+  esp_err_t err = nvs_open("tcall_ota", NVS_READWRITE, &h);
+  if (err != ESP_OK) {
+    logEvent("OTA", "WARNING: Could not open tcall_ota NVS for pre-OTA record (err=%d)", (int)err);
+    return;
+  }
+  const uint8_t hadWifi = g_cfg.wifiSsid.isEmpty() ? 0U : 1U;
+  const uint8_t hadModemSim = (g_state.modemReady && g_state.cpinStatus == "READY") ? 1U : 0U;
+  const uint32_t fromSeq = getRunningFirmwareSeq();
+  esp_err_t e1 = nvs_set_u8(h, "valid", 1U);
+  esp_err_t e2 = nvs_set_u8(h, "had_wifi", hadWifi);
+  esp_err_t e3 = nvs_set_u8(h, "had_modem_sim", hadModemSim);
+  esp_err_t e4 = nvs_set_u32(h, "from_seq", fromSeq);
+  esp_err_t ec = (e1 == ESP_OK && e2 == ESP_OK && e3 == ESP_OK && e4 == ESP_OK) ? nvs_commit(h) : ESP_FAIL;
+  nvs_close(h);
+  if (ec == ESP_OK) {
+    logEvent("OTA", "Saved pre-OTA capability record (from_seq=%lu, had_wifi=%u, had_modem_sim=%u)",
+             (unsigned long)fromSeq, (unsigned)hadWifi, (unsigned)hadModemSim);
+  } else {
+    logEvent("OTA", "WARNING: Failed saving pre-OTA capability record (err=%d)", (int)ec);
+  }
+}
+
+// U8 & W1: OTA Rollback State Tracking & Pre-OTA Record Consumption
 static void initOtaRollbackState() {
   const esp_partition_t* running = esp_ota_get_running_partition();
   esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
   if (running && esp_ota_get_state_partition(running, &otaState) == ESP_OK) {
     g_otaPendingVerify = (otaState == ESP_OTA_IMG_PENDING_VERIFY);
-    if (g_otaPendingVerify) {
-      Serial.println("[OTA] Running image is PENDING_VERIFY (automatic bootloader rollback armed)");
+  }
+
+  // Consume one-shot pre-OTA capability record (zero flash writes on ordinary boots)
+  nvs_handle_t h = 0;
+  if (nvs_open("tcall_ota", NVS_READONLY, &h) == ESP_OK) {
+    uint8_t valid = 0, hadWifi = 0, hadModemSim = 0;
+    uint32_t fromSeq = 0;
+    const bool ok = (nvs_get_u8(h, "valid", &valid) == ESP_OK && valid == 1U);
+    if (ok) {
+      nvs_get_u8(h, "had_wifi", &hadWifi);
+      nvs_get_u8(h, "had_modem_sim", &hadModemSim);
+      nvs_get_u32(h, "from_seq", &fromSeq);
+    }
+    nvs_close(h);
+    if (ok) {
+      if (g_otaPendingVerify) {
+        g_preOtaRecordPresent = true;
+        g_preOtaHadWifi = (hadWifi != 0);
+        g_preOtaHadModemSim = (hadModemSim != 0);
+        g_preOtaFromSeq = fromSeq;
+      }
+      nvs_handle_t hw = 0;
+      if (nvs_open("tcall_ota", NVS_READWRITE, &hw) == ESP_OK) {
+        nvs_erase_all(hw);
+        nvs_commit(hw);
+        nvs_close(hw);
+      }
+    }
+  }
+
+  if (g_otaPendingVerify) {
+    Serial.println("[OTA] Running image is PENDING_VERIFY (automatic bootloader rollback armed)");
+    if (g_preOtaRecordPresent) {
+      logEvent("OTA", "Running firmware is PENDING_VERIFY (from_seq=%lu, prev_wifi=%d, prev_modem_sim=%d)",
+               (unsigned long)g_preOtaFromSeq, g_preOtaHadWifi ? 1 : 0, g_preOtaHadModemSim ? 1 : 0);
+    } else {
       logEvent("OTA", "Running firmware is PENDING_VERIFY (automatic rollback armed until confirmed healthy)");
     }
   }
@@ -3205,6 +3272,10 @@ static void confirmRunningOtaValid(const char* reason) {
     g_otaPendingVerify = false;
     Serial.printf("[OTA] Confirmed running firmware valid (%s) - rollback cancelled\n", reason);
     logEvent("OTA", "Confirmed running firmware valid (%s) - rollback cancelled", reason);
+    // W4: Activate deferred ArduinoOTA once running image is confirmed valid
+    if (WiFi.status() == WL_CONNECTED && !g_cfg.otaPass.isEmpty() && !g_arduinoOtaActive) {
+      initArduinoOTA();
+    }
   } else {
     logEvent("OTA", "WARNING: esp_ota_mark_app_valid_cancel_rollback failed (err=%d)", (int)err);
   }
@@ -3418,6 +3489,7 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
   feedWatchdog();
 
   if (ok) {
+    savePreOtaCapabilityRecord();
     logEvent("OTA", "HTTPS Update succeeded (%u B, sha256=%s...%s)! Rebooting...",
              (unsigned)totalWritten, actualHash.substring(0, 12).c_str(),
              expHash.length() == 64 ? " VERIFIED" : "");
@@ -3438,6 +3510,16 @@ static void initArduinoOTA() {
     logEvent("OTA", "ArduinoOTA disabled (set ota_pass to enable port 3232)");
     return;
   }
+  // W4: Keep ArduinoOTA disabled while running image is PENDING_VERIFY so it cannot overwrite the rollback fallback slot.
+  if (g_otaPendingVerify) {
+    if (g_arduinoOtaActive) {
+      ArduinoOTA.end();
+      g_arduinoOtaActive = false;
+    }
+    Serial.println("[ArduinoOTA] Deferred while running firmware is PENDING_VERIFY");
+    logEvent("OTA", "ArduinoOTA deferred while running firmware is PENDING_VERIFY");
+    return;
+  }
 
   String otaHost = getDhcpHostname();
   ArduinoOTA.setHostname(otaHost.c_str());
@@ -3455,6 +3537,7 @@ static void initArduinoOTA() {
     });
     ArduinoOTA.onEnd([]() {
       g_otaInProgress = false;
+      savePreOtaCapabilityRecord();
       Serial.println("\n[ArduinoOTA] Flash complete! Rebooting...");
     });
     ArduinoOTA.onError([](ota_error_t error) {
@@ -3593,6 +3676,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["signed_ota_enforced"]= (SIGNED_OTA_ENABLED != 0);
   doc["fw_seq"]             = getRunningFirmwareSeq();
   doc["ota_pending_verify"] = g_otaPendingVerify;
+  doc["ota_rollback_possible"] = esp_ota_check_rollback_is_possible();
   doc["ap_ssid"]            = String("T-Call-Relay-") + g_cfg.nodeId;
   doc["has_ap_pass"]        = (g_cfg.apPass.length() >= 8);
   // N10: Never include cleartext Rescue AP WPA2 key in periodic heartbeats ("hello");
@@ -5038,6 +5122,11 @@ void pollSimSmsMessages() {
   g_deferCommands = true;
 
   String resp = sendAT("AT+CMGL=4", 5000);
+  // W1: Require explicit standalone "OK" terminator from SIM800 before treating the SMS poll as valid
+  const bool cmglOk = (resp == "OK\n" || resp.endsWith("\nOK\n"));
+  if (cmglOk) {
+    g_cmglSucceededOnce = true;
+  }
   int pos = 0;
   int processed = 0;
   int deliveredCount = 0;
@@ -5148,7 +5237,11 @@ void pollSimSmsMessages() {
     if (nextBackoff > 300000UL) nextBackoff = 300000UL;
     g_smsPollBackoffMs = nextBackoff;
   } else {
-    g_smsPollCompletedOnce = true;
+    if (cmglOk) {
+      g_smsPollCompletedOnce = true;
+    } else {
+      logEvent("SMS", "AT+CMGL=4 did not finish with OK -> poll not counted as healthy");
+    }
     g_smsPollBackoffMs = SMS_POLL_INTERVAL_MS;
     if (morePending && deliveredCount > 0) {
       // Schedule next slice ~1s later after loop() serves Web UI / deferred commands
@@ -6258,6 +6351,7 @@ static void setupWebServer() {
               g_otaUploadError = Update.errorString();
             }
           } else {
+            savePreOtaCapabilityRecord();
             Serial.printf("[WebOTA] Success: %u bytes written\n", upload.totalSize);
           }
         }
@@ -6404,18 +6498,33 @@ static void setupWebServer() {
                          "{\"ok\":false,\"report\":\"Firmware is already confirmed valid (no pending OTA rollback).\"}");
         return;
       }
+      if (!esp_ota_check_rollback_is_possible()) {
+        logEvent("OTA", "Manual LAN rollback rejected: no valid previous OTA partition available");
+        g_webServer.send(409, "application/json",
+                         "{\"ok\":false,\"report\":\"Rollback unavailable: no valid previous OTA partition exists.\"}");
+        return;
+      }
       logEvent("OTA", "Manual LAN rollback requested -> marking app invalid and rebooting");
       g_webServer.send(200, "application/json",
                        "{\"ok\":true,\"report\":\"Rolling back to previous firmware partition and rebooting...\"}");
       delay(300);
-      esp_ota_mark_app_invalid_rollback_and_reboot();
+      esp_err_t rbErr = esp_ota_mark_app_invalid_rollback_and_reboot();
+      logEvent("OTA", "ERROR: esp_ota_mark_app_invalid_rollback_and_reboot returned err=%d", (int)rbErr);
       return;
     } else if (action == "confirm_ota") {
-      confirmRunningOtaValid("manual_web_confirm");
-      res["ota_pending_verify"] = g_otaPendingVerify;
-      res["report"] = g_otaPendingVerify
-        ? "Failed to confirm firmware valid."
-        : "Running firmware confirmed valid (rollback cancelled).";
+      if (!g_otaPendingVerify) {
+        res["ota_pending_verify"] = false;
+        res["already_confirmed"] = true;
+        res["report"] = "Running firmware is already confirmed valid (nothing pending).";
+      } else {
+        confirmRunningOtaValid("manual_web_confirm");
+        res["ok"] = !g_otaPendingVerify;
+        res["ota_pending_verify"] = g_otaPendingVerify;
+        res["already_confirmed"] = false;
+        res["report"] = g_otaPendingVerify
+          ? "Failed to confirm firmware valid."
+          : "Running firmware confirmed valid (rollback cancelled).";
+      }
     }
 
     String out;
@@ -6722,6 +6831,7 @@ void loop() {
   }
 
   unsigned long now = millis();
+  if (g_firstLoopMs == 0) g_firstLoopMs = now;
   serviceLocateBlink(now);
 
   if (g_pendingWifiReconnect && (long)(now - g_pendingWifiReconnectAt) >= 0) {
@@ -6832,14 +6942,37 @@ void loop() {
     }
   }
 
-  // U8 & V3: Confirm PENDING_VERIFY OTA only after loop() has run >=60s without crash AND
-  // proven server contact + one completed SMS poll (or unconfigured Rescue AP mode after 60s).
-  if (g_otaPendingVerify && now >= 60000UL) {
-    if (g_cfg.wifiSsid.isEmpty()) {
-      confirmRunningOtaValid("unconfigured_ap_stable_60s");
-    } else if (g_serverConfirmedOnce &&
-               (g_smsPollCompletedOnce || !g_state.modemReady || g_state.cpinStatus != "READY")) {
-      confirmRunningOtaValid(g_smsPollCompletedOnce ? "loop_stable_server_and_sms_poll" : "loop_stable_server_ok");
+  // U8, V3 & W1: Confirm PENDING_VERIFY OTA only after >=60s of loop() execution (not boot time).
+  // Use the pre-OTA NVS capability snapshot (when present) so updates that lose Wi-Fi config or break
+  // a previously working modem/SIM cannot be confirmed via bench/no-SIM exceptions and auto-rollback instead.
+  if (g_otaPendingVerify) {
+    const unsigned long loopElapsedMs = (g_firstLoopMs != 0) ? (now - g_firstLoopMs) : 0UL;
+    const bool apClientsActiveNow = (g_apActive && WiFi.softAPgetStationNum() > 0);
+    const bool webUiActiveNow = (g_lastWebUiRequestMs != 0 && (now - g_lastWebUiRequestMs < 300000UL));
+    if (loopElapsedMs >= 60000UL) {
+      if (g_cfg.wifiSsid.isEmpty()) {
+        if (!g_preOtaRecordPresent || !g_preOtaHadWifi) {
+          confirmRunningOtaValid("unconfigured_ap_stable_60s");
+        } else if (loopElapsedMs >= 180000UL && !apClientsActiveNow && !webUiActiveNow && !g_otaInProgress &&
+                   esp_ota_check_rollback_is_possible()) {
+          logEvent("OTA", "Wi-Fi SSID missing 3m after OTA (previous firmware had Wi-Fi configured) -> rolling back!");
+          delay(200);
+          esp_err_t rbErr = esp_ota_mark_app_invalid_rollback_and_reboot();
+          logEvent("OTA", "ERROR: Automatic Wi-Fi-loss rollback failed (err=%d)", (int)rbErr);
+        }
+      } else if (g_serverConfirmedOnce && g_smsPollCompletedOnce) {
+        confirmRunningOtaValid("loop_stable_server_and_sms_poll");
+      } else if (g_serverConfirmedOnce && (!g_state.modemReady || g_state.cpinStatus != "READY") &&
+                 (!g_preOtaRecordPresent || !g_preOtaHadModemSim)) {
+        confirmRunningOtaValid("loop_stable_server_ok_no_sim");
+      } else if (g_preOtaRecordPresent && g_preOtaHadModemSim && !g_cmglSucceededOnce &&
+                 loopElapsedMs >= 240000UL && !webUiActiveNow && !g_otaInProgress &&
+                 esp_ota_check_rollback_is_possible()) {
+        logEvent("OTA", "Modem/SIM did not complete AT+CMGL=4 OK within 4m after OTA (previous firmware had READY SIM) -> rolling back!");
+        delay(200);
+        esp_err_t rbErr = esp_ota_mark_app_invalid_rollback_and_reboot();
+        logEvent("OTA", "ERROR: Automatic modem-regression rollback failed (err=%d)", (int)rbErr);
+      }
     }
   }
 

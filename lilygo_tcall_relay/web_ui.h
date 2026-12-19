@@ -374,6 +374,15 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
       </form>
     </div>
 
+    <div id="ota_pending_banner" class="banner" hidden style="margin:12px 16px 0;border-color:var(--warn,#d97706);flex-wrap:wrap;gap:10px">
+      <svg class="ic" width="16" height="16"><use href="#i-info"/></svg>
+      <div class="grow sm mono" id="ota_pending_txt">OTA pending verification: automatic rollback is armed. Rebooting now will roll back to the previous firmware.</div>
+      <div class="row wrap gap-6">
+        <button type="button" class="btn btn-sm btn-primary" data-diag onclick="runOtaAction('confirm_ota')">Keep this firmware</button>
+        <button type="button" class="btn btn-sm btn-danger" id="btn_ota_rb_banner" data-diag onclick="runOtaAction('rollback_ota')">Roll back</button>
+      </div>
+    </div>
+
     <!-- OVERVIEW -->
     <section class="view" id="view-overview">
       <div class="page-body">
@@ -488,8 +497,8 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <button type="button" class="btn btn-sm btn-danger" data-diag onclick="runDiag('hard_reset',true)">
                   <svg class="ic" width="14" height="14"><use href="#i-rotate-ccw"/></svg>Hard-reset SIM800
                 </button>
-                <button type="button" class="btn btn-sm btn-danger" data-diag onclick="runDiag('reboot_esp',true)">
-                  <svg class="ic" width="14" height="14"><use href="#i-power"/></svg>Reboot
+                <button type="button" class="btn btn-sm btn-danger" id="btn_reboot_esp" data-diag onclick="runDiag('reboot_esp',true)" title="Reboot ESP32">
+                  <svg class="ic" width="14" height="14"><use href="#i-power"/></svg><span id="btn_reboot_lbl">Reboot</span>
                 </button>
               </div>
             </section>
@@ -842,12 +851,18 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
             <div class="panel-body">
               <dl class="kv">
                 <dt>Version</dt><dd class="mono" id="fw_v">—</dd>
+                <dt>Rollback state</dt><dd class="mono" id="fw_ota_state">—</dd>
                 <dt>Node ID</dt><dd class="mono" id="fw_node">—</dd>
                 <dt>Board / PMU</dt><dd class="mono" id="fw_board">—</dd>
                 <dt>OTA security</dt><dd class="mono" id="fw_sec">—</dd>
                 <dt>Free / min heap</dt><dd class="mono" id="fw_heap">—</dd>
                 <dt>Uptime</dt><dd class="mono" id="fw_up">—</dd>
               </dl>
+              <div id="fw_pending_actions" class="row wrap gap-6" hidden style="margin-top:10px;align-items:center">
+                <button type="button" class="btn btn-sm btn-primary" data-diag onclick="runOtaAction('confirm_ota')">Keep this firmware</button>
+                <button type="button" class="btn btn-sm btn-danger" id="btn_ota_rb_fw" data-diag onclick="runOtaAction('rollback_ota')">Roll back</button>
+                <span class="xs muted">Note: rebooting while pending rolls back to the previous partition.</span>
+              </div>
             </div>
             <div class="panel-sub stack gap-8">
               <div class="section-label"><span>Upload compiled firmware (.bin)</span><span class="mono" id="ota_pct"></span></div>
@@ -865,6 +880,19 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                 <input class="input mono" id="ota_url" placeholder="https://example.com/firmware/lilygo_tcall_relay.bin" aria-label="Firmware URL">
                 <button type="button" class="btn" data-diag onclick="pullOtaUrl()">Pull &amp; flash</button>
               </div>
+              <details class="xs muted" style="margin-top:4px">
+                <summary style="cursor:pointer">Advanced recovery overrides (use only with USB access at hand)</summary>
+                <div class="stack gap-6" style="margin-top:6px">
+                  <label class="row" style="gap:6px;align-items:center;cursor:pointer">
+                    <input type="checkbox" id="ota_allow_downgrade">
+                    <span>Allow downgrade (older <code>fw_seq</code> or pre-2.9.4 image)</span>
+                  </label>
+                  <label class="row" style="gap:6px;align-items:center;cursor:pointer">
+                    <input type="checkbox" id="ota_force_pending">
+                    <span>Force while <code>PENDING_VERIFY</code> (overwrites rollback fallback slot)</span>
+                  </label>
+                </div>
+              </details>
             </div>
             <div class="panel-foot">
               <span class="sm mono muted" id="ota_msg">Idle. Select a .bin image or enter a URL to flash OTA.</span>
@@ -911,7 +939,7 @@ function toast(msg) {
 
 function setBusy(v) {
   state.busy = v;
-  document.querySelectorAll('[data-diag]').forEach((b) => { b.disabled = v; });
+  document.querySelectorAll('[data-diag]').forEach((b) => { b.disabled = v || b.dataset.forceDisabled === '1'; });
 }
 
 function setDot(id, tone) {
@@ -1141,8 +1169,49 @@ async function loadStatus() {
     setText('wd_boot_ms', (d.boot_http_ready_ms ?? '—') + ' / ' + (d.boot_ntp_sync_ms ?? '—') + ' / ' + (d.boot_ws_ready_ms ?? '—') + ' ms');
     setText('wd_perf', (d.loop_last_ms ?? 0) + '/' + (d.loop_max_ms ?? 0) + ' ms · hb ' + (d.last_heartbeat_ms ?? 0) + ' ms · ws ' + (d.last_ws_connect_ms ?? 0) + ' ms');
 
-    // Firmware tab summary
-    setText('fw_v', fw);
+    // Firmware tab summary & W3 OTA rollback state
+    const fwSeqText = (d.fw_seq != null) ? (' (seq ' + d.fw_seq + ')') : '';
+    setText('fw_v', fw + fwSeqText);
+    const otaPending = Boolean(d.ota_pending_verify);
+    const rbPossible = d.ota_rollback_possible !== false;
+    const otaStEl = $('fw_ota_state');
+    if (otaStEl) {
+      otaStEl.textContent = '';
+      const tg = document.createElement('span');
+      tg.className = 'tag mono ' + (otaPending ? 'tone-warn' : 'tone-ok');
+      tg.textContent = otaPending
+        ? (rbPossible ? 'PENDING VERIFY (rollback armed)' : 'PENDING VERIFY (no fallback slot)')
+        : 'Confirmed valid';
+      otaStEl.appendChild(tg);
+    }
+    const otaBanner = $('ota_pending_banner');
+    if (otaBanner) {
+      otaBanner.hidden = !otaPending;
+      if (otaPending) {
+        setText('ota_pending_txt',
+          'OTA pending verification' + fwSeqText + ': ' +
+          (rbPossible
+            ? 'automatic rollback is armed. Rebooting now will roll back to the previous firmware.'
+            : 'no valid previous OTA partition exists for rollback.'));
+      }
+    }
+    const fwPendAct = $('fw_pending_actions');
+    if (fwPendAct) fwPendAct.hidden = !otaPending;
+    ['btn_ota_rb_banner', 'btn_ota_rb_fw'].forEach((id) => {
+      const b = $(id);
+      if (b) {
+        b.dataset.forceDisabled = rbPossible ? '' : '1';
+        b.disabled = state.busy || !rbPossible;
+      }
+    });
+    const rbLbl = $('btn_reboot_lbl');
+    if (rbLbl) rbLbl.textContent = (otaPending && rbPossible) ? 'Reboot (rolls back)' : 'Reboot';
+    const rbBtn = $('btn_reboot_esp');
+    if (rbBtn) {
+      rbBtn.title = (otaPending && rbPossible)
+        ? 'Firmware is PENDING_VERIFY: rebooting now rolls back to the previous firmware partition'
+        : 'Reboot ESP32';
+    }
     setText('fw_node', nodeId);
     setText('fw_board', rev + ' · ' + (d.pmu_type || 'Unknown'));
     setText('fw_sec', (d.signed_ota_enforced ? 'ECDSA-P256 Signed OTA ENFORCED' : 'Unsigned OTA allowed') +
@@ -1645,6 +1714,12 @@ function uploadOtaBin() {
   const xhr = new XMLHttpRequest();
   xhr.open('POST', '/api/ota/upload', true);
   xhr.setRequestHeader('X-OTA-Size', String(f.size));
+  if ($('ota_allow_downgrade') && $('ota_allow_downgrade').checked) {
+    xhr.setRequestHeader('X-OTA-Allow-Downgrade', '1');
+  }
+  if ($('ota_force_pending') && $('ota_force_pending').checked) {
+    xhr.setRequestHeader('X-OTA-Force-Pending', '1');
+  }
   xhr.upload.onprogress = (e) => {
     if (e.lengthComputable) {
       const pct = Math.round((e.loaded / e.total) * 100);
@@ -1674,14 +1749,46 @@ async function pullOtaUrl() {
   setBusy(true);
   msg.textContent = 'Downloading and flashing firmware from URL...';
   try {
+    const payload = { url };
+    if ($('ota_allow_downgrade') && $('ota_allow_downgrade').checked) payload.allow_downgrade = true;
+    if ($('ota_force_pending') && $('ota_force_pending').checked) payload.force = true;
     const r = await fetch('/api/ota/pull', {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ url })
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });
     const d = await r.json();
     msg.textContent = d.message || JSON.stringify(d);
     toast(d.ok ? 'OTA updated, rebooting' : 'OTA pull failed');
   } catch (e) {
     msg.textContent = 'Device rebooting into new firmware...';
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runOtaAction(action) {
+  if (action === 'rollback_ota' && !confirm('Roll back to the previous firmware partition and reboot now?')) {
+    return;
+  }
+  const msg = $('ota_msg');
+  setBusy(true);
+  try {
+    const r = await fetch('/api/diag', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ action })
+    });
+    const d = await r.json();
+    const rep = d.report || JSON.stringify(d);
+    if (msg) msg.textContent = rep;
+    toast(rep);
+    if (action === 'rollback_ota' && r.ok) {
+      setTimeout(() => location.reload(), 6000);
+      return;
+    }
+    loadStatus();
+  } catch (e) {
+    if (msg) msg.textContent = action === 'rollback_ota' ? 'Rolling back and rebooting...' : ('OTA action failed: ' + e);
+    toast(action === 'rollback_ota' ? 'Rolling back and rebooting' : 'OTA action failed');
   } finally {
     setBusy(false);
   }
