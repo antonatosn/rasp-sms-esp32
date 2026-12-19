@@ -87,6 +87,21 @@ jobs:
           }
           trap cleanup EXIT
 
+          # V5 & Section 7: Verify release tag matches top CHANGELOG heading AND fallback FIRMWARE_VERSION_SEQ
+          python3 - "$TAG" "$FW_SEQ" CHANGELOG.md lilygo_tcall_relay/lilygo_tcall_relay.ino <<'EOF'
+          import pathlib, re, sys
+          tag, fw_seq = sys.argv[1], int(sys.argv[2])
+          cl_text = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+          m_cl = re.search(r"^##\s+(v\d+\.\d+\.\d+)\b", cl_text, re.M)
+          assert m_cl, "Could not parse top version heading in CHANGELOG.md"
+          assert m_cl.group(1) == tag, f"Release tag {tag} does not match top CHANGELOG heading {m_cl.group(1)}"
+          ino_text = pathlib.Path(sys.argv[4]).read_text(encoding="utf-8")
+          m_seq = re.search(r"#define\s+FIRMWARE_VERSION_SEQ\s+(\d+)UL", ino_text)
+          assert m_seq, "Could not find fallback FIRMWARE_VERSION_SEQ in sketch"
+          assert int(m_seq.group(1)) == fw_seq, f"Fallback FIRMWARE_VERSION_SEQ={m_seq.group(1)} does not match tag fw_seq={fw_seq}"
+          print(f"Verified tag {tag} matches CHANGELOG.md and fallback FIRMWARE_VERSION_SEQ={fw_seq}")
+          EOF
+
           # I3 & U6: Derive FIRMWARE_VERSION and FIRMWARE_VERSION_SEQ directly from the release tag
           printf '#pragma once\n#define FIRMWARE_VERSION "%s"\n#define FIRMWARE_VERSION_SEQ %sUL\n' \
             "${TAG#v}" "$FW_SEQ" > lilygo_tcall_relay/version.h
