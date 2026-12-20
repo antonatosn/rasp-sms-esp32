@@ -490,7 +490,7 @@ int main() {
     CHECK(!pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, false, true, &incSeq, err));
   }
 
-  // 11. v2.9.8: IP5306 PMU mode validator & 80% charge-cap hysteresis
+  // 11. v2.9.8 / v2.9.9: IP5306 PMU mode validator, Y2 no-battery probe, Y4 dwell hysteresis & Home PLMN
   {
     CHECK(pdu_core::isValidPmuMode("auto"));
     CHECK(pdu_core::isValidPmuMode("no_battery"));
@@ -501,11 +501,21 @@ int main() {
     CHECK(!pdu_core::isValidPmuMode("AUTO"));
     CHECK(!pdu_core::isValidPmuMode("ups_50"));
 
+    // Y2: Floating empty connector collapses >=600 mV from >=4100 mV with R4=0xF0 -> no battery
+    CHECK(pdu_core::isIp5306FloatingNoBattery(4266, 2920, 0xF2) == true);
+    // Deeply discharged real LiPo (<3350 mV at rest, did not float at >=4100 mV) -> BATTERY PRESENT (never starved!)
+    CHECK(pdu_core::isIp5306FloatingNoBattery(3450, 3150, 0xF0) == false);
+    CHECK(pdu_core::isIp5306FloatingNoBattery(3200, 3180, 0xF0) == false);
+    // Charged real LiPo stays steady when charger pauses -> BATTERY PRESENT
+    CHECK(pdu_core::isIp5306FloatingNoBattery(4219, 4216, 0x00) == false);
+    // High reading with small sag -> BATTERY PRESENT
+    CHECK(pdu_core::isIp5306FloatingNoBattery(4150, 3900, 0xF0) == false);
+
     // Non-cap mode always enables charger
     CHECK(pdu_core::ip5306NextChargerState(false, 4250, false) == true);
     CHECK(pdu_core::ip5306NextChargerState(true, 4250, false) == true);
 
-    // 80% cap hysteresis: stop at >=4020, hold deadband 3921..4019, resume at <=3920
+    // 80% cap hysteresis (after min dwell): stop >=4020, hold 3921..4019, resume <=3920
     CHECK(pdu_core::ip5306NextChargerState(true, 4020, true) == false);
     CHECK(pdu_core::ip5306NextChargerState(true, 4150, true) == false);
     CHECK(pdu_core::ip5306NextChargerState(false, 4000, true) == false);
@@ -514,6 +524,16 @@ int main() {
     CHECK(pdu_core::ip5306NextChargerState(true, 4019, true) == true);
     CHECK(pdu_core::ip5306NextChargerState(false, 3920, true) == true);
     CHECK(pdu_core::ip5306NextChargerState(false, 3600, true) == true);
+
+    // Y4: Min dwell suppresses chatter within 10m, except immediate safety cutoff >=4120 mV
+    CHECK(pdu_core::ip5306NextChargerState(false, 3900, true, 5000UL, 600000UL) == false);
+    CHECK(pdu_core::ip5306NextChargerState(true, 4050, true, 5000UL, 600000UL) == true);
+    CHECK(pdu_core::ip5306NextChargerState(true, 4120, true, 5000UL, 600000UL) == false);
+
+    // Home PLMN extraction for CREG=0,3 recovery
+    CHECK(pdu_core::extractHomePlmn("202053024325685") == "20205");
+    CHECK(pdu_core::extractHomePlmn("20205").empty());
+    CHECK(pdu_core::extractHomePlmn("20205302432568A").empty());
   }
 
   // 12. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)

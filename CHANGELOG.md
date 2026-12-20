@@ -2,6 +2,24 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.9
+
+### IP5306 PMU Hardening, Rollback & Flasher Manifest Fixes (`Y1–Y7`, `X1/X3/X4`) + `CREG=0,3` Recovery
+- **Web Flasher Manifest Generated in Release Pipeline (`Y1`)**:
+  - `release.yml` now produces a verified `rasp-sms-esp32_<tag>_flasher_manifest.json` release asset (4 `parts[]` with offsets, sizes, SHA-256 checksums, `app_path`, `merged_path`, and `ota_public_key_sha256`) alongside the compact `_manifest.json` so Web Serial Upgrade / Clean Install deployments stay in sync automatically.
+- **IP5306 Floating-Pin No-Battery Detection & 80% Cap Hardening (`Y2–Y6`)**:
+  - **`Y2`**: `auto` / `ups_80*` battery probing now runs an idempotent 200 ms ON → 350 ms OFF check and classifies "no battery" **only** on the floating-connector collapse signature (`adcOn >= 4100 mV`, `adcOn - adcOff >= 600 mV`, `R4=0xF0`) — deeply discharged real LiPos (`< 3350 mV`) stay on charge. Added a 30-min periodic re-probe in no-battery state and exposed probe readings in the Full SIM Diagnostic report.
+  - **`Y3` & `Y4`**: Re-reads `IP5306_REG_READ0` 25 ms after resuming charge (eliminating false `USB power LOST` events), verifies resting OCV via a 250 ms pause before pausing charge at `4020 mV`, and enforces a 10-min minimum dwell between state transitions (with immediate `>= 4120 mV` safety cutoff).
+  - **`Y5` & `Y6`**: Clears `g_ip5306NoBatteryDetected` when leaving `no_battery` on non-ADC boards; leaves `CHG_CTL0` (`0x20`) and `CHG_CTL2` (`0x22`) untouched in `auto`/`ups_100` (saving and restoring the chip's original register values only when entering/leaving 80% modes).
+- **HTTP Fallback No-Duplicate-POST (`Y7`)**:
+  - `sendHttpJsonToIp()` returns `-3` on post-send response timeout (separate from connect `-1` / write `-2` failures), so `httpPostJson()` only falls back to the alternate address family when the request was not completely transmitted.
+- **OTA Rollback Performance & Pre-OTA Snapshot Hardening (`X1`, `X3`, `X4` & Section 7)**:
+  - Cached `esp_ota_check_rollback_is_possible()` once at boot (`X1`, eliminating repeated 1.45 MB flash re-hashing on every heartbeat/status poll).
+  - Pre-OTA NVS snapshot now records `had_cmgl_ok` (`X3`, matching the new image's `AT+CMGL=4` check) and `target_seq` (`X4`, ignoring stale records if a different build booted).
+  - Guarded failed automatic rollback against per-loop retries, checked AP clients on the modem rollback branch, rate-limited failed `AT+CMGL=4` log lines (60 s), called `recoverI2CBus()` in the 2-min PMU re-probe, hid `pmu_mode` in the Web UI on non-IP5306 boards, unchecked OTA override boxes after submit, and renamed the I²C low label to `bus-low (SDA/SCL held LOW)`.
+- **Cellular `CREG=0,3` (Registration Denied) Home-PLMN Recovery**:
+  - When SIM800 reports `CREG=*,3`, the cellular watchdog tries explicit Home-PLMN selection (`AT+COPS=1,2,"<imsi[:5]>"`, falling back to `AT+COPS=0`) before escalating to `AT+CFUN=1,1` / hard reset.
+
 ## v2.9.8
 
 ### Smart IP5306 PMU Modes: Auto No-Battery Detection, 80% Charge Cap & Cold-Reset Option

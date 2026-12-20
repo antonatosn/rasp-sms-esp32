@@ -799,13 +799,13 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                     <option value="14">v1.4 (AXP192 PMU)</option>
                   </select>
                 </div>
-                <div class="field">
+                <div class="field" id="cf_pmu_mode_wrap">
                   <label for="cf_pmu_mode">IP5306 power / battery mode</label>
                   <select class="select" id="cf_pmu_mode">
                     <option value="auto">Auto-detect battery (recommended)</option>
                     <option value="no_battery">USB Mains only (no battery, charger off)</option>
-                    <option value="ups_80">Battery UPS + 80% charge cap (4.02 V)</option>
-                    <option value="ups_80_cold_reset">Battery 80% cap + cold-reset on USB cut</option>
+                    <option value="ups_80">Battery UPS + 80% charge cap (4.02 V, needs GPIO35 ADC)</option>
+                    <option value="ups_80_cold_reset">Battery 80% cap + cold-reset on USB cut (needs GPIO35 ADC)</option>
                     <option value="ups_100">Battery UPS + 100% full charge</option>
                   </select>
                 </div>
@@ -1224,6 +1224,8 @@ async function loadStatus() {
     }
     setText('fw_node', nodeId);
     setText('fw_board', rev + ' · ' + (d.pmu_type || 'Unknown'));
+    const pmuModeWrap = $('cf_pmu_mode_wrap');
+    if (pmuModeWrap) pmuModeWrap.hidden = !String(d.pmu_type || '').startsWith('IP5306 (v1.3)');
     setText('fw_sec', (d.signed_ota_enforced ? 'ECDSA-P256 Signed OTA ENFORCED' : 'Unsigned OTA allowed') +
       ' · ArduinoOTA ' + (d.arduino_ota_enabled ? 'active (:3232)' : 'disabled'));
     setText('fw_heap', fmtKb(d.free_heap) + ' / ' + fmtKb(d.min_free_heap));
@@ -1742,6 +1744,8 @@ function uploadOtaBin() {
   };
   xhr.onload = () => {
     setBusy(false);
+    if ($('ota_allow_downgrade')) $('ota_allow_downgrade').checked = false;
+    if ($('ota_force_pending')) $('ota_force_pending').checked = false;
     const ok = xhr.status === 200;
     msg.textContent = ok ? 'OTA complete. Rebooting ESP32...' : ('OTA failed: ' + xhr.responseText);
     toast(ok ? 'OTA complete, rebooting' : 'OTA upload failed');
@@ -1749,6 +1753,8 @@ function uploadOtaBin() {
   };
   xhr.onerror = () => {
     setBusy(false);
+    if ($('ota_allow_downgrade')) $('ota_allow_downgrade').checked = false;
+    if ($('ota_force_pending')) $('ota_force_pending').checked = false;
     msg.textContent = 'Upload connection closed (device may be rebooting).';
   };
   xhr.send(fd);
@@ -1773,6 +1779,8 @@ async function pullOtaUrl() {
   } catch (e) {
     msg.textContent = 'Device rebooting into new firmware...';
   } finally {
+    if ($('ota_allow_downgrade')) $('ota_allow_downgrade').checked = false;
+    if ($('ota_force_pending')) $('ota_force_pending').checked = false;
     setBusy(false);
   }
 }
@@ -1823,7 +1831,6 @@ async function runNetDiag(action) {
   } finally {
     setBusy(false);
   }
-}
 
 async function runDiag(action, fromOverview) {
   const out = $('diag_out');

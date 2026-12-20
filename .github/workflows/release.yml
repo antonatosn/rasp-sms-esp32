@@ -325,6 +325,60 @@ jobs:
             --argjson merged_size "$merged_size" \
             '{version: $version, fw_seq: $fw_seq, signed_ota: $signed_ota, app_bin: $app_bin, app_size: $app_size, app_sha256: $app_sha256, merged_bin: $merged_bin, merged_size: $merged_size, merged_sha256: $merged_sha256}' \
             > "dist/rasp-sms-esp32_${TAG}_manifest.json"
+          bl_sha="$(sha256sum build_out/lilygo_tcall_relay.ino.bootloader.bin | awk '{print $1}')"
+          bl_size="$(stat -c%s build_out/lilygo_tcall_relay.ino.bootloader.bin)"
+          pt_sha="$(sha256sum build_out/lilygo_tcall_relay.ino.partitions.bin | awk '{print $1}')"
+          pt_size="$(stat -c%s build_out/lilygo_tcall_relay.ino.partitions.bin)"
+          ba_sha="$(sha256sum build_out/boot_app0.bin | awk '{print $1}')"
+          ba_size="$(stat -c%s build_out/boot_app0.bin)"
+          pub_sha=""
+          if [ -f "dist/rasp-sms-esp32_${TAG}_ota_public_key.pem" ]; then
+            pub_sha="$(sha256sum "dist/rasp-sms-esp32_${TAG}_ota_public_key.pem" | awk '{print $1}')"
+          fi
+          built_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n \
+            --arg version "${TAG#v}" \
+            --argjson fw_seq "$FW_SEQ" \
+            --arg release_tag "$TAG" \
+            --arg target "LILYGO T-Call ESP32 (SIM800L, min_spiffs 4MB)" \
+            --arg built_utc "$built_utc" \
+            --argjson signed_ota "$SIGNED_OTA" \
+            --arg app_bin "rasp-sms-esp32_${TAG}_ota.bin" \
+            --arg app_sha256 "$app_sha" \
+            --argjson app_size "$app_size" \
+            --arg merged_bin "rasp-sms-esp32_${TAG}_merged.bin" \
+            --arg merged_sha256 "$merged_sha" \
+            --argjson merged_size "$merged_size" \
+            --arg pub_sha "$pub_sha" \
+            --arg bl_sha "$bl_sha" --argjson bl_size "$bl_size" \
+            --arg pt_sha "$pt_sha" --argjson pt_size "$pt_size" \
+            --arg ba_sha "$ba_sha" --argjson ba_size "$ba_size" \
+            '{
+              version: $version,
+              fw_seq: $fw_seq,
+              release_tag: $release_tag,
+              target: $target,
+              built_utc: $built_utc,
+              signed_ota: $signed_ota,
+              app_bin: $app_bin,
+              app_path: "/firmware/lilygo_tcall_relay.bin",
+              app_size: $app_size,
+              app_sha256: $app_sha256,
+              merged_bin: $merged_bin,
+              merged_path: "/firmware/lilygo_tcall_relay.merged.bin",
+              merged_size: $merged_size,
+              merged_sha256: $merged_sha256,
+              ota_public_key_path: (if $pub_sha != "" then "/firmware/ota_public_key.pem" else null end),
+              ota_public_key_sha256: (if $pub_sha != "" then $pub_sha else null end),
+              parts: [
+                {offset: 4096,  label: "Bootloader",               path: "/firmware/lilygo_tcall_relay.bootloader.bin", size: $bl_size, sha256: $bl_sha},
+                {offset: 32768, label: "Partitions (min_spiffs)",  path: "/firmware/lilygo_tcall_relay.partitions.bin", size: $pt_size, sha256: $pt_sha},
+                {offset: 57344, label: "boot_app0 (OTA data)",     path: "/firmware/boot_app0.bin",                     size: $ba_size, sha256: $ba_sha},
+                {offset: 65536, label: (if $signed_ota then "App Firmware (signed)" else "App Firmware" end), path: "/firmware/lilygo_tcall_relay.bin", size: $app_size, sha256: $app_sha}
+              ]
+            }' > "dist/rasp-sms-esp32_${TAG}_flasher_manifest.json"
+          jq -e '(.parts | length) == 4 and (.parts | all(.sha256 | test("^[0-9a-f]{64}$"))) and (.app_path == "/firmware/lilygo_tcall_relay.bin")' \
+            "dist/rasp-sms-esp32_${TAG}_flasher_manifest.json" > /dev/null
           cp build_out/*.bin "stage/rasp-sms-esp32_${TAG}/"
           if [[ "$SIGNED_OTA" == "true" ]]; then
             cp "dist/rasp-sms-esp32_${TAG}_ota.bin" "stage/rasp-sms-esp32_${TAG}/"
