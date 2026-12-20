@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20908UL
+  #define FIRMWARE_VERSION_SEQ 20909UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -299,14 +299,18 @@ static bool             g_otaInProgress = false;
 static bool             g_otaUploadAuthed = false;
 static String           g_otaUploadError = "";
 static bool             g_otaPendingVerify = false;
+static bool             g_otaRollbackPossible = false;
+static bool             g_autoRollbackAttempted = false;
 static bool             g_serverConfirmedOnce = false;
 static bool             g_smsPollCompletedOnce = false;
 static bool             g_cmglSucceededOnce = false;
+static unsigned long    g_lastCmglFailLogMs = 0;
 static unsigned long    g_firstLoopMs = 0;
 static bool             g_preOtaRecordPresent = false;
 static bool             g_preOtaHadWifi = false;
 static bool             g_preOtaHadModemSim = false;
 static uint32_t         g_preOtaFromSeq = 0;
+static uint32_t         g_otaUploadIncSeq = 0;
 static void             confirmRunningOtaValid(const char* reason);
 static void             initArduinoOTA();
 static uint8_t          g_otaUploadHdrBuf[pdu_core::kOtaHeaderCheckBytes];
@@ -419,9 +423,19 @@ static unsigned long    g_lastSmsPollMs          = 0;
 static unsigned long    g_lastPmuPollMs          = 0;
 static unsigned long    g_lastPmuReprobeMs       = 0;
 static unsigned long    g_lastIp5306VinProbeMs   = 0;
+static unsigned long    g_lastIp5306NoBatReprobeMs = 0;
+static unsigned long    g_lastIp5306Cap80ToggleMs  = 0;
+static unsigned long    g_lastIp5306OcvCheckMs     = 0;
 static bool             g_ip5306NoBatteryDetected= false;
 static bool             g_ip5306ChargerDesired   = true;
 static bool             g_ip5306WantBoostAfterVin= true;
+static bool             g_ip5306ChgRegsModified  = false;
+static uint8_t          g_ip5306OrigChg0         = 0;
+static uint8_t          g_ip5306OrigChg2         = 0;
+static bool             g_ip5306ProbeDone        = false;
+static int              g_ip5306ProbeOnMv        = 0;
+static int              g_ip5306ProbeOffMv       = 0;
+static uint8_t          g_ip5306ProbeR4          = 0;
 static bool             g_prevPowerStateInit     = false;
 static bool             g_prevUsbPower           = true;
 static bool             g_prevCharging           = false;
@@ -1510,11 +1524,20 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
 
   if (isNoBatMode) {
     g_ip5306NoBatteryDetected = true;
-  } else if (mode == "ups_100") {
+  } else if (mode == "ups_100" || !g_state.adcBatValid) {
+    // Y5: Clear stale no-battery flag when switching away from no_battery on boards without GPIO35 ADC
     g_ip5306NoBatteryDetected = false;
   } else if (runNoBatProbe && g_state.adcBatValid) {
-    // Briefly disable charger (SYS_CTL0 bit 4 = 0) for 350ms to distinguish a real LiPo cell
-    // (holds voltage steady) from an empty JST pin floating on the IP5306 charger output (drops >700mV).
+    // Y2: Idempotent floating-connector probe: turn charger ON for 200ms (read adcOn), then OFF for 350ms
+    // (read adcOff + READ4). Only a floating empty pin (>=4100 mV ON, >=600 mV drop OFF, R4=0xF0) counts as
+    // no battery; a deeply discharged real LiPo never floats >=4100 mV and stays on charge.
+    writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, ctl0 | 0x37U);
+    for (int i = 0; i < 4; i++) {
+      feedWatchdog();
+      delay(50);
+    }
+    int adcOn = readBatteryAdcMv();
+
     uint8_t probeCtl0 = (ctl0 | 0x27U) & (uint8_t)~0x10U;
     writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, probeCtl0);
     for (int i = 0; i < 7; i++) {
@@ -1524,12 +1547,17 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
     int adcOff = readBatteryAdcMv();
     uint8_t r78Off = 0;
     readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ4, r78Off);
-    bool noBat = (adcOff < 3350) || ((adcRef - adcOff) >= 600 && (r78Off & 0xF0U) == 0xF0U);
+
+    bool noBat = pdu_core::isIp5306FloatingNoBattery(adcOn, adcOff, r78Off);
     g_ip5306NoBatteryDetected = noBat;
-    int adcOnSaved = adcRef;
+    g_ip5306ProbeDone         = true;
+    g_ip5306ProbeOnMv         = adcOn;
+    g_ip5306ProbeOffMv        = adcOff;
+    g_ip5306ProbeR4           = r78Off;
+    g_lastIp5306NoBatReprobeMs = millis();
     if (!noBat) adcRef = adcOff;
     logEvent("PMU", "IP5306 battery probe (mode=%s): on=%dmV off=%dmV R4=0x%02X -> %s",
-             mode.c_str(), adcOnSaved, adcOff, r78Off,
+             mode.c_str(), adcOn, adcOff, r78Off,
              noBat ? "NO BATTERY (charger off)" : "BATTERY PRESENT");
   }
 
@@ -1540,23 +1568,26 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
     wantCharger = false;
     wantBoostAfterVin = false;
   } else if (isCap80) {
-    // Hardware safety cap: 4.14V cutoff (CHG_CTL0[1:0]=00) + 0mV compensation (CHG_CTL2[1:0]=00)
+    // Y6: Save original chip CHG_CTL0/CHG_CTL2 values once before lowering hardware safety ceiling to 4.14V/0mV
     uint8_t chg0 = 0, chg2 = 0;
-    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0)) {
-      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0 & (uint8_t)~0x03U);
+    bool ok0 = readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0);
+    bool ok2 = readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2);
+    if (!g_ip5306ChgRegsModified && ok0 && ok2) {
+      g_ip5306OrigChg0 = chg0;
+      g_ip5306OrigChg2 = chg2;
+      g_ip5306ChgRegsModified = true;
     }
-    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2)) {
-      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2 & (uint8_t)~0x03U);
-    }
-    wantCharger = pdu_core::ip5306NextChargerState(g_ip5306ChargerDesired, adcRef, true);
+    if (ok0) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0 & (uint8_t)~0x03U);
+    if (ok2) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2 & (uint8_t)~0x03U);
+    wantCharger = g_state.adcBatValid
+                      ? pdu_core::ip5306NextChargerState(g_ip5306ChargerDesired, adcRef, true)
+                      : true;
   } else {
-    // Restore standard 4.17V + 28mV compensation defaults for full-charge UPS modes
-    uint8_t chg0 = 0, chg2 = 0;
-    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0)) {
-      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, (chg0 & (uint8_t)~0x03U) | 0x01U);
-    }
-    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2)) {
-      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, (chg2 & (uint8_t)~0x03U) | 0x02U);
+    // Y6: Leave CHG_CTL0/CHG_CTL2 untouched in auto/ups_100 unless an 80% mode modified them earlier
+    if (g_ip5306ChgRegsModified) {
+      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, g_ip5306OrigChg0);
+      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, g_ip5306OrigChg2);
+      g_ip5306ChgRegsModified = false;
     }
     wantCharger = true;
   }
@@ -1714,7 +1745,7 @@ static void initPMU() {
   if (busIdle) {
     g_state.i2cFound = scanI2CBus();
   } else {
-    g_state.i2cFound = "bus-low (no pull-up/idle)";
+    g_state.i2cFound = "bus-low (SDA/SCL held LOW)";
   }
   logEvent("I2C", "Bus scan (SDA=%d SCL=%d): %s", I2C_SDA, I2C_SCL, g_state.i2cFound.c_str());
 
@@ -1834,11 +1865,16 @@ static bool readPMUBattery(bool trackTransitions) {
         g_state.adcBatMv = adcMv;
       }
 
-      // Auto-detect hot-plugged battery when previously in no-battery state
-      if (g_ip5306NoBatteryDetected && (isAutoMode || isCap80) && g_state.adcBatValid && adcMv >= 3450) {
-        g_ip5306NoBatteryDetected = false;
-        logEvent("PMU", "Battery detected (%dmV) -> switching IP5306 out of no-battery mode", adcMv);
-        configureIP5306Ups(false);
+      // Auto-detect hot-plugged battery when previously in no-battery state (instant for >=3450mV,
+      // plus periodic 30m floating-pin re-probe in auto/cap80 to catch deeply discharged newly fitted cells)
+      if (g_ip5306NoBatteryDetected && (isAutoMode || isCap80) && g_state.adcBatValid) {
+        if (adcMv >= 3450) {
+          g_ip5306NoBatteryDetected = false;
+          logEvent("PMU", "Battery detected (%dmV) -> switching IP5306 out of no-battery mode", adcMv);
+          configureIP5306Ups(false);
+        } else if (millis() - g_lastIp5306NoBatReprobeMs >= 1800000UL) {
+          configureIP5306Ups(true);
+        }
       }
 
       if (isNoBatMode || (g_ip5306NoBatteryDetected && (isAutoMode || isCap80))) {
@@ -1850,7 +1886,7 @@ static bool readPMUBattery(bool trackTransitions) {
         g_state.batteryPct     = 0;
         g_state.powerSource    = "USB Mains (No Battery)";
       } else if (isCap80 && g_state.adcBatValid) {
-        // Software 80% charge cap hysteresis (stop >=4020 mV, resume <=3920 mV)
+        // Y3 & Y4: Software 80% charge cap with 10m minimum dwell and resting-OCV verification
         if (!g_ip5306ChargerDesired && adcMv < 3350) {
           g_ip5306NoBatteryDetected = true;
           logEvent("PMU", "Battery removed while in %s (%dmV) -> disabling charger",
@@ -1864,12 +1900,48 @@ static bool readPMUBattery(bool trackTransitions) {
           g_state.batteryPct     = 0;
           g_state.powerSource    = "USB Mains (No Battery)";
         } else {
-          bool nextChg = pdu_core::ip5306NextChargerState(g_ip5306ChargerDesired, adcMv, true);
+          unsigned long nowMs = millis();
+          uint32_t dwellElapsed = (g_lastIp5306Cap80ToggleMs == 0)
+                                      ? 600000UL
+                                      : (uint32_t)(nowMs - g_lastIp5306Cap80ToggleMs);
+          bool nextChg = g_ip5306ChargerDesired;
+          int evalMv = adcMv;
+
+          if (g_ip5306ChargerDesired) {
+            // While charging, measure resting OCV (250ms charger pause, at most every 30s) when >=4020mV
+            if ((adcMv >= 4120) ||
+                (adcMv >= 4020 && dwellElapsed >= 600000UL &&
+                 (g_lastIp5306OcvCheckMs == 0 || (nowMs - g_lastIp5306OcvCheckMs >= 30000UL)))) {
+              g_lastIp5306OcvCheckMs = nowMs;
+              uint8_t curCtl0 = g_state.ip5306Ctl0;
+              writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 & (uint8_t)~0x10U);
+              for (int i = 0; i < 5; i++) {
+                feedWatchdog();
+                delay(50);
+              }
+              evalMv = readBatteryAdcMv();
+              nextChg = pdu_core::ip5306NextChargerState(true, evalMv, true, dwellElapsed, 600000UL);
+              if (nextChg) {
+                // Resting OCV still below 4020mV (was I_chg * R_int) -> immediately restore charger
+                writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 | 0x10U);
+              }
+            }
+          } else {
+            nextChg = pdu_core::ip5306NextChargerState(false, adcMv, true, dwellElapsed, 600000UL);
+          }
+
           if (nextChg != g_ip5306ChargerDesired) {
             g_ip5306ChargerDesired = nextChg;
+            g_lastIp5306Cap80ToggleMs = nowMs;
             configureIP5306Ups(false);
-            logEvent("PMU", "80%% charge cap (%s): %s at %dmV",
-                     g_cfg.pmuMode.c_str(), nextChg ? "resuming charge" : "pausing charge", adcMv);
+            // Y3: Wait 25ms and re-read READ0 after re-enabling charger so bit 3 reflects live USB state
+            if (nextChg) {
+              delay(25);
+              readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, r70);
+              g_state.ip5306Read0 = r70;
+            }
+            logEvent("PMU", "80%% charge cap (%s): %s at %dmV (OCV)",
+                     g_cfg.pmuMode.c_str(), nextChg ? "resuming charge" : "pausing charge", evalMv);
           }
 
           bool usbPresent = true;
@@ -1877,7 +1949,6 @@ static bool readPMUBattery(bool trackTransitions) {
             usbPresent = (r70 & 0x08U) != 0;
           } else if (g_ip5306WantBoostAfterVin) {
             // When Charger Enable=0, READ0 bit3 reads 0 even on USB; do a brief 25ms probe every 30s
-            unsigned long nowMs = millis();
             if (g_lastIp5306VinProbeMs == 0 || (nowMs - g_lastIp5306VinProbeMs >= 30000UL)) {
               g_lastIp5306VinProbeMs = nowMs;
               uint8_t curCtl0 = g_state.ip5306Ctl0;
@@ -1895,8 +1966,8 @@ static bool readPMUBattery(bool trackTransitions) {
 
           g_state.usbPower       = usbPresent;
           g_state.batteryPresent = true;
-          g_state.batteryMv      = adcMv;
-          g_state.batteryPct     = lipoMvToPct(adcMv);
+          g_state.batteryMv      = evalMv;
+          g_state.batteryPct     = lipoMvToPct(evalMv);
           g_state.charging       = usbPresent && g_ip5306ChargerDesired;
           g_state.batteryFull    = usbPresent && !g_ip5306ChargerDesired;
           if (!usbPresent) {
@@ -2737,12 +2808,26 @@ static void runModemWatchdogSupervisor() {
       uint32_t waitedMin = g_cellResetBackoffMs / 60000UL;
       g_cellResetBackoffMs = (g_cellResetBackoffMs >= 1800000UL) ? 3600000UL : (g_cellResetBackoffMs * 2UL);
       if (g_totalCellResets % 2 == 1) {
-        g_lastWatchdogEvent = "Cellular Unregistered >" + String(waitedMin) + "m -> AT+CFUN=1,1 Radio Reset";
-        logEvent("WDT", "Cellular unregistered >%lum -> AT+CFUN=1,1 (next backoff %lum)",
-                 (unsigned long)waitedMin, (unsigned long)(g_cellResetBackoffMs / 60000UL));
-        sendAT("AT+CFUN=1,1", 5000);
-        delayFeedWdt(4000);
-        initSim800Modem();
+        // v2.9.9: If SIM800 reports Registration Denied (CREG=*,3), try explicit Home-PLMN select first
+        std::string homePlmn = pdu_core::extractHomePlmn(std::string(g_state.imsi.c_str(), g_state.imsi.length()));
+        if (g_state.cregRaw.endsWith(",3") && !homePlmn.empty()) {
+          g_lastWatchdogEvent = "CREG Denied (0,3) >" + String(waitedMin) + "m -> Home PLMN " + String(homePlmn.c_str());
+          logEvent("WDT", "Cellular CREG=%s >%lum -> forcing Home PLMN %s then AT+COPS=0 fallback",
+                   g_state.cregRaw.c_str(), (unsigned long)waitedMin, homePlmn.c_str());
+          String copsResp = sendAT(String("AT+COPS=1,2,\"") + String(homePlmn.c_str()) + "\"", 12000);
+          if (copsResp.indexOf("OK") < 0) {
+            sendAT("AT+COPS=0", 8000);
+          }
+          delayFeedWdt(2000);
+          refreshModemTelemetry();
+        } else {
+          g_lastWatchdogEvent = "Cellular Unregistered >" + String(waitedMin) + "m -> AT+CFUN=1,1 Radio Reset";
+          logEvent("WDT", "Cellular unregistered >%lum -> AT+CFUN=1,1 (next backoff %lum)",
+                   (unsigned long)waitedMin, (unsigned long)(g_cellResetBackoffMs / 60000UL));
+          sendAT("AT+CFUN=1,1", 5000);
+          delayFeedWdt(4000);
+          initSim800Modem();
+        }
       } else {
         hardResetSim800("Cellular Unregistered >" + String(waitedMin) + "m (CREG=" + g_state.cregRaw + ")");
       }
@@ -3428,7 +3513,9 @@ static int sendHttpJsonToIp(const IPAddress& ip, uint16_t port, const String& ho
     }
   }
 
-  int code = -2;
+  // Y7: Distinguish pre-completion write failure (-2) from post-send response timeout (-3)
+  // so httpPostJson() never re-POSTs an already-transmitted event on a slow backend reply.
+  int code = writeOk ? -3 : -2;
   if (writeOk) {
     unsigned long start = millis();
     String headers;
@@ -3477,7 +3564,9 @@ static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
   }
 
   int code = sendHttpJsonToIp(primaryIp, port, host, path, isSecure, jsonPayload);
-  if (code < 0 && hasFallback) {
+  // Y7: Fall back to the alternate address family only when connect (-1) or write (-2) failed,
+  // never on response timeout (-3) after the full POST was already sent.
+  if ((code == -1 || code == -2) && hasFallback) {
     logEvent("HTTP", "Primary %s failed (%d); falling back to %s",
              primaryIp.toString().c_str(), code, fallbackIp.toString().c_str());
     code = sendHttpJsonToIp(fallbackIp, port, host, path, isSecure, jsonPayload);
@@ -3515,9 +3604,9 @@ extern "C" bool verifyRollbackLater() {
   return true;
 }
 
-// W1: Record pre-OTA capability snapshot right before rebooting into a newly flashed OTA image
-// so the next boot knows whether Wi-Fi SSID and modem+SIM were previously working.
-static void savePreOtaCapabilityRecord() {
+// W1, X3 & X4: Record pre-OTA capability snapshot right before rebooting into a newly flashed OTA image.
+// Stores had_cmgl_ok (matching what the new image checks) and target_seq (tying the record to the update).
+static void savePreOtaCapabilityRecord(uint32_t targetSeq = 0) {
   nvs_handle_t h = 0;
   esp_err_t err = nvs_open("tcall_ota", NVS_READWRITE, &h);
   if (err != ESP_OK) {
@@ -3525,48 +3614,60 @@ static void savePreOtaCapabilityRecord() {
     return;
   }
   const uint8_t hadWifi = g_cfg.wifiSsid.isEmpty() ? 0U : 1U;
-  const uint8_t hadModemSim = (g_state.modemReady && g_state.cpinStatus == "READY") ? 1U : 0U;
+  const uint8_t hadCmglOk = g_cmglSucceededOnce ? 1U : 0U;
   const uint32_t fromSeq = getRunningFirmwareSeq();
   esp_err_t e1 = nvs_set_u8(h, "valid", 1U);
   esp_err_t e2 = nvs_set_u8(h, "had_wifi", hadWifi);
-  esp_err_t e3 = nvs_set_u8(h, "had_modem_sim", hadModemSim);
-  esp_err_t e4 = nvs_set_u32(h, "from_seq", fromSeq);
-  esp_err_t ec = (e1 == ESP_OK && e2 == ESP_OK && e3 == ESP_OK && e4 == ESP_OK) ? nvs_commit(h) : ESP_FAIL;
+  esp_err_t e3 = nvs_set_u8(h, "had_cmgl_ok", hadCmglOk);
+  esp_err_t e4 = nvs_set_u8(h, "had_modem_sim", hadCmglOk);
+  esp_err_t e5 = nvs_set_u32(h, "from_seq", fromSeq);
+  esp_err_t e6 = nvs_set_u32(h, "target_seq", targetSeq);
+  esp_err_t ec = (e1 == ESP_OK && e2 == ESP_OK && e3 == ESP_OK &&
+                  e4 == ESP_OK && e5 == ESP_OK && e6 == ESP_OK) ? nvs_commit(h) : ESP_FAIL;
   nvs_close(h);
   if (ec == ESP_OK) {
-    logEvent("OTA", "Saved pre-OTA capability record (from_seq=%lu, had_wifi=%u, had_modem_sim=%u)",
-             (unsigned long)fromSeq, (unsigned)hadWifi, (unsigned)hadModemSim);
+    logEvent("OTA", "Saved pre-OTA capability record (from_seq=%lu, target_seq=%lu, had_wifi=%u, had_cmgl_ok=%u)",
+             (unsigned long)fromSeq, (unsigned long)targetSeq, (unsigned)hadWifi, (unsigned)hadCmglOk);
   } else {
     logEvent("OTA", "WARNING: Failed saving pre-OTA capability record (err=%d)", (int)ec);
   }
 }
 
-// U8 & W1: OTA Rollback State Tracking & Pre-OTA Record Consumption
+// U8, W1, X1, X3 & X4: OTA Rollback State Tracking & Pre-OTA Record Consumption
 static void initOtaRollbackState() {
   const esp_partition_t* running = esp_ota_get_running_partition();
   esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
   if (running && esp_ota_get_state_partition(running, &otaState) == ESP_OK) {
     g_otaPendingVerify = (otaState == ESP_OTA_IMG_PENDING_VERIFY);
   }
+  // X1: Cache rollback availability once at boot (esp_ota_check_rollback_is_possible hashes the previous app)
+  g_otaRollbackPossible = esp_ota_check_rollback_is_possible();
 
   // Consume one-shot pre-OTA capability record (zero flash writes on ordinary boots)
   nvs_handle_t h = 0;
   if (nvs_open("tcall_ota", NVS_READONLY, &h) == ESP_OK) {
     uint8_t valid = 0, hadWifi = 0, hadModemSim = 0;
-    uint32_t fromSeq = 0;
+    uint32_t fromSeq = 0, targetSeq = 0;
     const bool ok = (nvs_get_u8(h, "valid", &valid) == ESP_OK && valid == 1U);
     if (ok) {
       nvs_get_u8(h, "had_wifi", &hadWifi);
-      nvs_get_u8(h, "had_modem_sim", &hadModemSim);
+      if (nvs_get_u8(h, "had_cmgl_ok", &hadModemSim) != ESP_OK) {
+        nvs_get_u8(h, "had_modem_sim", &hadModemSim); // Backward compat for upgrades from 2.9.6-2.9.8
+      }
       nvs_get_u32(h, "from_seq", &fromSeq);
+      nvs_get_u32(h, "target_seq", &targetSeq);
     }
     nvs_close(h);
     if (ok) {
-      if (g_otaPendingVerify) {
+      const bool targetMatches = (targetSeq == 0 || targetSeq == getRunningFirmwareSeq());
+      if (g_otaPendingVerify && targetMatches) {
         g_preOtaRecordPresent = true;
         g_preOtaHadWifi = (hadWifi != 0);
         g_preOtaHadModemSim = (hadModemSim != 0);
         g_preOtaFromSeq = fromSeq;
+      } else if (g_otaPendingVerify && !targetMatches) {
+        logEvent("OTA", "Ignoring stale pre-OTA record (target_seq=%lu != running seq=%lu)",
+                 (unsigned long)targetSeq, (unsigned long)getRunningFirmwareSeq());
       }
       nvs_handle_t hw = 0;
       if (nvs_open("tcall_ota", NVS_READWRITE, &hw) == ESP_OK) {
@@ -3580,7 +3681,7 @@ static void initOtaRollbackState() {
   if (g_otaPendingVerify) {
     Serial.println("[OTA] Running image is PENDING_VERIFY (automatic bootloader rollback armed)");
     if (g_preOtaRecordPresent) {
-      logEvent("OTA", "Running firmware is PENDING_VERIFY (from_seq=%lu, prev_wifi=%d, prev_modem_sim=%d)",
+      logEvent("OTA", "Running firmware is PENDING_VERIFY (from_seq=%lu, prev_wifi=%d, prev_cmgl_ok=%d)",
                (unsigned long)g_preOtaFromSeq, g_preOtaHadWifi ? 1 : 0, g_preOtaHadModemSim ? 1 : 0);
     } else {
       logEvent("OTA", "Running firmware is PENDING_VERIFY (automatic rollback armed until confirmed healthy)");
@@ -3593,6 +3694,7 @@ static void confirmRunningOtaValid(const char* reason) {
   esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
   if (err == ESP_OK) {
     g_otaPendingVerify = false;
+    g_otaRollbackPossible = false;
     Serial.printf("[OTA] Confirmed running firmware valid (%s) - rollback cancelled\n", reason);
     logEvent("OTA", "Confirmed running firmware valid (%s) - rollback cancelled", reason);
     // W4: Activate deferred ArduinoOTA once running image is confirmed valid
@@ -3713,6 +3815,7 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
   uint8_t otaHdrBuf[pdu_core::kOtaHeaderCheckBytes];
   size_t otaHdrLen = 0;
   bool otaHdrChecked = false;
+  uint32_t otaPullIncSeq = 0;
   int remaining = contentLen;
   size_t totalWritten = 0;
   unsigned long lastRx = millis();
@@ -3749,10 +3852,9 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
       if (otaHdrLen == pdu_core::kOtaHeaderCheckBytes && !otaHdrChecked) {
         otaHdrChecked = true;
         std::string descErr;
-        uint32_t incSeq = 0;
         if (!pdu_core::checkOtaHeaderAntiDowngrade(
                 otaHdrBuf, otaHdrLen, getRunningFirmwareSeq(),
-                SIGNED_OTA_ENABLED != 0, allowDowngrade, &incSeq, descErr)) {
+                SIGNED_OTA_ENABLED != 0, allowDowngrade, &otaPullIncSeq, descErr)) {
           outError = descErr.c_str();
           ok = false;
           break;
@@ -3812,7 +3914,7 @@ bool performHttpUrlOta(const String& binUrl, String& outError, const String& exp
   feedWatchdog();
 
   if (ok) {
-    savePreOtaCapabilityRecord();
+    savePreOtaCapabilityRecord(otaPullIncSeq);
     logEvent("OTA", "HTTPS Update succeeded (%u B, sha256=%s...%s)! Rebooting...",
              (unsigned)totalWritten, actualHash.substring(0, 12).c_str(),
              expHash.length() == 64 ? " VERIFIED" : "");
@@ -4000,7 +4102,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["signed_ota_enforced"]= (SIGNED_OTA_ENABLED != 0);
   doc["fw_seq"]             = getRunningFirmwareSeq();
   doc["ota_pending_verify"] = g_otaPendingVerify;
-  doc["ota_rollback_possible"] = esp_ota_check_rollback_is_possible();
+  doc["ota_rollback_possible"] = g_otaRollbackPossible;
   doc["ap_ssid"]            = String("T-Call-Relay-") + g_cfg.nodeId;
   doc["has_ap_pass"]        = (g_cfg.apPass.length() >= 8);
   // N10: Never include cleartext Rescue AP WPA2 key in periodic heartbeats ("hello");
@@ -5595,7 +5697,11 @@ void pollSimSmsMessages() {
     if (cmglOk) {
       g_smsPollCompletedOnce = true;
     } else {
-      logEvent("SMS", "AT+CMGL=4 did not finish with OK -> poll not counted as healthy");
+      unsigned long nowLog = millis();
+      if (g_lastCmglFailLogMs == 0 || (nowLog - g_lastCmglFailLogMs >= 60000UL)) {
+        g_lastCmglFailLogMs = nowLog;
+        logEvent("SMS", "AT+CMGL=4 did not finish with OK -> poll not counted as healthy");
+      }
     }
     g_smsPollBackoffMs = SMS_POLL_INTERVAL_MS;
     if (morePending && deliveredCount > 0) {
@@ -6160,11 +6266,18 @@ static String buildFullSimDiagnosticReport() {
   if (g_state.vbusMv > 0) rep += " | VBUS: " + String(g_state.vbusMv) + " mV";
   rep += "\n";
   if (g_state.pmuType.startsWith("IP5306")) {
-    char regBuf[128];
+    char regBuf[160];
     snprintf(regBuf, sizeof(regBuf), "   - IP5306 Regs : mode=%s CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X (BoostAfterVin=%s)\n",
              g_cfg.pmuMode.c_str(), g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0, g_state.ip5306Read1, g_state.ip5306Read4,
              (g_state.ip5306Ctl1 & 0x04) ? "ON" : "OFF");
     rep += regBuf;
+    if (g_ip5306ProbeDone) {
+      char prBuf[112];
+      snprintf(prBuf, sizeof(prBuf), "   - IP5306 Probe: on=%dmV off=%dmV R4=0x%02X -> %s\n",
+               g_ip5306ProbeOnMv, g_ip5306ProbeOffMv, g_ip5306ProbeR4,
+               g_ip5306NoBatteryDetected ? "NO BATTERY" : "BATTERY PRESENT");
+      rep += prBuf;
+    }
   }
   rep += "   - I2C Scan    : " + (g_state.i2cFound.length() ? g_state.i2cFound : "none") +
          " | GPIO35 ADC: " + String(g_state.adcBatMv) + " mV" + (g_state.adcBatValid ? " (ACTIVE)\n" : " (unpopulated)\n");
@@ -6614,6 +6727,7 @@ static void setupWebServer() {
         g_otaUploadExpectedSize = UPDATE_SIZE_UNKNOWN;
         g_otaUploadHdrLen = 0;
         g_otaUploadHdrChecked = false;
+        g_otaUploadIncSeq = 0;
         g_otaUploadAllowDowngrade = (g_webServer.header("X-OTA-Allow-Downgrade") == "1") ||
                                     (g_webServer.hasArg("allow_downgrade") && g_webServer.arg("allow_downgrade") == "1");
         if (!g_otaUploadAuthed) {
@@ -6679,10 +6793,9 @@ static void setupWebServer() {
             if (g_otaUploadHdrLen == pdu_core::kOtaHeaderCheckBytes && !g_otaUploadHdrChecked) {
               g_otaUploadHdrChecked = true;
               std::string descErr;
-              uint32_t incSeq = 0;
               if (!pdu_core::checkOtaHeaderAntiDowngrade(
                       g_otaUploadHdrBuf, g_otaUploadHdrLen, getRunningFirmwareSeq(),
-                      SIGNED_OTA_ENABLED != 0, g_otaUploadAllowDowngrade, &incSeq, descErr)) {
+                      SIGNED_OTA_ENABLED != 0, g_otaUploadAllowDowngrade, &g_otaUploadIncSeq, descErr)) {
                 g_otaUploadError = descErr.c_str();
                 Update.abort();
                 Serial.printf("[WebOTA] Rejected: %s\n", g_otaUploadError.c_str());
@@ -6713,7 +6826,7 @@ static void setupWebServer() {
               g_otaUploadError = Update.errorString();
             }
           } else {
-            savePreOtaCapabilityRecord();
+            savePreOtaCapabilityRecord(g_otaUploadIncSeq);
             Serial.printf("[WebOTA] Success: %u bytes written\n", upload.totalSize);
           }
         }
@@ -7316,7 +7429,8 @@ void loop() {
         if (!g_preOtaRecordPresent || !g_preOtaHadWifi) {
           confirmRunningOtaValid("unconfigured_ap_stable_60s");
         } else if (loopElapsedMs >= 180000UL && !apClientsActiveNow && !webUiActiveNow && !g_otaInProgress &&
-                   esp_ota_check_rollback_is_possible()) {
+                   !g_autoRollbackAttempted && g_otaRollbackPossible) {
+          g_autoRollbackAttempted = true;
           logEvent("OTA", "Wi-Fi SSID missing 3m after OTA (previous firmware had Wi-Fi configured) -> rolling back!");
           delay(200);
           esp_err_t rbErr = esp_ota_mark_app_invalid_rollback_and_reboot();
@@ -7328,9 +7442,10 @@ void loop() {
                  (!g_preOtaRecordPresent || !g_preOtaHadModemSim)) {
         confirmRunningOtaValid("loop_stable_server_ok_no_sim");
       } else if (g_preOtaRecordPresent && g_preOtaHadModemSim && !g_cmglSucceededOnce &&
-                 loopElapsedMs >= 240000UL && !webUiActiveNow && !g_otaInProgress &&
-                 esp_ota_check_rollback_is_possible()) {
-        logEvent("OTA", "Modem/SIM did not complete AT+CMGL=4 OK within 4m after OTA (previous firmware had READY SIM) -> rolling back!");
+                 loopElapsedMs >= 240000UL && !apClientsActiveNow && !webUiActiveNow && !g_otaInProgress &&
+                 !g_autoRollbackAttempted && g_otaRollbackPossible) {
+        g_autoRollbackAttempted = true;
+        logEvent("OTA", "Modem/SIM did not complete AT+CMGL=4 OK within 4m after OTA (previous firmware had CMGL OK) -> rolling back!");
         delay(200);
         esp_err_t rbErr = esp_ota_mark_app_invalid_rollback_and_reboot();
         logEvent("OTA", "ERROR: Automatic modem-regression rollback failed (err=%d)", (int)rbErr);
@@ -7418,6 +7533,11 @@ void loop() {
   // 6b. Fast PMU/ADC power & battery state poll (2s) -> instant UPS failover / USB restore telemetry
   if (!g_state.pmuI2cOk && (now - g_lastPmuReprobeMs >= 120000UL)) {
     g_lastPmuReprobeMs = now;
+    Wire.end();
+    recoverI2CBus();
+    Wire.begin(I2C_SDA, I2C_SCL);
+    Wire.setClock(100000);
+    Wire.setTimeOut(15);
     if (probeAndInitI2cPmu(1)) {
       g_lastHeartbeatMs = now;
       sendHeartbeatTelemetry(false);

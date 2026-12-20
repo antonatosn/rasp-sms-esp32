@@ -899,14 +899,38 @@ inline bool isValidPmuMode(const std::string& mode) {
          mode == "ups_80_cold_reset";
 }
 
-// v2.9.8: Hysteresis decision for IP5306 software 80% charge cap (SYS_CTL0 bit 4).
-// Stops charging at >=4020 mV (~80% SoC) and resumes at <=3920 mV (~70% SoC);
-// holds the prior state across the 100 mV deadband to prevent charger relay chatter.
-inline bool ip5306NextChargerState(bool currentlyCharging, int batteryMv, bool cap80) {
+// v2.9.9 (Y2): Distinguish an empty JST battery connector floating on the IP5306 charger output
+// from a real (including deeply discharged) LiPo cell. Only a high charger-on reading (>=4100 mV)
+// that collapses by >=600 mV within 350 ms of disabling the charger AND drops READ4 to 0xF0
+// indicates no battery; a deeply discharged real LiPo does not float at >=4100 mV and stays on charge.
+inline bool isIp5306FloatingNoBattery(int adcOnMv, int adcOffMv, uint8_t r78Off) {
+  return (adcOnMv >= 4100) &&
+         ((adcOnMv - adcOffMv) >= 600) &&
+         ((r78Off & 0xF0U) == 0xF0U);
+}
+
+// v2.9.8 / v2.9.9 (Y4): Hysteresis + minimum dwell decision for IP5306 80% charge cap (SYS_CTL0 bit 4).
+// Stops charging at >=4020 mV (~80% SoC, resting OCV) and resumes at <=3920 mV (~70% SoC);
+// enforces minDwellMs between state changes to prevent rapid toggling on high-R_int cells
+// (except immediate safety cutoff at >=4120 mV).
+inline bool ip5306NextChargerState(bool currentlyCharging, int batteryMv, bool cap80,
+                                   uint32_t elapsedSinceToggleMs = 600000UL,
+                                   uint32_t minDwellMs = 600000UL) {
   if (!cap80) return true;
+  if (currentlyCharging && batteryMv >= 4120) return false;
+  if (elapsedSinceToggleMs < minDwellMs) return currentlyCharging;
   if (batteryMv >= 4020) return false;
   if (batteryMv <= 3920) return true;
   return currentlyCharging;
+}
+
+// v2.9.9: Extract 5-digit Home PLMN (MCC+MNC) from a numeric 14-15 digit IMSI for CREG=0,3 recovery.
+inline std::string extractHomePlmn(const std::string& imsi) {
+  if (imsi.size() < 14 || imsi.size() > 16) return "";
+  for (char c : imsi) {
+    if (c < '0' || c > '9') return "";
+  }
+  return imsi.substr(0, 5);
 }
 
 }  // namespace pdu_core
