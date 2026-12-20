@@ -374,7 +374,7 @@ jobs:
                 {offset: 4096,  label: "Bootloader",               path: "/firmware/lilygo_tcall_relay.bootloader.bin", size: $bl_size, sha256: $bl_sha},
                 {offset: 32768, label: "Partitions (min_spiffs)",  path: "/firmware/lilygo_tcall_relay.partitions.bin", size: $pt_size, sha256: $pt_sha},
                 {offset: 57344, label: "boot_app0 (OTA data)",     path: "/firmware/boot_app0.bin",                     size: $ba_size, sha256: $ba_sha},
-                {offset: 65536, label: (if $signed_ota then "App Firmware (signed)" else "App Firmware" end), path: "/firmware/lilygo_tcall_relay.bin", size: $app_size, sha256: $app_sha}
+                {offset: 65536, label: (if $signed_ota then "App Firmware (signed)" else "App Firmware" end), path: "/firmware/lilygo_tcall_relay.bin", size: $app_size, sha256: $app_sha256}
               ]
             }' > "dist/rasp-sms-esp32_${TAG}_flasher_manifest.json"
           jq -e '(.parts | length) == 4 and (.parts | all(.sha256 | test("^[0-9a-f]{64}$"))) and (.app_path == "/firmware/lilygo_tcall_relay.bin")' \

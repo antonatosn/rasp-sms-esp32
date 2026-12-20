@@ -2,7 +2,12 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
-## v2.9.9
+## v2.9.10
+
+### Release Pipeline Fix (`_flasher_manifest.json` `jq` variable)
+- Fixed a `jq` variable name typo (`$app_sha` → `$app_sha256`) in `.github/workflows/release.yml` when generating `rasp-sms-esp32_<tag>_flasher_manifest.json`. Because `v2.9.9` failed in that packaging step and published no GitHub Release, `v2.9.10` is the published signed release containing all `v2.9.9` firmware changes below.
+
+## v2.9.9 *(unreleased tag — superseded by v2.9.10)*
 
 ### IP5306 PMU Hardening, Rollback & Flasher Manifest Fixes (`Y1–Y7`, `X1/X3/X4`) + `CREG=0,3` Recovery
 - **Web Flasher Manifest Generated in Release Pipeline (`Y1`)**:
