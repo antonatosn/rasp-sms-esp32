@@ -2,6 +2,17 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.8
+
+### Smart IP5306 PMU Modes: Auto No-Battery Detection, 80% Charge Cap & Cold-Reset Option
+- **Configurable `pmu_mode` (NVS + Web UI + `set_config` / `get_config` / telemetry)**:
+  - `auto` *(default)*: Probes IP5306 (`0x75`) at boot with a brief 350 ms `Charger Enable = 0` check on GPIO 35 ADC to distinguish a real LiPo cell from an empty JST pin floating at `~4.25 V`. When no battery is attached, leaves the charger disabled (`CTL0` bit 4 = `0`), clears `BoostAfterVin`, and accurately reports `USB Mains (No Battery)` (`battery_present: false`, `battery_mv: 0`, `battery_pct: 0`); automatically re-enables UPS/charging if a battery (`>= 3450 mV`) is hot-plugged later.
+  - `no_battery`: Forces USB-mains-only operation (`Charger Enable = 0`, `BoostAfterVin = 0`, `USB Mains (No Battery)`).
+  - `ups_80`: Keeps UPS failover (`BoostAfterVin = 1`), lowers IP5306 hardware CV ceiling to `4.14 V` / `0 mV` compensation (`CHG_CTL0=0x20`, `CHG_CTL2=0x22`), and pauses charging via `SYS_CTL0` bit 4 hysteresis (`>= 4020 mV` stop / `<= 3920 mV` resume, with a 25 ms/30 s USB-presence check while paused).
+  - `ups_80_cold_reset`: Same 80% charge cap plus `BoostAfterVin = 0` (`SYS_CTL1` bit 2 = `0`) so a smart-plug USB power cut drops `VOUT` cleanly and cold-reboots the board even with a LiPo attached.
+  - `ups_100`: Classic full-charge 100% UPS failover (`CTL0=0x37`, `CTL1=0x1D`, `4.17 V` / `+28 mV`).
+- **Host Unit Tests**: Added `pdu_core::isValidPmuMode()` and `pdu_core::ip5306NextChargerState()` with unit tests in `tests/test_pdu.cpp`.
+
 ## v2.9.7
 
 ### Daily ISP Rotation, I2C PMU, WebSocket Keepalive & Power Hysteresis Fixes

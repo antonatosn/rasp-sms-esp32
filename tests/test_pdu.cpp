@@ -490,7 +490,33 @@ int main() {
     CHECK(!pdu_core::checkOtaHeaderAntiDowngrade(img.data(), img.size(), 20904, false, true, &incSeq, err));
   }
 
-  // 11. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)
+  // 11. v2.9.8: IP5306 PMU mode validator & 80% charge-cap hysteresis
+  {
+    CHECK(pdu_core::isValidPmuMode("auto"));
+    CHECK(pdu_core::isValidPmuMode("no_battery"));
+    CHECK(pdu_core::isValidPmuMode("ups_100"));
+    CHECK(pdu_core::isValidPmuMode("ups_80"));
+    CHECK(pdu_core::isValidPmuMode("ups_80_cold_reset"));
+    CHECK(!pdu_core::isValidPmuMode(""));
+    CHECK(!pdu_core::isValidPmuMode("AUTO"));
+    CHECK(!pdu_core::isValidPmuMode("ups_50"));
+
+    // Non-cap mode always enables charger
+    CHECK(pdu_core::ip5306NextChargerState(false, 4250, false) == true);
+    CHECK(pdu_core::ip5306NextChargerState(true, 4250, false) == true);
+
+    // 80% cap hysteresis: stop at >=4020, hold deadband 3921..4019, resume at <=3920
+    CHECK(pdu_core::ip5306NextChargerState(true, 4020, true) == false);
+    CHECK(pdu_core::ip5306NextChargerState(true, 4150, true) == false);
+    CHECK(pdu_core::ip5306NextChargerState(false, 4000, true) == false);
+    CHECK(pdu_core::ip5306NextChargerState(false, 3921, true) == false);
+    CHECK(pdu_core::ip5306NextChargerState(true, 3921, true) == true);
+    CHECK(pdu_core::ip5306NextChargerState(true, 4019, true) == true);
+    CHECK(pdu_core::ip5306NextChargerState(false, 3920, true) == true);
+    CHECK(pdu_core::ip5306NextChargerState(false, 3600, true) == true);
+  }
+
+  // 12. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)
   runPropertyTests();
 
   std::cout << "All pdu_core host unit & property tests passed!\n";

@@ -890,4 +890,23 @@ inline bool checkOtaHeaderAntiDowngrade(const uint8_t* hdr, size_t hdrLen,
   return true;
 }
 
+// v2.9.8: Valid IP5306 power/battery operating modes stored in NVS ("pmu_mode").
+inline bool isValidPmuMode(const std::string& mode) {
+  return mode == "auto" ||
+         mode == "no_battery" ||
+         mode == "ups_100" ||
+         mode == "ups_80" ||
+         mode == "ups_80_cold_reset";
+}
+
+// v2.9.8: Hysteresis decision for IP5306 software 80% charge cap (SYS_CTL0 bit 4).
+// Stops charging at >=4020 mV (~80% SoC) and resumes at <=3920 mV (~70% SoC);
+// holds the prior state across the 100 mV deadband to prevent charger relay chatter.
+inline bool ip5306NextChargerState(bool currentlyCharging, int batteryMv, bool cap80) {
+  if (!cap80) return true;
+  if (batteryMv >= 4020) return false;
+  if (batteryMv <= 3920) return true;
+  return currentlyCharging;
+}
+
 }  // namespace pdu_core
