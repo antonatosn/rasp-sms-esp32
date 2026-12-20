@@ -800,6 +800,16 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                   </select>
                 </div>
                 <div class="field">
+                  <label for="cf_pmu_mode">IP5306 power / battery mode</label>
+                  <select class="select" id="cf_pmu_mode">
+                    <option value="auto">Auto-detect battery (recommended)</option>
+                    <option value="no_battery">USB Mains only (no battery, charger off)</option>
+                    <option value="ups_80">Battery UPS + 80% charge cap (4.02 V)</option>
+                    <option value="ups_80_cold_reset">Battery 80% cap + cold-reset on USB cut</option>
+                    <option value="ups_100">Battery UPS + 100% full charge</option>
+                  </select>
+                </div>
+                <div class="field">
                   <label for="cf_otapass">ArduinoOTA password <span class="xs subtle" id="cf_otapass_state">(disabled)</span></label>
                   <input class="input" id="cf_otapass" type="password" minlength="8" placeholder="Min 8 chars to enable :3232 (blank = keep)">
                 </div>
@@ -1262,6 +1272,7 @@ async function loadStatus() {
       $('cf_ntp2').value = d.ntp_server_2 || '';
       $('cf_tz').value = d.ntp_tz || 'UTC0';
       $('cf_rev').value = String(d.board_rev || 13);
+      if ($('cf_pmu_mode')) $('cf_pmu_mode').value = d.pmu_mode || 'auto';
       if (webAuthOn) {
         try {
           const caRes = await fetch('/api/ca');
@@ -1652,7 +1663,8 @@ async function saveConfig() {
     ntp_server_1: $('cf_ntp1').value.trim(),
     ntp_server_2: $('cf_ntp2').value.trim(),
     ntp_tz: $('cf_tz').value.trim(),
-    board_rev: parseInt($('cf_rev').value, 10)
+    board_rev: parseInt($('cf_rev').value, 10),
+    pmu_mode: $('cf_pmu_mode') ? $('cf_pmu_mode').value : 'auto'
   };
   const newSimPin = $('cf_pin').value.trim();
   if (newSimPin) body.sim_pin = newSimPin;

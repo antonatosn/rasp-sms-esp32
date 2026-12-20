@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20907UL
+  #define FIRMWARE_VERSION_SEQ 20908UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -231,6 +231,8 @@ MrY=
 #define IP5306_REG_SYS_CTL0  0x00
 #define IP5306_REG_SYS_CTL1  0x01
 #define IP5306_REG_SYS_CTL2  0x02
+#define IP5306_REG_CHG_CTL0  0x20
+#define IP5306_REG_CHG_CTL2  0x22
 #define IP5306_REG_READ0     0x70
 #define IP5306_REG_READ1     0x71
 #define IP5306_REG_READ2     0x72
@@ -283,6 +285,7 @@ struct RuntimeConfig {
   bool   tlsInsecure;
   bool   enableIpv6;
   int    boardRev;
+  String pmuMode;
 };
 
 static Preferences      g_prefs;
@@ -336,6 +339,7 @@ struct ConfigChangeFlags {
   bool otaChanged    = false;
   bool apPassRotated = false;
   bool simPinChanged = false;
+  bool pmuChanged    = false;
 };
 
 // R1: Per-slot SMS rejection state tied to PDU hash with hourly retry (compact 12 B/slot)
@@ -414,6 +418,10 @@ static unsigned long    g_lastHeartbeatMs        = 0;
 static unsigned long    g_lastSmsPollMs          = 0;
 static unsigned long    g_lastPmuPollMs          = 0;
 static unsigned long    g_lastPmuReprobeMs       = 0;
+static unsigned long    g_lastIp5306VinProbeMs   = 0;
+static bool             g_ip5306NoBatteryDetected= false;
+static bool             g_ip5306ChargerDesired   = true;
+static bool             g_ip5306WantBoostAfterVin= true;
 static bool             g_prevPowerStateInit     = false;
 static bool             g_prevUsbPower           = true;
 static bool             g_prevCharging           = false;
@@ -735,6 +743,7 @@ static void loadRuntimeConfig() {
   g_cfg.tlsInsecure    = g_prefs.getBool("tls_insec",   TLS_INSECURE_SKIP_VERIFY != 0);
   g_cfg.enableIpv6     = g_prefs.getBool("ipv6_en",     true);
   g_cfg.boardRev       = g_prefs.getInt("board_rev",    TCALL_BOARD_REV);
+  g_cfg.pmuMode        = g_prefs.getString("pmu_mode",  "auto");
   g_cachedHostSuffix   = g_prefs.getString("host_sfx",  "");
   g_prefs.end();
 
@@ -771,6 +780,9 @@ static void loadRuntimeConfig() {
     g_prefs.end();
   }
   if (g_cfg.boardRev != 13 && g_cfg.boardRev != 14) g_cfg.boardRev = 13;
+  if (!pdu_core::isValidPmuMode(std::string(g_cfg.pmuMode.c_str(), g_cfg.pmuMode.length()))) {
+    g_cfg.pmuMode = "auto";
+  }
   // N5: Deterministic PWRKEY polarity (both T-Call v1.3 & v1.4 use an NPN inverter on GPIO4)
   g_pwkeyInverted = true;
   if (g_cfg.ntpServer1.isEmpty())                    g_cfg.ntpServer1 = "pool.ntp.org";
@@ -810,6 +822,7 @@ static size_t estimateCfgWriteEntries(const RuntimeConfig& cfg, const RuntimeCon
   addStr(cfg.ntpServer1,     prev.ntpServer1);
   addStr(cfg.ntpServer2,     prev.ntpServer2);
   addStr(cfg.ntpTz,          prev.ntpTz);
+  addStr(cfg.pmuMode,        prev.pmuMode);
   if (cfg.tlsInsecure != prev.tlsInsecure) need += 1U;
   if (cfg.enableIpv6  != prev.enableIpv6)  need += 1U;
   if (cfg.boardRev    != prev.boardRev)    need += 1U;
@@ -866,6 +879,7 @@ static bool writeTcallCfgToNvs(const RuntimeConfig& cfg, const char** outFailedK
   setU8("tls_insec",  cfg.tlsInsecure);
   setU8("ipv6_en",    cfg.enableIpv6);
   setI32("board_rev", cfg.boardRev);
+  setStr("pmu_mode",  cfg.pmuMode);
   if (nvsErr == ESP_OK && g_cachedHostSuffix.length() == 4) {
     setStr("host_sfx", g_cachedHostSuffix);
   }
@@ -1478,30 +1492,92 @@ static int lipoMvToPct(int mv) {
   return 100;
 }
 
-static bool configureIP5306Ups() {
+static int readBatteryAdcMv();
+
+static bool configureIP5306Ups(bool runNoBatProbe = false) {
   uint8_t ctl0 = 0, ctl1 = 0, ctl2 = 0;
   if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL0, ctl0)) return false;
   if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL1, ctl1)) return false;
   if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL2, ctl2)) return false;
 
-  // SYS_CTL0 (0x00):
-  //   Bit 5 (0x20): Boost Enable
-  //   Bit 4 (0x10): Charger Enable
-  //   Bit 2 (0x04): Power-On on Load Insert
-  //   Bit 1 (0x02): Boost Output Normally Open (prevent light-load auto-shutoff)
-  //   Bit 0 (0x01): Button Shutdown Enable
-  uint8_t newCtl0 = ctl0 | 0x37;
+  const String& mode = g_cfg.pmuMode;
+  const bool isNoBatMode = (mode == "no_battery");
+  const bool isAutoMode  = (mode == "auto" || mode.isEmpty());
+  const bool isCap80     = (mode == "ups_80" || mode == "ups_80_cold_reset");
+  const bool isColdReset = (mode == "ups_80_cold_reset" || isNoBatMode);
+
+  int adcRef = g_state.adcBatValid ? readBatteryAdcMv() : 0;
+
+  if (isNoBatMode) {
+    g_ip5306NoBatteryDetected = true;
+  } else if (mode == "ups_100") {
+    g_ip5306NoBatteryDetected = false;
+  } else if (runNoBatProbe && g_state.adcBatValid) {
+    // Briefly disable charger (SYS_CTL0 bit 4 = 0) for 350ms to distinguish a real LiPo cell
+    // (holds voltage steady) from an empty JST pin floating on the IP5306 charger output (drops >700mV).
+    uint8_t probeCtl0 = (ctl0 | 0x27U) & (uint8_t)~0x10U;
+    writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, probeCtl0);
+    for (int i = 0; i < 7; i++) {
+      feedWatchdog();
+      delay(50);
+    }
+    int adcOff = readBatteryAdcMv();
+    uint8_t r78Off = 0;
+    readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ4, r78Off);
+    bool noBat = (adcOff < 3350) || ((adcRef - adcOff) >= 600 && (r78Off & 0xF0U) == 0xF0U);
+    g_ip5306NoBatteryDetected = noBat;
+    int adcOnSaved = adcRef;
+    if (!noBat) adcRef = adcOff;
+    logEvent("PMU", "IP5306 battery probe (mode=%s): on=%dmV off=%dmV R4=0x%02X -> %s",
+             mode.c_str(), adcOnSaved, adcOff, r78Off,
+             noBat ? "NO BATTERY (charger off)" : "BATTERY PRESENT");
+  }
+
+  bool wantCharger = true;
+  bool wantBoostAfterVin = !isColdReset;
+
+  if (g_ip5306NoBatteryDetected && (isNoBatMode || isAutoMode || isCap80)) {
+    wantCharger = false;
+    wantBoostAfterVin = false;
+  } else if (isCap80) {
+    // Hardware safety cap: 4.14V cutoff (CHG_CTL0[1:0]=00) + 0mV compensation (CHG_CTL2[1:0]=00)
+    uint8_t chg0 = 0, chg2 = 0;
+    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0)) {
+      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0 & (uint8_t)~0x03U);
+    }
+    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2)) {
+      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2 & (uint8_t)~0x03U);
+    }
+    wantCharger = pdu_core::ip5306NextChargerState(g_ip5306ChargerDesired, adcRef, true);
+  } else {
+    // Restore standard 4.17V + 28mV compensation defaults for full-charge UPS modes
+    uint8_t chg0 = 0, chg2 = 0;
+    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0)) {
+      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, (chg0 & (uint8_t)~0x03U) | 0x01U);
+    }
+    if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2)) {
+      writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, (chg2 & (uint8_t)~0x03U) | 0x02U);
+    }
+    wantCharger = true;
+  }
+
+  g_ip5306ChargerDesired    = wantCharger;
+  g_ip5306WantBoostAfterVin = wantBoostAfterVin;
+
+  // SYS_CTL0 (0x00): Bit5=BoostEn, Bit4=ChargerEn, Bit2=LoadAutoOn, Bit1=BoostAlwaysOn, Bit0=KeyOff
+  uint8_t newCtl0 = (ctl0 | 0x27U);
+  if (wantCharger) newCtl0 |= 0x10U;
+  else             newCtl0 &= (uint8_t)~0x10U;
   writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, newCtl0);
 
-  // SYS_CTL1 (0x01):
-  //   Bit 2 (0x04): BoostAfterVin = 1 (keep 5V boost alive seamlessly when USB VIN is removed -> UPS failover!)
-  //   Bit 0 (0x01): LowBatShutdownEnable = 1 (3.0V LiPo over-discharge protection)
-  uint8_t newCtl1 = ctl1 | 0x05;
+  // SYS_CTL1 (0x01): Bit2=BoostAfterVin (1=UPS failover, 0=cold-reset on USB cut), Bit0=LowBatShutdown
+  uint8_t newCtl1 = (ctl1 | 0x01U);
+  if (wantBoostAfterVin) newCtl1 |= 0x04U;
+  else                   newCtl1 &= (uint8_t)~0x04U;
   writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL1, newCtl1);
 
-  // SYS_CTL2 (0x02):
-  //   Bits 3:2 = 11 (0x0C): Max 64s light-load timer backup
-  uint8_t newCtl2 = ctl2 | 0x0C;
+  // SYS_CTL2 (0x02): Bits 3:2 = 11 (0x0C): Max 64s light-load timer backup
+  uint8_t newCtl2 = ctl2 | 0x0CU;
   writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL2, newCtl2);
 
   readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL0, g_state.ip5306Ctl0);
@@ -1616,11 +1692,11 @@ static bool probeAndInitI2cPmu(int maxAttempts) {
       g_state.pmuType = "IP5306 (v1.3)";
       g_state.pmuI2cOk = true;
       g_state.detectedRev = 13;
-      configureIP5306Ups();
+      configureIP5306Ups(true);
       delay(20);
       readPMUBattery(false);
-      logEvent("PMU", "IP5306 (v1.3) UPS ready (CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X) | %s %d%%",
-               g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0,
+      logEvent("PMU", "IP5306 (v1.3) ready (mode=%s CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X) | %s %d%%",
+               g_cfg.pmuMode.c_str(), g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0,
                g_state.ip5306Read1, g_state.ip5306Read4,
                g_state.powerSource.c_str(), g_state.batteryPct);
       return true;
@@ -1735,55 +1811,135 @@ static bool readPMUBattery(bool trackTransitions) {
       g_state.ip5306Read1 = r71;
       g_state.ip5306Read4 = r78;
 
-      // Self-heal UPS keep-on bits if IP5306 ever reset on a power glitch
+      // Self-heal IP5306 control registers against expected active pmu_mode bits
       uint8_t ctl0 = 0, ctl1 = 0;
+      const uint8_t expCtl0 = g_ip5306ChargerDesired ? 0x37U : 0x27U;
+      const uint8_t expCtl1 = g_ip5306WantBoostAfterVin ? 0x05U : 0x01U;
       if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL0, ctl0) &&
           readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL1, ctl1)) {
         g_state.ip5306Ctl0 = ctl0;
         g_state.ip5306Ctl1 = ctl1;
-        if ((ctl0 & 0x37) != 0x37 || (ctl1 & 0x05) != 0x05) {
-          configureIP5306Ups();
-          logEvent("PMU", "Re-applied IP5306 UPS keep-on registers (CTL0=0x%02X CTL1=0x%02X)",
-                   g_state.ip5306Ctl0, g_state.ip5306Ctl1);
+        if ((ctl0 & 0x37U) != expCtl0 || (ctl1 & 0x05U) != expCtl1) {
+          configureIP5306Ups(false);
+          logEvent("PMU", "Re-applied IP5306 mode=%s registers (CTL0=0x%02X CTL1=0x%02X)",
+                   g_cfg.pmuMode.c_str(), g_state.ip5306Ctl0, g_state.ip5306Ctl1);
         }
       }
 
-      bool chgEn   = (r70 & 0x08) != 0; // Bit 3: VIN present / charger active
-      bool chgFull = (r71 & 0x08) != 0; // Bit 3: Battery full flag
-      int pct = 0;
-      switch (r78 & 0xF0) {
-        case 0x00: pct = 100; break;
-        case 0x80: pct = 75;  break;
-        case 0xC0: pct = 50;  break;
-        case 0xE0: pct = 25;  break;
-        default:   pct = 0;   break;
+      const bool isNoBatMode = (g_cfg.pmuMode == "no_battery");
+      const bool isAutoMode  = (g_cfg.pmuMode == "auto" || g_cfg.pmuMode.isEmpty());
+      const bool isCap80     = (g_cfg.pmuMode == "ups_80" || g_cfg.pmuMode == "ups_80_cold_reset");
+      int adcMv = g_state.adcBatValid ? readBatteryAdcMv() : 0;
+      if (adcMv >= 2600 && adcMv <= 4500) {
+        g_state.adcBatMv = adcMv;
       }
 
-      g_state.usbPower       = chgEn;
-      g_state.batteryFull    = chgFull;
-      g_state.charging       = chgEn && !chgFull;
-      g_state.batteryPct     = pct;
-      g_state.batteryPresent = (!chgEn) || (pct > 0) || chgFull;
+      // Auto-detect hot-plugged battery when previously in no-battery state
+      if (g_ip5306NoBatteryDetected && (isAutoMode || isCap80) && g_state.adcBatValid && adcMv >= 3450) {
+        g_ip5306NoBatteryDetected = false;
+        logEvent("PMU", "Battery detected (%dmV) -> switching IP5306 out of no-battery mode", adcMv);
+        configureIP5306Ups(false);
+      }
 
-      // Also sample trimmed-median GPIO35 ADC for millivolt telemetry if divider is populated
-      if (g_state.adcBatValid) {
-        int adcMv = readBatteryAdcMv();
-        if (adcMv >= 2600 && adcMv <= 4500) {
-          g_state.adcBatMv = adcMv;
+      if (isNoBatMode || (g_ip5306NoBatteryDetected && (isAutoMode || isCap80))) {
+        g_state.usbPower       = true;
+        g_state.batteryPresent = false;
+        g_state.charging       = false;
+        g_state.batteryFull    = false;
+        g_state.batteryMv      = 0;
+        g_state.batteryPct     = 0;
+        g_state.powerSource    = "USB Mains (No Battery)";
+      } else if (isCap80 && g_state.adcBatValid) {
+        // Software 80% charge cap hysteresis (stop >=4020 mV, resume <=3920 mV)
+        if (!g_ip5306ChargerDesired && adcMv < 3350) {
+          g_ip5306NoBatteryDetected = true;
+          logEvent("PMU", "Battery removed while in %s (%dmV) -> disabling charger",
+                   g_cfg.pmuMode.c_str(), adcMv);
+          configureIP5306Ups(false);
+          g_state.usbPower       = true;
+          g_state.batteryPresent = false;
+          g_state.charging       = false;
+          g_state.batteryFull    = false;
+          g_state.batteryMv      = 0;
+          g_state.batteryPct     = 0;
+          g_state.powerSource    = "USB Mains (No Battery)";
+        } else {
+          bool nextChg = pdu_core::ip5306NextChargerState(g_ip5306ChargerDesired, adcMv, true);
+          if (nextChg != g_ip5306ChargerDesired) {
+            g_ip5306ChargerDesired = nextChg;
+            configureIP5306Ups(false);
+            logEvent("PMU", "80%% charge cap (%s): %s at %dmV",
+                     g_cfg.pmuMode.c_str(), nextChg ? "resuming charge" : "pausing charge", adcMv);
+          }
+
+          bool usbPresent = true;
+          if (g_ip5306ChargerDesired) {
+            usbPresent = (r70 & 0x08U) != 0;
+          } else if (g_ip5306WantBoostAfterVin) {
+            // When Charger Enable=0, READ0 bit3 reads 0 even on USB; do a brief 25ms probe every 30s
+            unsigned long nowMs = millis();
+            if (g_lastIp5306VinProbeMs == 0 || (nowMs - g_lastIp5306VinProbeMs >= 30000UL)) {
+              g_lastIp5306VinProbeMs = nowMs;
+              uint8_t curCtl0 = g_state.ip5306Ctl0;
+              writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 | 0x10U);
+              delay(25);
+              uint8_t probeR0 = 0;
+              if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, probeR0)) {
+                usbPresent = (probeR0 & 0x08U) != 0;
+              }
+              writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 & (uint8_t)~0x10U);
+            } else {
+              usbPresent = g_state.usbPower;
+            }
+          }
+
+          g_state.usbPower       = usbPresent;
+          g_state.batteryPresent = true;
+          g_state.batteryMv      = adcMv;
+          g_state.batteryPct     = lipoMvToPct(adcMv);
+          g_state.charging       = usbPresent && g_ip5306ChargerDesired;
+          g_state.batteryFull    = usbPresent && !g_ip5306ChargerDesired;
+          if (!usbPresent) {
+            g_state.powerSource = "Battery";
+          } else if (g_state.charging) {
+            g_state.powerSource = "USB (Charging -> 80%)";
+          } else {
+            g_state.powerSource = "USB (80% Cap)";
+          }
+        }
+      } else {
+        bool chgEn   = (r70 & 0x08) != 0; // Bit 3: VIN present / charger active
+        bool chgFull = (r71 & 0x08) != 0; // Bit 3: Battery full flag
+        int pct = 0;
+        switch (r78 & 0xF0) {
+          case 0x00: pct = 100; break;
+          case 0x80: pct = 75;  break;
+          case 0xC0: pct = 50;  break;
+          case 0xE0: pct = 25;  break;
+          default:   pct = 0;   break;
+        }
+
+        g_state.usbPower       = chgEn;
+        g_state.batteryFull    = chgFull;
+        g_state.charging       = chgEn && !chgFull;
+        g_state.batteryPct     = pct;
+        g_state.batteryPresent = (!chgEn) || (pct > 0) || chgFull;
+
+        if (g_state.adcBatValid && adcMv >= 2600 && adcMv <= 4500) {
           g_state.batteryMv = adcMv;
         }
-      }
 
-      if (g_state.charging) {
-        g_state.powerSource = "USB (Charging)";
-      } else if (g_state.usbPower && g_state.batteryFull) {
-        g_state.powerSource = "USB (Full)";
-      } else if (g_state.usbPower) {
-        g_state.powerSource = "USB Mains";
-      } else if (g_state.batteryFull) {
-        g_state.powerSource = "Battery (Full)";
-      } else {
-        g_state.powerSource = "Battery";
+        if (g_state.charging) {
+          g_state.powerSource = "USB (Charging)";
+        } else if (g_state.usbPower && g_state.batteryFull) {
+          g_state.powerSource = "USB (Full)";
+        } else if (g_state.usbPower) {
+          g_state.powerSource = "USB Mains";
+        } else if (g_state.batteryFull) {
+          g_state.powerSource = "Battery (Full)";
+        } else {
+          g_state.powerSource = "Battery";
+        }
       }
     }
   } else if (g_state.adcBatValid) {
@@ -3811,6 +3967,7 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   int effectiveRev = (g_state.detectedRev == 13 || g_state.detectedRev == 14) ? g_state.detectedRev : g_cfg.boardRev;
   doc["board_rev"]        = effectiveRev;
   doc["board_revision"]   = (effectiveRev == 14) ? "v1.4" : "v1.3";
+  doc["pmu_mode"]         = g_cfg.pmuMode;
   doc["uptime_s"]           = millis() / 1000;
   doc["uptime_sec"]         = millis() / 1000;
   doc["free_heap"]          = ESP.getFreeHeap();
@@ -4389,6 +4546,19 @@ static bool applyConfigJson(const JsonDocument& doc, RuntimeConfig& next,
     next.boardRev = rev;
   }
 
+  if (doc["pmu_mode"].is<const char*>()) {
+    String pm = String(doc["pmu_mode"].as<const char*>());
+    pm.trim();
+    if (!pdu_core::isValidPmuMode(std::string(pm.c_str(), pm.length()))) {
+      err = "pmu_mode must be auto, no_battery, ups_100, ups_80, or ups_80_cold_reset";
+      return false;
+    }
+    if (pm != next.pmuMode) {
+      next.pmuMode = pm;
+      flags.pmuChanged = true;
+    }
+  }
+
   return true;
 }
 
@@ -4940,6 +5110,13 @@ static void handleServerMessage(const String& payload) {
     }
     if (flags.ntpChanged) {
       configureNtpTime();
+    }
+    if (flags.pmuChanged && g_state.pmuType.startsWith("IP5306 (v1.3)")) {
+      configureIP5306Ups(true);
+      readPMUBattery(false);
+      logEvent("PMU", "Applied IP5306 pmu_mode='%s' (CTL0=0x%02X CTL1=0x%02X, %s)",
+               g_cfg.pmuMode.c_str(), g_state.ip5306Ctl0, g_state.ip5306Ctl1,
+               g_state.powerSource.c_str());
     }
     logEvent("CFG", "Remote config saved via Server WS (wifi=%s, dns1=%s, ntp1=%s, tz=%s)",
              g_cfg.wifiSsid.c_str(), g_cfg.dns1.c_str(), g_cfg.ntpServer1.c_str(),
@@ -5983,10 +6160,10 @@ static String buildFullSimDiagnosticReport() {
   if (g_state.vbusMv > 0) rep += " | VBUS: " + String(g_state.vbusMv) + " mV";
   rep += "\n";
   if (g_state.pmuType.startsWith("IP5306")) {
-    char regBuf[96];
-    snprintf(regBuf, sizeof(regBuf), "   - IP5306 Regs : CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X (UPS=%s)\n",
-             g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0, g_state.ip5306Read1, g_state.ip5306Read4,
-             ((g_state.ip5306Ctl0 & 0x02) && (g_state.ip5306Ctl1 & 0x04)) ? "ENABLED" : "CHECK");
+    char regBuf[128];
+    snprintf(regBuf, sizeof(regBuf), "   - IP5306 Regs : mode=%s CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X (BoostAfterVin=%s)\n",
+             g_cfg.pmuMode.c_str(), g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0, g_state.ip5306Read1, g_state.ip5306Read4,
+             (g_state.ip5306Ctl1 & 0x04) ? "ON" : "OFF");
     rep += regBuf;
   }
   rep += "   - I2C Scan    : " + (g_state.i2cFound.length() ? g_state.i2cFound : "none") +
@@ -6362,6 +6539,13 @@ static void setupWebServer() {
     }
     if (flags.otaChanged && WiFi.status() == WL_CONNECTED) {
       initArduinoOTA();
+    }
+    if (flags.pmuChanged && g_state.pmuType.startsWith("IP5306 (v1.3)")) {
+      configureIP5306Ups(true);
+      readPMUBattery(false);
+      logEvent("PMU", "Applied IP5306 pmu_mode='%s' via Web UI (CTL0=0x%02X CTL1=0x%02X, %s)",
+               g_cfg.pmuMode.c_str(), g_state.ip5306Ctl0, g_state.ip5306Ctl1,
+               g_state.powerSource.c_str());
     }
     logEvent("CFG", "Saved config (node=%s, ws=%s, tls_insecure=%d, web_auth=%d, custom_ca=%u B)",
              g_cfg.nodeId.c_str(), g_cfg.serverWsUrl.c_str(), g_cfg.tlsInsecure ? 1 : 0,
