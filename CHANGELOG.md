@@ -2,6 +2,21 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.7
+
+### Daily ISP Rotation, I2C PMU, WebSocket Keepalive & Power Hysteresis Fixes
+- **IPv6 Prefix-Rotation Cooldown & Dual-Stack `httpPostJson()`**:
+  - Added a 10-minute IPv6 failure cooldown (`g_ipv6CooldownUntilMs`) whenever primary IPv6 fails and IPv4 fallback succeeds, preventing repeated stalls against stale deprecated SLAAC prefixes after daily ISP PPPoE rotations.
+  - Replaced single-stack `HTTPClient` hostname calls in `httpPostJson()` with dual-stack `resolveHostDualStack()` + `connectTlsToIp()` (full SNI + strict CA) and automatic IPv4 fallback.
+- **Soft Wi-Fi STA Refresh & 3-Minute Rescue SoftAP Delay**:
+  - Raised `RESCUE_AP_RESTORE_MS` from `60 s` to `180 s` (`3 min`) so scheduled `80–120 s` router/ONT power cycles keep the board in pure `WIFI_STA` scanning all channels instead of spawning Rescue SoftAP prematurely (unconfigured boards still start Rescue AP immediately at boot).
+  - When STA stays associated (`WL_CONNECTED`) but the server is unreachable for `>= 2 min` (e.g. router/PPPoE rotation), `loop()` performs a non-rebooting `WiFi.disconnect()` + `WiFi.begin()` DHCP/IPv6 renew (rate-limited every 2 min) before escalating to the 10-minute offline reboot watchdog.
+- **Fast Watchdog-Safe I2C Boot & Runtime `IP5306 (0x75)` Recovery**:
+  - Capped `Wire.setTimeOut(15)` (15 ms), added `feedWatchdog()` inside `scanI2CBus()`, skipped the 112-address scan when SDA/SCL stay stuck low after recovery (cutting ~5.5 s off boot on boards without external pull-ups), retried `0x34`/`0x75` up to 3× at boot, and opportunistically re-probed `0x75`/`0x34` every 2 minutes if missed at boot so IP5306 UPS keep-on bits are locked whenever the chip wakes.
+- **ADC Battery Hysteresis & Client WebSocket Keepalive**:
+  - Added 30 mV hysteresis (`>= 4210 mV` full / `< 4180 mV` charging) on GPIO 35 ADC boards to stop `USB (Charging) <-> USB (Full)` flapping and excess heartbeats.
+  - Added proactive client `{"type":"ping"}` keepalive after 25 s of WS silence and explicit handling of `pong` / `hello_ack`.
+
 ## v2.9.6
 
 ### Pre-OTA Capability Snapshot, Web UI Rollback Controls & ArduinoOTA Guard

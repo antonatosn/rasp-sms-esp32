@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20906UL
+  #define FIRMWARE_VERSION_SEQ 20907UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -250,7 +250,7 @@ MrY=
 #define WS_STALE_TIMEOUT_MS       65000UL   // 65s without server frame -> reconnect
 #define NTP_RESYNC_INTERVAL_MS    3600000UL // Re-check NTP every 1h
 #define RESCUE_AP_IDLE_OFF_MS     60000UL   // Turn off Rescue SoftAP 60s after STA connects (if 0 AP clients)
-#define RESCUE_AP_RESTORE_MS      60000UL   // Re-enable Rescue SoftAP if STA disconnected >60s
+#define RESCUE_AP_RESTORE_MS      180000UL  // Re-enable Rescue SoftAP if STA disconnected >3m (survives 80-120s router reboots in pure STA)
 #define WIFI_RETRY_INTERVAL_MS    20000UL   // Escalating STA reconnect interval while offline
 #define WIFI_AP_PAUSE_SCAN_MS     15000UL   // Pause SoftAP briefly during full-channel STA scan
 #define WIFI_OFFLINE_REBOOT_MS    300000UL  // 5 min without Wi-Fi (0 AP clients) -> clean reboot
@@ -413,12 +413,16 @@ static unsigned long    g_lastServerContactMs    = 0;
 static unsigned long    g_lastHeartbeatMs        = 0;
 static unsigned long    g_lastSmsPollMs          = 0;
 static unsigned long    g_lastPmuPollMs          = 0;
+static unsigned long    g_lastPmuReprobeMs       = 0;
 static bool             g_prevPowerStateInit     = false;
 static bool             g_prevUsbPower           = true;
 static bool             g_prevCharging           = false;
 static uint8_t          g_adcUsbLowStreak        = 0;
 static uint8_t          g_adcUsbHighStreak       = 0;
 static unsigned long    g_lastWsRxMs             = 0;
+static unsigned long    g_lastWsPingMs           = 0;
+static unsigned long    g_ipv6CooldownUntilMs    = 0;
+static unsigned long    g_lastSoftWifiRefreshMs  = 0;
 static unsigned long    g_lastWifiRetryMs        = 0;
 static uint32_t         g_wifiRetryCount         = 0;
 static unsigned long    g_apPausedUntilMs        = 0;
@@ -1177,6 +1181,15 @@ static bool resolveHostDualStack(const String& host, IPAddress& outPrimary, IPAd
     feedWatchdog();
     bool ok4 = resolveHostFamily(host, AF_INET, v4);
     feedWatchdog();
+    const bool ipv6Cooldown = (g_ipv6CooldownUntilMs != 0 && (long)(millis() - g_ipv6CooldownUntilMs) < 0);
+    if (ipv6Cooldown && ok4) {
+      outPrimary = v4;
+      if (ok6) {
+        outFallback = v6;
+        hasFallback = true;
+      }
+      return true;
+    }
     if (ok6) {
       outPrimary = v6;
       if (ok4) {
@@ -1524,7 +1537,7 @@ static int readBatteryAdcMv() {
   return pinMv * 2;
 }
 
-static void recoverI2CBus() {
+static bool recoverI2CBus() {
   pinMode(I2C_SDA, INPUT_PULLUP);
   pinMode(I2C_SCL, INPUT_PULLUP);
   delayMicroseconds(10);
@@ -1543,12 +1556,17 @@ static void recoverI2CBus() {
     delayMicroseconds(10);
     digitalWrite(I2C_SDA, HIGH);
     delayMicroseconds(10);
+    pinMode(I2C_SDA, INPUT_PULLUP);
+    pinMode(I2C_SCL, INPUT_PULLUP);
+    delayMicroseconds(10);
   }
+  return (digitalRead(I2C_SDA) == HIGH && digitalRead(I2C_SCL) == HIGH);
 }
 
 static String scanI2CBus() {
   String found;
   for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+    feedWatchdog();
     if (i2cDevicePresent(addr)) {
       if (found.length() > 0) found += ", ";
       char buf[8];
@@ -1561,12 +1579,67 @@ static String scanI2CBus() {
 
 static bool readPMUBattery(bool trackTransitions = true);
 
+static bool probeAndInitI2cPmu(int maxAttempts) {
+  for (int attempt = 0; attempt < maxAttempts; attempt++) {
+    feedWatchdog();
+    if (attempt > 0) {
+      Wire.end();
+      recoverI2CBus();
+      Wire.begin(I2C_SDA, I2C_SCL);
+      Wire.setClock(100000);
+      Wire.setTimeOut(15);
+      delay(25);
+    }
+    if (i2cDevicePresent(AXP192_ADDR)) {
+      g_state.pmuType = "AXP192 (v1.4)";
+      g_state.pmuI2cOk = true;
+      g_state.detectedRev = 14;
+      // NOTE: On LilyGO T-Call v1.4, DCDC3 supplies the ESP32 3.3V rail (leave reg 0x27 at hardware 3.3V!).
+      uint8_t reg12 = 0, reg33 = 0, reg82 = 0;
+      if (readI2CRegSafe(AXP192_ADDR, 0x12, reg12)) {
+        writeI2CReg(AXP192_ADDR, 0x12, reg12 | 0x02); // Ensure DCDC3 stays ON
+      }
+      if (readI2CRegSafe(AXP192_ADDR, 0x33, reg33)) {
+        writeI2CReg(AXP192_ADDR, 0x33, reg33 | 0x80); // Ensure LiPo charger is enabled
+      }
+      if (readI2CRegSafe(AXP192_ADDR, 0x82, reg82)) {
+        writeI2CReg(AXP192_ADDR, 0x82, reg82 | 0xCC); // Enable Bat V/I + VBUS V/I ADCs
+      }
+      delay(20);
+      readPMUBattery(false);
+      logEvent("PMU", "AXP192 (v1.4) ready: %s | Bat=%dmV (%d%%, %dmA) VBUS=%dmV",
+               g_state.powerSource.c_str(), g_state.batteryMv, g_state.batteryPct,
+               g_state.batteryMa, g_state.vbusMv);
+      return true;
+    }
+    if (i2cDevicePresent(IP5306_ADDR)) {
+      g_state.pmuType = "IP5306 (v1.3)";
+      g_state.pmuI2cOk = true;
+      g_state.detectedRev = 13;
+      configureIP5306Ups();
+      delay(20);
+      readPMUBattery(false);
+      logEvent("PMU", "IP5306 (v1.3) UPS ready (CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X) | %s %d%%",
+               g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0,
+               g_state.ip5306Read1, g_state.ip5306Read4,
+               g_state.powerSource.c_str(), g_state.batteryPct);
+      return true;
+    }
+  }
+  return false;
+}
+
 static void initPMU() {
-  recoverI2CBus();
+  const bool busIdle = recoverI2CBus();
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000); // 100 kHz recommended for IP5306-I2C stability
+  Wire.setTimeOut(15);   // Cap I2C transaction timeout at 15ms to avoid 5.6s scan stalls
   delay(50);
-  g_state.i2cFound = scanI2CBus();
+  if (busIdle) {
+    g_state.i2cFound = scanI2CBus();
+  } else {
+    g_state.i2cFound = "bus-low (no pull-up/idle)";
+  }
   logEvent("I2C", "Bus scan (SDA=%d SCL=%d): %s", I2C_SDA, I2C_SCL, g_state.i2cFound.c_str());
 
   // Probe GPIO 35 battery ADC divider (populated on T-Call v1.4 IP5306-20200811 / SIM800C / external divider)
@@ -1576,54 +1649,25 @@ static void initPMU() {
   logEvent("ADC", "GPIO %d battery divider probe: %d mV (pin=%d mV, valid=%d)",
            BAT_ADC_PIN, adcMv, adcMv / 2, g_state.adcBatValid ? 1 : 0);
 
-  if (i2cDevicePresent(AXP192_ADDR)) {
-    g_state.pmuType = "AXP192 (v1.4)";
-    g_state.pmuI2cOk = true;
-    g_state.detectedRev = 14;
-    // NOTE: On LilyGO T-Call v1.4, DCDC3 supplies the ESP32 3.3V rail (leave reg 0x27 at hardware 3.3V!).
-    uint8_t reg12 = 0, reg33 = 0, reg82 = 0;
-    if (readI2CRegSafe(AXP192_ADDR, 0x12, reg12)) {
-      writeI2CReg(AXP192_ADDR, 0x12, reg12 | 0x02); // Ensure DCDC3 stays ON
-    }
-    if (readI2CRegSafe(AXP192_ADDR, 0x33, reg33)) {
-      writeI2CReg(AXP192_ADDR, 0x33, reg33 | 0x80); // Ensure LiPo charger is enabled
-    }
-    if (readI2CRegSafe(AXP192_ADDR, 0x82, reg82)) {
-      writeI2CReg(AXP192_ADDR, 0x82, reg82 | 0xCC); // Enable Bat V/I + VBUS V/I ADCs
-    }
-    delay(20);
-    readPMUBattery(false);
-    logEvent("PMU", "AXP192 (v1.4) ready: %s | Bat=%dmV (%d%%, %dmA) VBUS=%dmV",
-             g_state.powerSource.c_str(), g_state.batteryMv, g_state.batteryPct,
-             g_state.batteryMa, g_state.vbusMv);
-  } else if (i2cDevicePresent(IP5306_ADDR)) {
-    g_state.pmuType = "IP5306 (v1.3)";
-    g_state.pmuI2cOk = true;
-    g_state.detectedRev = 13;
-    configureIP5306Ups();
-    delay(20);
-    readPMUBattery(false);
-    logEvent("PMU", "IP5306 (v1.3) UPS ready (CTL0=0x%02X CTL1=0x%02X R0=0x%02X R1=0x%02X R4=0x%02X) | %s %d%%",
-             g_state.ip5306Ctl0, g_state.ip5306Ctl1, g_state.ip5306Read0,
-             g_state.ip5306Read1, g_state.ip5306Read4,
-             g_state.powerSource.c_str(), g_state.batteryPct);
-  } else {
-    g_state.pmuType = g_state.adcBatValid ? "IP5306/Direct (ADC GPIO35)" : "Direct / SIM800 VBAT";
-    g_state.pmuI2cOk = false;
-    g_state.detectedRev = 0;
-    if (g_state.adcBatValid) {
-      g_state.batteryMv = adcMv;
-      g_state.batteryPct = lipoMvToPct(adcMv);
-      g_state.batteryPresent = true;
-      g_state.usbPower = (adcMv >= 4160);
-      g_state.charging = (adcMv >= 4185 && adcMv < 4210);
-      g_state.batteryFull = (adcMv >= 4210);
-      g_state.powerSource = g_state.batteryFull ? "USB (Full)" : (g_state.usbPower ? "USB / Charged" : "Battery / Direct");
-    } else {
-      g_state.powerSource = "Battery / Direct";
-    }
-    logEvent("PMU", "No I2C PMU on 0x34/0x75 -> using %s", g_state.pmuType.c_str());
+  if (probeAndInitI2cPmu(busIdle ? 3 : 1)) {
+    return;
   }
+
+  g_state.pmuType = g_state.adcBatValid ? "IP5306/Direct (ADC GPIO35)" : "Direct / SIM800 VBAT";
+  g_state.pmuI2cOk = false;
+  g_state.detectedRev = 0;
+  if (g_state.adcBatValid) {
+    g_state.batteryMv = adcMv;
+    g_state.batteryPct = lipoMvToPct(adcMv);
+    g_state.batteryPresent = true;
+    g_state.usbPower = (adcMv >= 4160);
+    g_state.batteryFull = g_state.usbPower && (adcMv >= 4210);
+    g_state.charging = g_state.usbPower && !g_state.batteryFull;
+    g_state.powerSource = g_state.batteryFull ? "USB (Full)" : (g_state.usbPower ? "USB (Charging)" : "Battery / Direct");
+  } else {
+    g_state.powerSource = "Battery / Direct";
+  }
+  logEvent("PMU", "No I2C PMU on 0x34/0x75 -> using %s", g_state.pmuType.c_str());
 }
 
 static bool readPMUBattery(bool trackTransitions) {
@@ -1773,7 +1817,14 @@ static bool readPMUBattery(bool trackTransitions) {
         g_adcUsbLowStreak = 0;
         g_adcUsbHighStreak = 0;
       }
-      g_state.batteryFull = g_state.usbPower && (adcMv >= 4205);
+      // 30mV hysteresis prevents USB (Charging) <-> USB (Full) flapping from ADC jitter
+      if (!g_state.usbPower) {
+        g_state.batteryFull = false;
+      } else if (adcMv >= 4210) {
+        g_state.batteryFull = true;
+      } else if (adcMv < 4180) {
+        g_state.batteryFull = false;
+      }
       g_state.charging = g_state.usbPower && !g_state.batteryFull;
       g_state.powerSource = g_state.batteryFull
           ? "USB (Full)"
@@ -2973,6 +3024,10 @@ static bool wsConnect() {
     connStart = millis();
     connectedIp = fallbackIp;
     tcpOk = tryConnect(fallbackIp);
+    if (tcpOk && resolvedIp.type() == IPv6 && fallbackIp.type() == IPv4) {
+      g_ipv6CooldownUntilMs = millis() + 600000UL;
+      logEvent("NET", "IPv6 WS failed while IPv4 succeeded -> preferring IPv4 for 10m");
+    }
   }
   unsigned long connMs = millis() - connStart;
   feedWatchdog();
@@ -3127,51 +3182,163 @@ static String buildHttpEndpoint(const char* pathSuffix) {
   return base + String(pathSuffix);
 }
 
+static bool parseHttpUrl(const String& url, bool& isSecure, String& host, uint16_t& port, String& path) {
+  String rest;
+  if (url.startsWith("https://")) {
+    isSecure = true;
+    rest = url.substring(8);
+    port = 443;
+  } else if (url.startsWith("http://")) {
+    isSecure = false;
+    rest = url.substring(7);
+    port = 80;
+  } else {
+    return false;
+  }
+  int slash = rest.indexOf('/');
+  String hostPort = (slash >= 0) ? rest.substring(0, slash) : rest;
+  path = (slash >= 0) ? rest.substring(slash) : "/";
+  if (hostPort.startsWith("[")) {
+    int closeBracket = hostPort.indexOf(']');
+    if (closeBracket < 0) return false;
+    host = hostPort.substring(1, closeBracket);
+    if (closeBracket + 1 < (int)hostPort.length() && hostPort.charAt(closeBracket + 1) == ':') {
+      port = (uint16_t)hostPort.substring(closeBracket + 2).toInt();
+    }
+  } else {
+    int colon = hostPort.indexOf(':');
+    if (colon >= 0) {
+      host = hostPort.substring(0, colon);
+      port = (uint16_t)hostPort.substring(colon + 1).toInt();
+    } else {
+      host = hostPort;
+    }
+  }
+  return host.length() > 0;
+}
+
+static int sendHttpJsonToIp(const IPAddress& ip, uint16_t port, const String& host,
+                            const String& path, bool isSecure, const String& jsonPayload) {
+  WiFiClientSecure secClient;
+  WiFiClient plainClient;
+  Client* stream = nullptr;
+
+  if (isSecure) {
+    if (!connectTlsToIp(secClient, ip, port, host, g_cfg.tlsInsecure, 3000)) {
+      secClient.stop();
+      return -1;
+    }
+    stream = &secClient;
+  } else {
+    plainClient.setTimeout(3000);
+    if (!plainClient.connect(ip, port, 2500)) {
+      plainClient.stop();
+      return -1;
+    }
+    stream = &plainClient;
+  }
+
+  String hostHeader = (host.indexOf(':') >= 0) ? ("[" + host + "]") : host;
+  if ((isSecure && port != 443) || (!isSecure && port != 80)) {
+    hostHeader += ":" + String(port);
+  }
+  String req;
+  req.reserve(256);
+  req += "POST " + path + " HTTP/1.1\r\n";
+  req += "Host: " + hostHeader + "\r\n";
+  req += "User-Agent: ESP32HTTPClient\r\n";
+  req += "Content-Type: application/json\r\n";
+  req += "Content-Length: " + String(jsonPayload.length()) + "\r\n";
+  req += "Connection: close\r\n";
+  if (g_cfg.nodeId.length() > 0) req += "X-ESP32-Node: " + g_cfg.nodeId + "\r\n";
+  if (g_cfg.apiKey.length() > 0) req += "X-ESP32-Key: " + g_cfg.apiKey + "\r\n";
+  req += "\r\n";
+
+  feedWatchdog();
+  bool writeOk = (stream->write((const uint8_t*)req.c_str(), req.length()) == req.length());
+  if (writeOk && jsonPayload.length() > 0) {
+    size_t sent = 0;
+    const uint8_t* ptr = (const uint8_t*)jsonPayload.c_str();
+    const size_t total = jsonPayload.length();
+    while (sent < total) {
+      feedWatchdog();
+      size_t chunk = min((size_t)1024, total - sent);
+      size_t w = stream->write(ptr + sent, chunk);
+      if (w == 0) {
+        writeOk = false;
+        break;
+      }
+      sent += w;
+    }
+  }
+
+  int code = -2;
+  if (writeOk) {
+    unsigned long start = millis();
+    String headers;
+    headers.reserve(512);
+    while (millis() - start < 3500UL) {
+      feedWatchdog();
+      while (stream->available()) {
+        headers += (char)stream->read();
+        if (headers.endsWith("\r\n\r\n") || headers.length() >= 2048) break;
+      }
+      if (headers.endsWith("\r\n\r\n") || headers.length() >= 2048) break;
+      if (!stream->connected() && !stream->available()) break;
+      delay(5);
+    }
+    syncClockFromHttpDateHeader(headers);
+    if (headers.startsWith("HTTP/1.")) {
+      int sp1 = headers.indexOf(' ');
+      if (sp1 > 0 && sp1 + 4 <= (int)headers.length()) {
+        int parsed = headers.substring(sp1 + 1, sp1 + 4).toInt();
+        if (parsed >= 100 && parsed <= 599) code = parsed;
+      }
+    }
+  }
+
+  stream->stop();
+  feedWatchdog();
+  return code;
+}
+
 static int httpPostJson(const String& fullUrl, const String& jsonPayload) {
   if (WiFi.status() != WL_CONNECTED || fullUrl.isEmpty()) return -1;
   feedWatchdog();
-  HTTPClient http;
-  http.setConnectTimeout(2500);
-  http.setTimeout(3500);
-  const char* headerKeys[] = {"Date"};
-  http.collectHeaders(headerKeys, 1);
-  int code = -1;
-  if (fullUrl.startsWith("https://")) {
-    WiFiClientSecure secClient;
-    configureTlsClient(secClient);
-    secClient.setConnectionTimeout(2500);
-    secClient.setHandshakeTimeout(8);
-    if (http.begin(secClient, fullUrl)) {
-      http.addHeader("Content-Type", "application/json");
-      if (g_cfg.nodeId.length() > 0) http.addHeader("X-ESP32-Node", g_cfg.nodeId);
-      if (g_cfg.apiKey.length() > 0) http.addHeader("X-ESP32-Key", g_cfg.apiKey);
-      code = http.POST(jsonPayload);
-      if (http.hasHeader("Date")) {
-        syncClockFromHttpDateHeader("Date: " + http.header("Date") + "\r\n");
-      }
-      http.end();
-    }
-  } else {
-    WiFiClient plainClient;
-    if (http.begin(plainClient, fullUrl)) {
-      http.addHeader("Content-Type", "application/json");
-      if (g_cfg.nodeId.length() > 0) http.addHeader("X-ESP32-Node", g_cfg.nodeId);
-      if (g_cfg.apiKey.length() > 0) http.addHeader("X-ESP32-Key", g_cfg.apiKey);
-      code = http.POST(jsonPayload);
-      if (http.hasHeader("Date")) {
-        syncClockFromHttpDateHeader("Date: " + http.header("Date") + "\r\n");
-      }
-      http.end();
+  bool isSecure = false;
+  String host, path;
+  uint16_t port = 80;
+  if (!parseHttpUrl(fullUrl, isSecure, host, port, path)) {
+    logEvent("HTTP", "Invalid POST URL: %s", fullUrl.c_str());
+    return -1;
+  }
+
+  IPAddress primaryIp, fallbackIp;
+  bool hasFallback = false;
+  if (!resolveHostDualStack(host, primaryIp, fallbackIp, hasFallback)) {
+    logEvent("HTTP", "DNS lookup failed for %s", host.c_str());
+    return -1;
+  }
+
+  int code = sendHttpJsonToIp(primaryIp, port, host, path, isSecure, jsonPayload);
+  if (code < 0 && hasFallback) {
+    logEvent("HTTP", "Primary %s failed (%d); falling back to %s",
+             primaryIp.toString().c_str(), code, fallbackIp.toString().c_str());
+    code = sendHttpJsonToIp(fallbackIp, port, host, path, isSecure, jsonPayload);
+    if (code > 0 && primaryIp.type() == IPv6 && fallbackIp.type() == IPv4) {
+      g_ipv6CooldownUntilMs = millis() + 600000UL;
+      logEvent("NET", "IPv6 HTTPS failed while IPv4 succeeded -> preferring IPv4 for 10m");
     }
   }
+
   if (code > 0) {
     g_lastServerContactMs = millis();
     if (code >= 200 && code < 300) {
       s_rtcOfflineReboots = 0;
       g_serverConfirmedOnce = true;
     }
-  } else if (code < 0) {
-    logEvent("HTTP", "POST %s failed: %s (%d)", fullUrl.c_str(), http.errorToString(code).c_str(), code);
+  } else {
+    logEvent("HTTP", "POST %s failed (%d)", fullUrl.c_str(), code);
   }
   feedWatchdog();
   return code;
@@ -4247,6 +4414,10 @@ static void handleServerMessage(const String& payload) {
   String type = doc["type"] | "";
   String cmdId = doc["cmd_id"] | "";
 
+  if (type == "pong" || type == "hello_ack") {
+    return;
+  }
+
   // N14, R9 & S2: Deduplicate retried server commands, searching the reply cache newest-first.
   // If the original result aged out of the 8-entry cache, reply with result_unknown:true (no "ok").
   if (cmdId.length() > 0 && type != "ack" && type != "ping" && isRecentCmdId(cmdId)) {
@@ -5086,6 +5257,13 @@ static void wsPollIncoming() {
         }
       }
     }
+  }
+
+  // Proactive client keepalive ping well before the 65s stale timeout
+  unsigned long nowWs = millis();
+  if (g_wsConnected && (nowWs - g_lastWsRxMs > 25000UL) && (nowWs - g_lastWsPingMs > 15000UL)) {
+    g_lastWsPingMs = nowWs;
+    wsSendText("{\"type\":\"ping\"}");
   }
 
   // Layer 4 Watchdog: detect half-open TCP/TLS socket after draining buffered frames
@@ -6995,9 +7173,23 @@ void loop() {
     wsPollIncoming();
     replayDeferredServerCommands();
 
-    // Layer 4 Server Offline Watchdog (N3): RTC-backed backoff (10, 30, 60, 120m) + pause while LAN UI active
+    // Layer 4 Server Offline Watchdog (N3 + 2m soft Wi-Fi refresh before reboot):
+    // Renew DHCPv4 + IPv6 SLAAC via soft STA re-association after 2m offline (handles ISP prefix rotation
+    // without a power-spiking ESP.restart); escalate to RTC-backed reboot if still unreachable.
     const bool apClientsActive = (g_apActive && WiFi.softAPgetStationNum() > 0);
     const bool webUiRecentlyActive = (g_lastWebUiRequestMs != 0 && (now - g_lastWebUiRequestMs < 300000UL));
+    if (!g_wsConnected && !g_cfg.serverWsUrl.isEmpty() && !g_cfg.wifiSsid.isEmpty() &&
+        !apClientsActive && !webUiRecentlyActive &&
+        (now - g_lastServerContactMs >= 120000UL) &&
+        (g_lastSoftWifiRefreshMs == 0 || (now - g_lastSoftWifiRefreshMs >= 120000UL))) {
+      g_lastSoftWifiRefreshMs = now;
+      g_ipv6CooldownUntilMs = now + 600000UL;
+      logEvent("WIFI", "Server unreachable >2m while STA connected -> refreshing Wi-Fi STA (DHCP/IPv6 renew)");
+      WiFi.disconnect(false, false);
+      delay(50);
+      applyWifiStationConfig();
+      WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
+    }
     uint32_t srvRebootDelay = offlineRebootDelayMs(SERVER_OFFLINE_REBOOT_MS);
     if (!g_wsConnected && !g_cfg.serverWsUrl.isEmpty() && !apClientsActive && !webUiRecentlyActive &&
         (now - g_lastServerContactMs >= srvRebootDelay)) {
@@ -7040,6 +7232,13 @@ void loop() {
   }
 
   // 6b. Fast PMU/ADC power & battery state poll (2s) -> instant UPS failover / USB restore telemetry
+  if (!g_state.pmuI2cOk && (now - g_lastPmuReprobeMs >= 120000UL)) {
+    g_lastPmuReprobeMs = now;
+    if (probeAndInitI2cPmu(1)) {
+      g_lastHeartbeatMs = now;
+      sendHeartbeatTelemetry(false);
+    }
+  }
   if ((g_state.pmuI2cOk || g_state.adcBatValid) && (now - g_lastPmuPollMs > PMU_POLL_INTERVAL_MS)) {
     g_lastPmuPollMs = now;
     if (readPMUBattery(true)) {
