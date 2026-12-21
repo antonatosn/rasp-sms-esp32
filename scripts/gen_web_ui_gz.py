@@ -12,11 +12,46 @@ import gzip
 import hashlib
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "lilygo_tcall_relay" / "web_ui.h"
 DST = ROOT / "lilygo_tcall_relay" / "web_ui_gz.h"
+FLASHER_JS = ROOT / "web-flasher" / "app.js"
+
+
+def check_embedded_js(html_bytes: bytes, require_node: bool = False) -> None:
+    """Parse every inline <script> block in web_ui.h and web-flasher/app.js with `node --check` (Z1)."""
+    node = shutil.which("node")
+    if not node:
+        if require_node:
+            raise RuntimeError("node is required to syntax-check embedded web_ui.h scripts")
+        return
+    html_text = html_bytes.decode("utf-8")
+    scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE)
+    if not scripts:
+        raise RuntimeError(f"No <script> blocks found in {SRC}")
+    for idx, js in enumerate(scripts):
+        if not js.strip():
+            continue
+        with tempfile.NamedTemporaryFile("w", suffix=f"_script{idx}.js", encoding="utf-8", delete=False) as tf:
+            tf.write(js)
+            tmp_path = pathlib.Path(tf.name)
+        try:
+            proc = subprocess.run([node, "--check", str(tmp_path)], capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"JavaScript syntax error in {SRC.name} <script> block #{idx}:\n{proc.stderr.strip()}"
+                )
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    if FLASHER_JS.exists():
+        proc = subprocess.run([node, "--check", str(FLASHER_JS)], capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"JavaScript syntax error in {FLASHER_JS}:\n{proc.stderr.strip()}")
 
 
 def extract_html(src_text: str) -> bytes:
@@ -63,8 +98,14 @@ def parse_header_bytes(header_text: str) -> tuple[bytes, str]:
 
 def main() -> int:
     raw = extract_html(SRC.read_text(encoding="utf-8"))
+    require_node = "--require-js-check" in sys.argv
 
     if "--check" in sys.argv:
+        try:
+            check_embedded_js(raw, require_node=require_node)
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         if not DST.exists():
             print(f"ERROR: {DST} is missing; run python3 scripts/gen_web_ui_gz.py", file=sys.stderr)
             return 1
@@ -85,9 +126,14 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"OK: {DST.name} decompresses cleanly to {SRC.name} ({len(raw)} B raw / {len(gz_stored)} B gzip, ETag={etag_stored})")
+        print(f"OK: {DST.name} decompresses cleanly to {SRC.name} ({len(raw)} B raw / {len(gz_stored)} B gzip, ETag={etag_stored}, JS syntax OK)")
         return 0
 
+    try:
+        check_embedded_js(raw, require_node=require_node)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     gz = gzip.compress(raw, compresslevel=9, mtime=0)
     expected = render_header(raw, gz)
     DST.write_text(expected, encoding="utf-8", newline="\n")

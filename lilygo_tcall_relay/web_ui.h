@@ -1845,6 +1845,7 @@ async function runNetDiag(action) {
   } finally {
     setBusy(false);
   }
+}
 
 async function toggleModemCooldown() {
   const active = Boolean(state.status && state.status.modem_cooldown);

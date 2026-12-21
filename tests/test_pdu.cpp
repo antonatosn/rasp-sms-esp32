@@ -530,24 +530,42 @@ int main() {
     CHECK(pdu_core::ip5306NextChargerState(true, 4050, true, 5000UL, 600000UL) == true);
     CHECK(pdu_core::ip5306NextChargerState(true, 4120, true, 5000UL, 600000UL) == false);
 
-    // Home PLMN extraction for CREG=0,3 recovery
-    CHECK(pdu_core::extractHomePlmn("202053024325685") == "20205");
-    CHECK(pdu_core::extractHomePlmn("20205").empty());
-    CHECK(pdu_core::extractHomePlmn("20205302432568A").empty());
+    // v2.9.12 (Z2): SIM EF_AD MNC length parser & 2-/3-digit Home PLMN extraction
+    CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 144,0,\"00000002\"\r\nOK\r\n") == 2);
+    CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 144,0,\"00000103\"\r\nOK\r\n") == 3);
+    CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 144,0,\"000000\"\r\nOK\r\n") == 0);
+    CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 105,130,\"\"\r\nOK\r\n") == 0);
+    CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 144,0,\"00000004\"\r\nOK\r\n") == 0);
 
-    // v2.9.11: Modem cooldown clamping & stuck manual/deregistered COPS detector
+    CHECK(pdu_core::extractHomePlmn("202053024325685", 2) == "20205");
+    CHECK(pdu_core::extractHomePlmn("310410123456789", 3) == "310410");
+    CHECK(pdu_core::extractHomePlmn("202053024325685", 0).empty()); // Unknown MNC length -> never guess
+    CHECK(pdu_core::extractHomePlmn("20205", 2).empty());
+    CHECK(pdu_core::extractHomePlmn("20205302432568A", 2).empty());
+
+    // v2.9.11 / v2.9.12 (Z2): Modem cooldown clamping & AT+COPS? mode parser (any non-0 mode needs restore)
     CHECK(pdu_core::clampModemCooldownSec(0) == 0U);
     CHECK(pdu_core::clampModemCooldownSec(-5) == 300U);
     CHECK(pdu_core::clampModemCooldownSec(10) == 30U);
     CHECK(pdu_core::clampModemCooldownSec(300) == 300U);
     CHECK(pdu_core::clampModemCooldownSec(9999) == 1800U);
 
-    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 1\r\nOK\r\n") == true);
-    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 2\r\nOK\r\n") == true);
-    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 1,2,\"20205\"\r\nOK\r\n") == false);
-    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 0,0,\"vodafone\"\r\nOK\r\n") == false);
-    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 0\r\nOK\r\n") == false);
-    CHECK(pdu_core::isCopsModeStuckManual("ERROR\r\n") == false);
+    CHECK(pdu_core::parseCopsMode("+COPS: 0\r\nOK\r\n") == 0);
+    CHECK(pdu_core::parseCopsMode("+COPS: 0,0,\"vodafone\"\r\nOK\r\n") == 0);
+    CHECK(pdu_core::parseCopsMode("+COPS: 1\r\nOK\r\n") == 1);
+    CHECK(pdu_core::parseCopsMode("+COPS: 1,2,\"00101\"\r\nOK\r\n") == 1);
+    CHECK(pdu_core::parseCopsMode("+COPS: 2\r\nOK\r\n") == 2);
+    CHECK(pdu_core::parseCopsMode("+COPS: 4,2,\"20205\"\r\nOK\r\n") == 4);
+    CHECK(pdu_core::parseCopsMode("+COPS: 99\r\n") == -1);
+    CHECK(pdu_core::parseCopsMode("ERROR\r\n") == -1);
+
+    CHECK(pdu_core::isCopsModeNonAuto("+COPS: 0\r\nOK\r\n") == false);
+    CHECK(pdu_core::isCopsModeNonAuto("+COPS: 0,0,\"vodafone\"\r\nOK\r\n") == false);
+    CHECK(pdu_core::isCopsModeNonAuto("+COPS: 1\r\nOK\r\n") == true);
+    CHECK(pdu_core::isCopsModeNonAuto("+COPS: 1,2,\"20205\"\r\nOK\r\n") == true);
+    CHECK(pdu_core::isCopsModeNonAuto("+COPS: 2\r\nOK\r\n") == true);
+    CHECK(pdu_core::isCopsModeNonAuto("+COPS: 4,2,\"20205\"\r\nOK\r\n") == true);
+    CHECK(pdu_core::isCopsModeNonAuto("ERROR\r\n") == false);
   }
 
   // 12. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)
