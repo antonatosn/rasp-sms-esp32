@@ -105,7 +105,7 @@ jobs:
           # I3 & U6: Derive FIRMWARE_VERSION and FIRMWARE_VERSION_SEQ directly from the release tag
           printf '#pragma once\n#define FIRMWARE_VERSION "%s"\n#define FIRMWARE_VERSION_SEQ %sUL\n' \
             "${TAG#v}" "$FW_SEQ" > lilygo_tcall_relay/version.h
-          python3 scripts/gen_web_ui_gz.py --check
+          python3 scripts/gen_web_ui_gz.py --check --require-js-check
 
           mkdir -p build_out
           SIGNED_OTA=false

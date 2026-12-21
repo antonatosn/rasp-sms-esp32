@@ -912,7 +912,7 @@ inline bool isIp5306FloatingNoBattery(int adcOnMv, int adcOffMv, uint8_t r78Off)
 // v2.9.8 / v2.9.9 (Y4): Hysteresis + minimum dwell decision for IP5306 80% charge cap (SYS_CTL0 bit 4).
 // Stops charging at >=4020 mV (~80% SoC, resting OCV) and resumes at <=3920 mV (~70% SoC);
 // enforces minDwellMs between state changes to prevent rapid toggling on high-R_int cells
-// (except immediate safety cutoff at >=4120 mV).
+// (except immediate safety cutoff at >=4120 mV resting OCV).
 inline bool ip5306NextChargerState(bool currentlyCharging, int batteryMv, bool cap80,
                                    uint32_t elapsedSinceToggleMs = 600000UL,
                                    uint32_t minDwellMs = 600000UL) {
@@ -922,6 +922,61 @@ inline bool ip5306NextChargerState(bool currentlyCharging, int batteryMv, bool c
   if (batteryMv >= 4020) return false;
   if (batteryMv <= 3920) return true;
   return currentlyCharging;
+}
+
+// v2.9.13 (AA1): Decide action while actively charging in an 80% mode.
+// Only stop immediately without a resting-OCV pause if voltage exceeds the 4.14 V hardware ceiling
+// (>=4180 mV, e.g. I2C ceiling write failed). Otherwise, route >=4020 mV (after dwell) or >=4120 mV
+// (during dwell) through the 30s-throttled resting-OCV check so cell/wiring IR drop never stops short of 80%.
+enum class Ip5306Cap80ChargeAction {
+  KeepCharging = 0,
+  MeasureOcv   = 1,
+  StopNow      = 2
+};
+
+inline Ip5306Cap80ChargeAction ip5306Cap80ChargeAction(int underChargeMv,
+                                                       uint32_t dwellElapsedMs,
+                                                       uint32_t minDwellMs,
+                                                       uint32_t ocvElapsedMs,
+                                                       uint32_t ocvThrottleMs) {
+  if (underChargeMv >= 4180) {
+    return Ip5306Cap80ChargeAction::StopNow;
+  }
+  const bool needOcv = (dwellElapsedMs >= minDwellMs)
+                         ? (underChargeMv >= 4020)
+                         : (underChargeMv >= 4120);
+  if (needOcv && ocvElapsedMs >= ocvThrottleMs) {
+    return Ip5306Cap80ChargeAction::MeasureOcv;
+  }
+  return Ip5306Cap80ChargeAction::KeepCharging;
+}
+
+// v2.9.13 (AA4): Detect IP5306 CHG_CTL0 (0x20) / CHG_CTL2 (0x22) registers whose lower 2 bits are
+// already cleared to 00/00 (4.14 V / 0 mV from an earlier 80% mode) so we never store them as originals.
+inline bool isIp5306ChgRegsAlreadyLowered(uint8_t chg0, uint8_t chg2) {
+  return ((chg0 & 0x03U) == 0U) && ((chg2 & 0x03U) == 0U);
+}
+
+// v2.9.13 (AA4): Restore standard IP5306 datasheet default lower 2 bits (4.17 V + 28 mV = 4.198 V)
+// while preserving the chip's own upper 6 bits untouched.
+inline void ip5306ApplyDefaultChgBits(uint8_t curChg0, uint8_t curChg2,
+                                      uint8_t& outChg0, uint8_t& outChg2) {
+  outChg0 = static_cast<uint8_t>((curChg0 & ~0x03U) | 0x01U);
+  outChg2 = static_cast<uint8_t>((curChg2 & ~0x03U) | 0x02U);
+}
+
+// v2.9.13 (AA3): Wrap-safe monotonic elapsed helper that clamps to 0 when nowMs precedes startMs
+// (e.g. when a long resumeModemFromCooldown() updated startMs later in the same loop() pass).
+inline uint32_t elapsedMsSafe(uint32_t nowMs, uint32_t startMs) {
+  if (startMs == 0U) return 0U;
+  int32_t diff = static_cast<int32_t>(nowMs - startMs);
+  return (diff > 0) ? static_cast<uint32_t>(diff) : 0U;
+}
+
+inline bool isOtaModemRollbackDue(uint32_t nowMs, uint32_t modemClockStartMs,
+                                  bool cooldownActive, uint32_t timeoutMs = 240000UL) {
+  if (cooldownActive || modemClockStartMs == 0U) return false;
+  return elapsedMsSafe(nowMs, modemClockStartMs) >= timeoutMs;
 }
 
 // v2.9.12 (Z2): Parse MNC digit length (2 or 3) from SIM EF_AD (0x6FAD / 28589) AT+CRSM response.

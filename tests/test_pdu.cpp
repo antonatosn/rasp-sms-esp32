@@ -525,10 +525,42 @@ int main() {
     CHECK(pdu_core::ip5306NextChargerState(false, 3920, true) == true);
     CHECK(pdu_core::ip5306NextChargerState(false, 3600, true) == true);
 
-    // Y4: Min dwell suppresses chatter within 10m, except immediate safety cutoff >=4120 mV
+    // Y4: Min dwell suppresses chatter within 10m, except immediate safety cutoff >=4120 mV resting OCV
     CHECK(pdu_core::ip5306NextChargerState(false, 3900, true, 5000UL, 600000UL) == false);
     CHECK(pdu_core::ip5306NextChargerState(true, 4050, true, 5000UL, 600000UL) == true);
     CHECK(pdu_core::ip5306NextChargerState(true, 4120, true, 5000UL, 600000UL) == false);
+
+    // v2.9.13 (AA1): Under-charge evaluation only stops immediately at >=4180 mV (ceiling write fault);
+    // normal CV readings (4120..4179 mV) go through the 30s-throttled resting-OCV check.
+    using CapAct = pdu_core::Ip5306Cap80ChargeAction;
+    CHECK(pdu_core::ip5306Cap80ChargeAction(4140, 5000UL, 600000UL, 30000UL, 30000UL) == CapAct::MeasureOcv);
+    CHECK(pdu_core::ip5306Cap80ChargeAction(4140, 5000UL, 600000UL, 10000UL, 30000UL) == CapAct::KeepCharging);
+    CHECK(pdu_core::ip5306Cap80ChargeAction(4050, 5000UL, 600000UL, 30000UL, 30000UL) == CapAct::KeepCharging);
+    CHECK(pdu_core::ip5306Cap80ChargeAction(4050, 600000UL, 600000UL, 30000UL, 30000UL) == CapAct::MeasureOcv);
+    CHECK(pdu_core::ip5306Cap80ChargeAction(4050, 600000UL, 600000UL, 5000UL, 30000UL) == CapAct::KeepCharging);
+    CHECK(pdu_core::ip5306Cap80ChargeAction(4019, 600000UL, 600000UL, 30000UL, 30000UL) == CapAct::KeepCharging);
+    CHECK(pdu_core::ip5306Cap80ChargeAction(4180, 5000UL, 600000UL, 0UL, 30000UL) == CapAct::StopNow);
+
+    // v2.9.13 (AA4): Detect already-lowered 00/00 CHG_CTL0/CHG_CTL2 bits & restore defaults preserving upper bits
+    CHECK(pdu_core::isIp5306ChgRegsAlreadyLowered(0x20U, 0x00U) == true);
+    CHECK(pdu_core::isIp5306ChgRegsAlreadyLowered(0xFCU, 0xA4U) == true);
+    CHECK(pdu_core::isIp5306ChgRegsAlreadyLowered(0x21U, 0x00U) == false);
+    CHECK(pdu_core::isIp5306ChgRegsAlreadyLowered(0x20U, 0x02U) == false);
+    uint8_t defC0 = 0, defC2 = 0;
+    pdu_core::ip5306ApplyDefaultChgBits(0xACU, 0x54U, defC0, defC2);
+    CHECK(defC0 == 0xADU);
+    CHECK(defC2 == 0x56U);
+
+    // v2.9.13 (AA3): Wrap-safe elapsed helper & post-OTA modem rollback clock reset on cooldown resume
+    CHECK(pdu_core::elapsedMsSafe(1000UL, 0UL) == 0UL);
+    CHECK(pdu_core::elapsedMsSafe(300000UL, 310000UL) == 0UL); // start updated later in same loop pass
+    CHECK(pdu_core::elapsedMsSafe(310000UL, 310000UL) == 0UL);
+    CHECK(pdu_core::elapsedMsSafe(550000UL, 310000UL) == 240000UL);
+    CHECK(pdu_core::elapsedMsSafe(100UL, 0xFFFFFF9CUL) == 200UL); // millis() wrap-around
+    CHECK(pdu_core::isOtaModemRollbackDue(500000UL, 1000UL, true, 240000UL) == false);   // paused during cooldown
+    CHECK(pdu_core::isOtaModemRollbackDue(310000UL, 310000UL, false, 240000UL) == false); // freshly resumed past 4m total uptime
+    CHECK(pdu_core::isOtaModemRollbackDue(549999UL, 310000UL, false, 240000UL) == false);
+    CHECK(pdu_core::isOtaModemRollbackDue(550000UL, 310000UL, false, 240000UL) == true);  // full 4m elapsed since resume
 
     // v2.9.12 (Z2): SIM EF_AD MNC length parser & 2-/3-digit Home PLMN extraction
     CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 144,0,\"00000002\"\r\nOK\r\n") == 2);

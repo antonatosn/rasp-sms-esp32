@@ -2,6 +2,24 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.13
+
+### IP5306 80%/No-Battery Persistence, Cooldown Rollback Timer & Release Check Fixes (`AA1–AA4` + Section 7)
+- **IP5306 80% Cap Resting-OCV Cutoff (`AA1`)**:
+  - Removed the immediate under-charge `>= 4120 mV` stop in `readPMUBattery()` (which could stop short of 80% on higher-resistance cells/leads during CV charging) and routed all `>= 4020 mV` (post-dwell) and `>= 4120 mV` (during dwell) charge checks through the 30 s throttled 250 ms resting-OCV pause (`pdu_core::ip5306Cap80ChargeAction`).
+  - Kept an immediate under-charge safety stop only at `>= 4180 mV` (above the `4.14 V` hardware ceiling, acting only if an I²C ceiling write fails) and labeled the log line accurately as `(OCV)` vs `(charging ceiling)`.
+- **Preserve No-Battery State Across Warm Reboots, Hard Resets & Cooldowns (`AA2`)**:
+  - Persists GPIO 35 battery-divider presence (`adc_seen = 1`) once in NVS `tcall_pmu` (without erasing it when clearing `orig_*` keys) and verifies GPIO 35 with the IP5306 charger briefly ON whenever `adc_seen` is set or the charger was already OFF (`SYS_CTL0` bit 4 = 0).
+  - Prevents battery-free boards whose floating rail decayed `< 2600 mV` from skipping the no-battery probe and turning the charger back ON after a warm reboot, modem hard reset, or cooldown resume.
+- **Restart Post-OTA Modem Rollback Clock on Cooldown Resume (`AA3`)**:
+  - Tracks `g_modemRollbackClockStartMs` separately from `g_firstLoopMs`, restarting the 4-minute `AT+CMGL=4 OK` modem rollback window whenever `resumeModemFromCooldown()` (or `hardResetSim800()` out of cooldown) powers SIM800 back up (`pdu_core::elapsedMsSafe` / `isOtaModemRollbackDue`), preventing an immediate rollback on the resume pass.
+- **Guard Already-Lowered IP5306 Charge Registers on Upgrade (`AA4`)**:
+  - When entering an 80% mode with no prior NVS record (or reading a `2.9.12` record that captured `00/00` lower bits), `pdu_core::isIp5306ChgRegsAlreadyLowered()` refuses to treat already-lowered `CHG_CTL0`/`CHG_CTL2` bits `1:0 == 00` as factory originals, logs a warning, and restores IP5306 datasheet default lower bits (`4.17 V` + `28 mV`, preserving upper 6 bits) when leaving 80% mode.
+- **Section 7 Cleanups**:
+  - `pulse_pwkey` (Server WS `diag` and LAN `/api/diag`) now delegates to `resumeModemFromCooldown()` when called during an active cooldown so `MODEM_POWER_ON` and `MODEM_RST` are raised cleanly, and removed the duplicate `ensureCopsAutoModeIfStuck()` call inside `resumeModemFromCooldown()`.
+  - `scripts/gen_web_ui_gz.py --check` now prints `JS check skipped (node not found)` instead of `JS syntax OK` when Node.js is absent, and `.github/workflows/release.yml` passes `--require-js-check`.
+  - Documented in `README.md` that boot, cooldown resume, and cellular watchdog recovery reset manual `AT+COPS` selections back to automatic (`AT+COPS=0`).
+
 ## v2.9.12
 
 ### Web UI JS Syntax Fix & CI Parse Gate (`Z1`), Full `AT+COPS` / `EF_AD` Fix (`Z2`), IP5306 80% NVS/OCV Fixes (`Z3`, `Z4`)

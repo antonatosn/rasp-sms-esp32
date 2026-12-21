@@ -23,13 +23,16 @@ DST = ROOT / "lilygo_tcall_relay" / "web_ui_gz.h"
 FLASHER_JS = ROOT / "web-flasher" / "app.js"
 
 
-def check_embedded_js(html_bytes: bytes, require_node: bool = False) -> None:
-    """Parse every inline <script> block in web_ui.h and web-flasher/app.js with `node --check` (Z1)."""
+def check_embedded_js(html_bytes: bytes, require_node: bool = False) -> bool:
+    """Parse every inline <script> block in web_ui.h and web-flasher/app.js with `node --check` (Z1).
+
+    Returns True when Node.js syntax checks ran and passed, or False when skipped because `node` is absent.
+    """
     node = shutil.which("node")
     if not node:
         if require_node:
             raise RuntimeError("node is required to syntax-check embedded web_ui.h scripts")
-        return
+        return False
     html_text = html_bytes.decode("utf-8")
     scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE)
     if not scripts:
@@ -52,6 +55,7 @@ def check_embedded_js(html_bytes: bytes, require_node: bool = False) -> None:
         proc = subprocess.run([node, "--check", str(FLASHER_JS)], capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"JavaScript syntax error in {FLASHER_JS}:\n{proc.stderr.strip()}")
+    return True
 
 
 def extract_html(src_text: str) -> bytes:
@@ -102,7 +106,7 @@ def main() -> int:
 
     if "--check" in sys.argv:
         try:
-            check_embedded_js(raw, require_node=require_node)
+            js_checked = check_embedded_js(raw, require_node=require_node)
         except Exception as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -126,7 +130,8 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"OK: {DST.name} decompresses cleanly to {SRC.name} ({len(raw)} B raw / {len(gz_stored)} B gzip, ETag={etag_stored}, JS syntax OK)")
+        js_status = "JS syntax OK" if js_checked else "JS check skipped (node not found)"
+        print(f"OK: {DST.name} decompresses cleanly to {SRC.name} ({len(raw)} B raw / {len(gz_stored)} B gzip, ETag={etag_stored}, {js_status})")
         return 0
 
     try:
