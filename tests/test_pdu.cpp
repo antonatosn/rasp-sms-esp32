@@ -534,6 +534,20 @@ int main() {
     CHECK(pdu_core::extractHomePlmn("202053024325685") == "20205");
     CHECK(pdu_core::extractHomePlmn("20205").empty());
     CHECK(pdu_core::extractHomePlmn("20205302432568A").empty());
+
+    // v2.9.11: Modem cooldown clamping & stuck manual/deregistered COPS detector
+    CHECK(pdu_core::clampModemCooldownSec(0) == 0U);
+    CHECK(pdu_core::clampModemCooldownSec(-5) == 300U);
+    CHECK(pdu_core::clampModemCooldownSec(10) == 30U);
+    CHECK(pdu_core::clampModemCooldownSec(300) == 300U);
+    CHECK(pdu_core::clampModemCooldownSec(9999) == 1800U);
+
+    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 1\r\nOK\r\n") == true);
+    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 2\r\nOK\r\n") == true);
+    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 1,2,\"20205\"\r\nOK\r\n") == false);
+    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 0,0,\"vodafone\"\r\nOK\r\n") == false);
+    CHECK(pdu_core::isCopsModeStuckManual("+COPS: 0\r\nOK\r\n") == false);
+    CHECK(pdu_core::isCopsModeStuckManual("ERROR\r\n") == false);
   }
 
   // 12. R13: Property-based round-trip suite (2,000+ random GSM-7 & UCS-2 texts + boundary sweeps)

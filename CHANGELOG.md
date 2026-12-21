@@ -2,6 +2,16 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.11
+
+### SIM800 Timed Cool-Down (`modem_cooldown` / `modem_resume`) & Sticky-COPS Fix
+- **SIM800 Timed Cool-Down (`modem_cooldown` / `modem_resume`)**:
+  - Added `modem_cooldown` (`duration_sec`, default `300 s`, clamped `30–1800 s`, `0` = resume immediately) and `modem_resume` across WebSocket commands, `diag` actions, LAN `/api/diag`, and the on-device Web UI (**Pause SIM800 (5m)** / **Resume SIM800** toggle button).
+  - Cleanly powers SIM800 down (`AT+CPOWD=1`, falling back to `AT+CFUN=0`, then drops `MODEM_POWER_ON`/`MODEM_RST`), pauses all SIM800 watchdogs, AT telemetry, SMS polling, and `PENDING_VERIFY` modem rollback checks during the countdown, reports `modem_cooldown` and `modem_cooldown_remaining_sec` in telemetry, and automatically wakes + re-initializes SIM800 when the timer expires.
+- **Sticky Manual-Mode `COPS` Fix (`CREG=0,3` / `CREG=0,0`)**:
+  - Replaced sticky `AT+COPS=1,2,"<plmn>"` in the cellular `CREG=*,3` watchdog with `AT+COPS=4,2,"<plmn>"` (manual with automatic fallback) + `AT+COPS=3,0` so a failed Home-PLMN attempt can no longer persist manual mode (`+COPS: 1` / `+CREG: 0,0`) across reboots.
+  - Added automatic detection (`pdu_core::isCopsModeStuckManual`) at modem boot and in the cellular watchdog to restore `AT+COPS=0` + `AT+COPS=3,0` whenever SIM800 is stuck in `+COPS: 1` (unregistered), `+COPS: 2` (deregistered), or `+CREG: *,0`.
+
 ## v2.9.10
 
 ### Release Pipeline Fix (`_flasher_manifest.json` `jq` variable)
