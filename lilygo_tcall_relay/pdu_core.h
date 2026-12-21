@@ -933,4 +933,36 @@ inline std::string extractHomePlmn(const std::string& imsi) {
   return imsi.substr(0, 5);
 }
 
+// v2.9.11: Clamp requested SIM800 cooldown pause duration (0 = resume immediately; <0 = 300s default; 30..1800s).
+inline uint32_t clampModemCooldownSec(int requestedSec) {
+  if (requestedSec == 0) return 0U;
+  if (requestedSec < 0) return 300U;
+  if (requestedSec < 30) return 30U;
+  if (requestedSec > 1800) return 1800U;
+  return static_cast<uint32_t>(requestedSec);
+}
+
+// v2.9.11: Detect SIM800 stuck in manual mode with no registered operator ("+COPS: 1")
+// or deregistered ("+COPS: 2"), which persists across resets and leaves CREG idle at 0,0.
+inline bool isCopsModeStuckManual(const std::string& copsResp) {
+  size_t pos = copsResp.find("+COPS:");
+  if (pos == std::string::npos) return false;
+  size_t lineStart = pos + 6;
+  size_t lineEnd = copsResp.find_first_of("\r\n", lineStart);
+  std::string line = (lineEnd == std::string::npos)
+    ? copsResp.substr(lineStart)
+    : copsResp.substr(lineStart, lineEnd - lineStart);
+  size_t i = 0;
+  while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+  if (i >= line.size() || line[i] < '0' || line[i] > '9') return false;
+  int mode = line[i] - '0';
+  if (i + 1 < line.size() && line[i + 1] >= '0' && line[i + 1] <= '9') return false;
+  if (mode == 2) return true; // Deregistered
+  if (mode == 1) {
+    // Manual mode with no quoted operator string -> stuck unregistered
+    return line.find('"') == std::string::npos;
+  }
+  return false;
+}
+
 }  // namespace pdu_core

@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20910UL
+  #define FIRMWARE_VERSION_SEQ 20911UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -543,6 +543,13 @@ static bool             g_locateLedState         = false;
 static const unsigned long LOCATE_BLINK_STEP_MS  = 120UL;
 static const uint32_t   LOCATE_DEFAULT_SEC       = 20;
 static const uint32_t   LOCATE_MAX_SEC           = 120;
+
+// v2.9.11: Timed SIM800 cool-down / RF-off pause (suspends watchdogs & auto-resumes via PWRKEY)
+static bool             g_modemCooldownActive    = false;
+static unsigned long    g_modemCooldownUntilMs   = 0;
+static const uint32_t   MODEM_COOLDOWN_DEFAULT_SEC = 300;
+static const uint32_t   MODEM_COOLDOWN_MAX_SEC     = 1800;
+
 static unsigned long    g_lastModemOkMs          = 0;
 static unsigned long    g_lastCellRegMs          = 0;
 static String           g_lastWatchdogEvent      = "None (Healthy)";
@@ -563,6 +570,10 @@ static uint32_t         g_lastLoopMs             = 0;
 void initSim800Modem();
 void hardResetSim800(const String& reason);
 void pulseSim800Pwkey();
+static uint32_t getModemCooldownRemainingSec();
+static String startModemCooldown(uint32_t durationSec, const char* source);
+static String resumeModemFromCooldown(const char* source);
+static void ensureCopsAutoModeIfStuck(const char* context);
 void pulseSim800PwkeyPolarity(bool inverted);
 void refreshModemTelemetry(bool full = true);
 void pollSimSmsMessages();
@@ -2329,6 +2340,10 @@ static bool tryAutobaudRecovery() {
 }
 
 void hardResetSim800(const String& reason) {
+  if (g_modemCooldownActive) {
+    g_modemCooldownActive = false;
+    g_modemCooldownUntilMs = 0;
+  }
   g_totalHardResets++;
   g_consecutiveHardResets++;
   g_lastWatchdogEvent = reason + " (Hard Reset #" + String(g_totalHardResets) + ")";
@@ -2423,6 +2438,16 @@ static void applySimSmsSettings() {
   }
 }
 
+// v2.9.11: Ensure SIM800 is never left stuck in persistent manual/deregistered COPS mode (+COPS: 1 / +COPS: 2).
+static void ensureCopsAutoModeIfStuck(const char* context) {
+  String copsResp = sendAT("AT+COPS?", 1500);
+  if (pdu_core::isCopsModeStuckManual(std::string(copsResp.c_str(), copsResp.length()))) {
+    logEvent("SIM800", "Stuck manual/deregistered COPS detected (%s) -> restoring AT+COPS=0 + AT+COPS=3,0", context);
+    sendAT("AT+COPS=0", 12000);
+    sendAT("AT+COPS=3,0", 1500);
+  }
+}
+
 void initSim800Modem() {
   Serial.println("[SIM800] Powering up modem on T-Call Relay...");
   g_simSmsConfigured = false;
@@ -2507,6 +2532,7 @@ void initSim800Modem() {
   // PDU mode (0) for full UCS-2 + Multipart SMS support
   if (cpin.indexOf("READY") >= 0) {
     applySimSmsSettings();
+    ensureCopsAutoModeIfStuck("boot");
   } else {
     sendAT("AT+CMGF=0", 1500);
     sendAT("AT+CNMI=2,1,0,0,0", 1500);
@@ -2565,6 +2591,19 @@ static unsigned long g_lastSlowModemPollMs = 0;
 
 void refreshModemTelemetry(bool full) {
   readPMUBattery();
+
+  if (g_modemCooldownActive) {
+    g_state.modemReady     = false;
+    g_state.cellRegistered = false;
+    g_state.cpinStatus     = "COOLDOWN";
+    g_state.carrier        = "";
+    g_state.cregRaw        = "0,0";
+    g_state.csq            = 0;
+    g_state.dbm            = -113;
+    g_simSmsConfigured     = false;
+    applyDhcpHostname(true);
+    return;
+  }
 
   String atResp = sendAT("AT", 1000);
   g_state.modemReady = (atResp.indexOf("OK") >= 0);
@@ -2756,6 +2795,7 @@ void refreshModemTelemetry(bool full) {
 // Watchdog Supervisor (Layers 2, 3 & 3b)
 // ============================================================================
 static void runModemWatchdogSupervisor() {
+  if (g_modemCooldownActive) return;
   unsigned long now = millis();
 
   // Layer 2: SIM800 UART Liveness Watchdog (N5: deterministic PWRKEY polarity, never flip in Layer 2)
@@ -2808,16 +2848,29 @@ static void runModemWatchdogSupervisor() {
       uint32_t waitedMin = g_cellResetBackoffMs / 60000UL;
       g_cellResetBackoffMs = (g_cellResetBackoffMs >= 1800000UL) ? 3600000UL : (g_cellResetBackoffMs * 2UL);
       if (g_totalCellResets % 2 == 1) {
-        // v2.9.9: If SIM800 reports Registration Denied (CREG=*,3), try explicit Home-PLMN select first
+        // v2.9.11: First check for stuck manual/deregistered COPS (+COPS: 1 / +COPS: 2) or idle CREG=*,0,
+        // and restore automatic selection. For CREG=*,3 (Registration Denied), use mode 4 (manual with
+        // automatic fallback) instead of sticky mode 1 so reboots never stay stuck at +COPS: 1 / CREG=0,0.
+        String curCops = sendAT("AT+COPS?", 1500);
+        const bool copsStuck = pdu_core::isCopsModeStuckManual(std::string(curCops.c_str(), curCops.length()));
         std::string homePlmn = pdu_core::extractHomePlmn(std::string(g_state.imsi.c_str(), g_state.imsi.length()));
-        if (g_state.cregRaw.endsWith(",3") && !homePlmn.empty()) {
-          g_lastWatchdogEvent = "CREG Denied (0,3) >" + String(waitedMin) + "m -> Home PLMN " + String(homePlmn.c_str());
-          logEvent("WDT", "Cellular CREG=%s >%lum -> forcing Home PLMN %s then AT+COPS=0 fallback",
+        if (copsStuck || g_state.cregRaw.endsWith(",0")) {
+          g_lastWatchdogEvent = "Stuck COPS/Idle CREG (" + g_state.cregRaw + ") >" + String(waitedMin) + "m -> AT+COPS=0";
+          logEvent("WDT", "Cellular CREG=%s (copsStuck=%d) >%lum -> restoring AT+COPS=0 + AT+COPS=3,0",
+                   g_state.cregRaw.c_str(), copsStuck ? 1 : 0, (unsigned long)waitedMin);
+          sendAT("AT+COPS=0", 15000);
+          sendAT("AT+COPS=3,0", 1500);
+          delayFeedWdt(2000);
+          refreshModemTelemetry();
+        } else if (g_state.cregRaw.endsWith(",3") && !homePlmn.empty()) {
+          g_lastWatchdogEvent = "CREG Denied (0,3) >" + String(waitedMin) + "m -> Home PLMN " + String(homePlmn.c_str()) + " (auto-fallback)";
+          logEvent("WDT", "Cellular CREG=%s >%lum -> AT+COPS=4,2,\"%s\" (manual+auto fallback) + AT+COPS=3,0",
                    g_state.cregRaw.c_str(), (unsigned long)waitedMin, homePlmn.c_str());
-          String copsResp = sendAT(String("AT+COPS=1,2,\"") + String(homePlmn.c_str()) + "\"", 12000);
+          String copsResp = sendAT(String("AT+COPS=4,2,\"") + String(homePlmn.c_str()) + "\"", 15000);
           if (copsResp.indexOf("OK") < 0) {
-            sendAT("AT+COPS=0", 8000);
+            sendAT("AT+COPS=0", 10000);
           }
+          sendAT("AT+COPS=3,0", 1500);
           delayFeedWdt(2000);
           refreshModemTelemetry();
         } else {
@@ -4094,6 +4147,8 @@ static void populateStatusJson(JsonDocument& doc, const char* typeVal) {
   doc["last_wdt_event"]     = g_lastWatchdogEvent;
   doc["locating"]           = g_locateActive;
   doc["locate_remaining_sec"] = getLocateRemainingSec();
+  doc["modem_cooldown"]     = g_modemCooldownActive;
+  doc["modem_cooldown_remaining_sec"] = getModemCooldownRemainingSec();
   doc["has_web_pass"]       = (g_cfg.webPass.length() > 0);
   doc["web_auth_enabled"]   = (g_cfg.webPass.length() > 0);
   doc["web_setup_required"] = (g_cfg.webPass.length() == 0);
@@ -4204,6 +4259,109 @@ static void serviceLocateBlink(unsigned long now) {
     g_locateLastToggleMs = now;
     g_locateLedState = !g_locateLedState;
     digitalWrite(LED_GPIO, g_locateLedState ? HIGH : LOW);
+  }
+}
+
+static uint32_t getModemCooldownRemainingSec() {
+  if (!g_modemCooldownActive) return 0;
+  long remMs = (long)(g_modemCooldownUntilMs - millis());
+  if (remMs <= 0) return 0;
+  return (uint32_t)((remMs + 999L) / 1000L);
+}
+
+static String resumeModemFromCooldown(const char* source) {
+  bool wasActive = g_modemCooldownActive;
+  g_modemCooldownActive  = false;
+  g_modemCooldownUntilMs = 0;
+  g_atFailStreak         = 0;
+  g_simNotReadySinceMs   = 0;
+  g_lastCellRegMs        = 0;
+  g_cellResetBackoffMs   = CELL_UNREG_RESET_MS;
+  g_modemRestartPending  = false;
+  g_lastWatchdogEvent    = String("SIM800 Resumed (") + source + ")";
+  logEvent("MODEM", "Resuming SIM800 from cool-down (%s, wasActive=%d)", source, wasActive ? 1 : 0);
+
+  pinMode(MODEM_PWKEY, OUTPUT);
+  pinMode(MODEM_RST, OUTPUT);
+  pinMode(MODEM_POWER_ON, OUTPUT);
+  digitalWrite(MODEM_RST, HIGH);
+  digitalWrite(MODEM_POWER_ON, HIGH);
+  delayFeedWdt(150);
+
+  initPMU();
+  initSim800Modem();
+  if (g_state.modemReady && g_state.cpinStatus == "READY") {
+    ensureCopsAutoModeIfStuck("cooldown_resume");
+    refreshModemTelemetry(true);
+  }
+  return String("SIM800 resumed (") + source + "). Modem Ready: " +
+         (g_state.modemReady ? "YES" : "NO") +
+         " | CPIN: " + g_state.cpinStatus +
+         " | CREG: " + g_state.cregRaw;
+}
+
+static String startModemCooldown(uint32_t durationSec, const char* source) {
+  if (durationSec == 0) {
+    return resumeModemFromCooldown(source);
+  }
+  durationSec = pdu_core::clampModemCooldownSec((int)durationSec);
+  logEvent("MODEM", "Starting SIM800 cool-down for %lus (%s)", (unsigned long)durationSec, source);
+
+  // Gracefully power SIM800 down (RF + SIM + baseband off) before dropping rails
+  if (g_state.modemReady) {
+    String pd = sendAT("AT+CPOWD=1", 1500, "POWER DOWN", false);
+    delayFeedWdt(1200);
+    if (pd.indexOf("POWER DOWN") < 0) {
+      String chk = sendAT("AT", 500);
+      if (chk.indexOf("OK") >= 0) {
+        sendAT("AT+CFUN=0", 3000);
+      }
+    }
+  }
+
+  pinMode(MODEM_PWKEY, OUTPUT);
+  pinMode(MODEM_RST, OUTPUT);
+  pinMode(MODEM_POWER_ON, OUTPUT);
+  digitalWrite(MODEM_POWER_ON, LOW);
+  digitalWrite(MODEM_RST, LOW);
+  digitalWrite(MODEM_PWKEY, LOW);
+
+  // Drain trailing power-down bytes so no spurious URC fires while intentionally off
+  unsigned long drainEnd = millis() + 150UL;
+  while (millis() < drainEnd) {
+    while (SerialAT.available()) (void)SerialAT.read();
+    delay(5);
+  }
+
+  g_modemCooldownActive  = true;
+  g_modemCooldownUntilMs = millis() + (durationSec * 1000UL);
+  g_atFailStreak         = 0;
+  g_simNotReadySinceMs   = 0;
+  g_lastCellRegMs        = 0;
+  g_modemRestartPending  = false;
+  g_newSmsUrcPending     = false;
+  g_cpinChangedAlert     = false;
+  g_lastReportedCpin     = "COOLDOWN";
+  g_simSmsConfigured     = false;
+
+  g_state.modemReady     = false;
+  g_state.cellRegistered = false;
+  g_state.cpinStatus     = "COOLDOWN";
+  g_state.carrier        = "";
+  g_state.cregRaw        = "0,0";
+  g_state.csq            = 0;
+  g_state.dbm            = -113;
+  g_lastWatchdogEvent    = "SIM800 Cool-Down (" + String(durationSec) + "s)";
+
+  return String("SIM800 powered off for ") + String(durationSec) + "s cool-down (" + source +
+         "). Watchdogs paused; it will auto-resume when the timer ends.";
+}
+
+static void serviceModemCooldown(unsigned long now) {
+  if (!g_modemCooldownActive) return;
+  if ((long)(now - g_modemCooldownUntilMs) >= 0) {
+    resumeModemFromCooldown("cooldown timer expired");
+    sendHeartbeatTelemetry(true);
   }
 }
 
@@ -4787,6 +4945,15 @@ static void handleServerMessage(const String& payload) {
   }
 
   if (type == "send_sms") {
+    if (g_modemCooldownActive) {
+      JsonDocument ack;
+      ack["type"]   = "cmd_result";
+      ack["cmd_id"] = cmdId;
+      ack["ok"]     = false;
+      ack["error"]  = "SIM800 is paused in cool-down (" + String(getModemCooldownRemainingSec()) + "s remaining); resume first";
+      sendCmdAckToServer(ack);
+      return;
+    }
     String recipient = doc["destination"] | (doc["recipient"] | "");
     String text = doc["text"] | "";
     String err;
@@ -4817,6 +4984,16 @@ static void handleServerMessage(const String& payload) {
   }
 
   if (type == "at") {
+    if (g_modemCooldownActive) {
+      JsonDocument ack;
+      ack["type"]     = "cmd_result";
+      ack["cmd_id"]   = cmdId;
+      ack["ok"]       = false;
+      ack["response"] = "";
+      ack["error"]    = "SIM800 is paused in cool-down (" + String(getModemCooldownRemainingSec()) + "s remaining); resume first";
+      sendCmdAckToServer(ack);
+      return;
+    }
     String cmd = doc["cmd"] | (doc["command"] | "ATI");
     uint32_t timeoutMs = doc["timeout_ms"] | 4000;
     if (timeoutMs < 100UL) timeoutMs = 100UL;
@@ -4832,6 +5009,16 @@ static void handleServerMessage(const String& payload) {
   }
 
   if (type == "send_ussd" || type == "ussd") {
+    if (g_modemCooldownActive) {
+      JsonDocument ack;
+      ack["type"]     = "cmd_result";
+      ack["cmd_id"]   = cmdId;
+      ack["ok"]       = false;
+      ack["response"] = "";
+      ack["error"]    = "SIM800 is paused in cool-down (" + String(getModemCooldownRemainingSec()) + "s remaining); resume first";
+      sendCmdAckToServer(ack);
+      return;
+    }
     String code = doc["code"] | (doc["ussd"] | "*100#");
     String resp, err;
     bool ok = runUssdCommand(code, resp, err);
@@ -5113,6 +5300,26 @@ static void handleServerMessage(const String& payload) {
     return;
   }
 
+  if (type == "modem_cooldown" || type == "modem_resume") {
+    uint32_t dur = (type == "modem_resume")
+      ? 0U
+      : (doc["duration_sec"].is<int>()
+          ? pdu_core::clampModemCooldownSec(doc["duration_sec"].as<int>())
+          : MODEM_COOLDOWN_DEFAULT_SEC);
+    String rep = startModemCooldown(dur, "Remote Server");
+    JsonDocument ack;
+    ack["type"]                         = "cmd_result";
+    ack["cmd_id"]                       = cmdId;
+    ack["ok"]                           = (dur > 0U) ? g_modemCooldownActive : g_state.modemReady;
+    ack["modem_cooldown"]               = g_modemCooldownActive;
+    ack["modem_cooldown_remaining_sec"] = getModemCooldownRemainingSec();
+    ack["duration_sec"]                 = dur;
+    ack["report"]                       = rep;
+    sendCmdAckToServer(ack);
+    sendHeartbeatTelemetry(dur == 0U);
+    return;
+  }
+
   if (type == "locate_blink" || type == "identify") {
     uint32_t dur = doc["duration_sec"].is<int>() ? (uint32_t)max(0, (int)doc["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
     String rep = startLocateBlink(dur, "Remote Server");
@@ -5331,6 +5538,10 @@ static void handleServerMessage(const String& payload) {
       configureNtpTime(true);
       ack["report"] = "NTP Sync Result: " + getLocalTimeFormatted() + "\nUTC: " + getIsoTimestampUtc();
     } else if (action == "pulse_pwkey") {
+      if (g_modemCooldownActive) {
+        g_modemCooldownActive = false;
+        g_modemCooldownUntilMs = 0;
+      }
       pulseSim800Pwkey();
       delayFeedWdt(2500);
       if (probeModemAt(5, 600, 200)) {
@@ -5340,6 +5551,16 @@ static void handleServerMessage(const String& payload) {
       }
       ack["report"] = "PWKEY pulsed (1.2s, inverted=" + String(g_pwkeyInverted ? "1" : "0") +
                       "). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+    } else if (action == "modem_cooldown" || action == "modem_resume") {
+      uint32_t dur = (action == "modem_resume")
+        ? 0U
+        : (doc["duration_sec"].is<int>()
+            ? pdu_core::clampModemCooldownSec(doc["duration_sec"].as<int>())
+            : MODEM_COOLDOWN_DEFAULT_SEC);
+      ack["report"] = startModemCooldown(dur, "Server Diag");
+      ack["ok"] = (dur > 0U) ? g_modemCooldownActive : g_state.modemReady;
+      ack["modem_cooldown"] = g_modemCooldownActive;
+      ack["modem_cooldown_remaining_sec"] = getModemCooldownRemainingSec();
     } else if (action == "locate_blink" || action == "identify") {
       uint32_t dur = doc["duration_sec"].is<int>() ? (uint32_t)max(0, (int)doc["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
       ack["report"] = startLocateBlink(dur, "Server Diag");
@@ -5573,7 +5794,7 @@ static void replayDeferredServerCommands() {
 // Poll SIM800 Unread / Stored SMS Messages (AT+CMGL=4) — M4, M6, L6, L7, N1
 // ============================================================================
 void pollSimSmsMessages() {
-  if (g_pollingSms) return;
+  if (g_pollingSms || g_modemCooldownActive) return;
   if (!g_state.modemReady || g_state.cpinStatus != "READY") return;
   g_pollingSms = true;
   g_deferCommands = true;
@@ -6243,6 +6464,15 @@ static String buildFullSimDiagnosticReport() {
   rep += "Firmware Version : " + String(FIRMWARE_VERSION) + "\n";
   rep += "System Time      : " + getLocalTimeFormatted() + "\n";
   rep += "PMU Detected     : " + g_state.pmuType + "\n";
+
+  if (g_modemCooldownActive) {
+    readPMUBattery(false);
+    rep += "SIM800 State     : [PAUSED IN COOL-DOWN] " + String(getModemCooldownRemainingSec()) + "s remaining\n";
+    rep += "   - PMU / Power : " + g_state.pmuType + " | " + g_state.powerSource +
+           " | Battery: " + String(g_state.batteryPct) + "%\n";
+    rep += "   -> Click 'Resume SIM800' to wake the modem immediately, or wait for the timer.\n";
+    return rep;
+  }
 
   String rAt = sendAT("AT", 1000);
   bool uartOk = (rAt.indexOf("OK") >= 0);
@@ -6916,33 +7146,57 @@ static void setupWebServer() {
       logEvent("LOG", "Event log buffer cleared via Web UI");
       res["report"] = formatDebugLogsReport();
     } else if (action == "at") {
-      String cmd = req["cmd"] | "ATI";
-      if (!cmd.startsWith("AT") && !cmd.startsWith("at")) {
-        cmd = "AT" + cmd;
+      if (g_modemCooldownActive) {
+        res["ok"] = false;
+        res["report"] = "SIM800 is paused in cool-down (" + String(getModemCooldownRemainingSec()) + "s remaining). Click Resume SIM800 first.";
+      } else {
+        String cmd = req["cmd"] | "ATI";
+        if (!cmd.startsWith("AT") && !cmd.startsWith("at")) {
+          cmd = "AT" + cmd;
+        }
+        String raw = sendAT(cmd, 4000);
+        res["report"] = "Command: " + cmd + "\n\nResponse:\n" + (raw.length() ? raw : "(Timeout / No Response)");
       }
-      String raw = sendAT(cmd, 4000);
-      res["report"] = "Command: " + cmd + "\n\nResponse:\n" + (raw.length() ? raw : "(Timeout / No Response)");
     } else if (action == "ussd") {
-      String code = req["cmd"] | "*100#";
-      String ussdResp, ussdErr;
-      bool ok = runUssdCommand(code, ussdResp, ussdErr);
-      res["ok"] = ok;
-      res["report"] = "USSD Code: " + code + "\n\nResponse:\n" + (ok ? ussdResp : ussdErr);
+      if (g_modemCooldownActive) {
+        res["ok"] = false;
+        res["report"] = "SIM800 is paused in cool-down (" + String(getModemCooldownRemainingSec()) + "s remaining). Click Resume SIM800 first.";
+      } else {
+        String code = req["cmd"] | "*100#";
+        String ussdResp, ussdErr;
+        bool ok = runUssdCommand(code, ussdResp, ussdErr);
+        res["ok"] = ok;
+        res["report"] = "USSD Code: " + code + "\n\nResponse:\n" + (ok ? ussdResp : ussdErr);
+      }
     } else if (action == "send_sms") {
-      String to  = req["recipient"] | "";
-      String txt = req["text"] | "";
-      String err;
-      bool ok = sendSmsPdu(to, txt, err);
-      res["ok"] = ok;
-      res["report"] = ok ? ("SMS successfully sent to " + to) : ("SMS Failed: " + err);
+      if (g_modemCooldownActive) {
+        res["ok"] = false;
+        res["report"] = "SIM800 is paused in cool-down (" + String(getModemCooldownRemainingSec()) + "s remaining). Click Resume SIM800 first.";
+      } else {
+        String to  = req["recipient"] | "";
+        String txt = req["text"] | "";
+        String err;
+        bool ok = sendSmsPdu(to, txt, err);
+        res["ok"] = ok;
+        res["report"] = ok ? ("SMS successfully sent to " + to) : ("SMS Failed: " + err);
+      }
     } else if (action == "poll_sms") {
-      pollSimSmsMessages();
-      refreshModemTelemetry();
-      res["report"] = "Polled SIM SMS storage. Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+      if (g_modemCooldownActive) {
+        res["ok"] = false;
+        res["report"] = "SIM800 is paused in cool-down (" + String(getModemCooldownRemainingSec()) + "s remaining).";
+      } else {
+        pollSimSmsMessages();
+        refreshModemTelemetry();
+        res["report"] = "Polled SIM SMS storage. Used slots: " + String(g_state.simUsed) + "/" + String(g_state.simTotal);
+      }
     } else if (action == "sync_ntp") {
       configureNtpTime(true);
       res["report"] = "NTP Sync Result: " + getLocalTimeFormatted() + "\nUTC: " + getIsoTimestampUtc();
     } else if (action == "pulse_pwkey") {
+      if (g_modemCooldownActive) {
+        g_modemCooldownActive = false;
+        g_modemCooldownUntilMs = 0;
+      }
       pulseSim800Pwkey();
       delayFeedWdt(2500);
       if (probeModemAt(5, 600, 200)) {
@@ -6952,6 +7206,17 @@ static void setupWebServer() {
       }
       res["report"] = "PWKEY pulsed (1.2s, inverted=" + String(g_pwkeyInverted ? "1" : "0") +
                       "). Modem Ready: " + String(g_state.modemReady ? "YES" : "NO");
+    } else if (action == "modem_cooldown" || action == "modem_resume") {
+      uint32_t dur = (action == "modem_resume")
+        ? 0U
+        : (req["duration_sec"].is<int>()
+            ? pdu_core::clampModemCooldownSec(req["duration_sec"].as<int>())
+            : MODEM_COOLDOWN_DEFAULT_SEC);
+      res["report"] = startModemCooldown(dur, "On-Device Web UI");
+      res["ok"] = (dur > 0U) ? g_modemCooldownActive : g_state.modemReady;
+      res["modem_cooldown"] = g_modemCooldownActive;
+      res["modem_cooldown_remaining_sec"] = getModemCooldownRemainingSec();
+      sendHeartbeatTelemetry(dur == 0U);
     } else if (action == "locate_blink" || action == "identify") {
       uint32_t dur = req["duration_sec"].is<int>() ? (uint32_t)max(0, (int)req["duration_sec"].as<int>()) : LOCATE_DEFAULT_SEC;
       res["report"] = startLocateBlink(dur, "On-Device Web UI");
@@ -7308,6 +7573,7 @@ void loop() {
   unsigned long now = millis();
   if (g_firstLoopMs == 0) g_firstLoopMs = now;
   serviceLocateBlink(now);
+  serviceModemCooldown(now);
 
   if (g_pendingWifiReconnect && (long)(now - g_pendingWifiReconnectAt) >= 0) {
     g_pendingWifiReconnect = false;
@@ -7438,10 +7704,10 @@ void loop() {
         }
       } else if (g_serverConfirmedOnce && g_smsPollCompletedOnce) {
         confirmRunningOtaValid("loop_stable_server_and_sms_poll");
-      } else if (g_serverConfirmedOnce && (!g_state.modemReady || g_state.cpinStatus != "READY") &&
+      } else if (g_serverConfirmedOnce && !g_modemCooldownActive && (!g_state.modemReady || g_state.cpinStatus != "READY") &&
                  (!g_preOtaRecordPresent || !g_preOtaHadModemSim)) {
         confirmRunningOtaValid("loop_stable_server_ok_no_sim");
-      } else if (g_preOtaRecordPresent && g_preOtaHadModemSim && !g_cmglSucceededOnce &&
+      } else if (g_preOtaRecordPresent && g_preOtaHadModemSim && !g_cmglSucceededOnce && !g_modemCooldownActive &&
                  loopElapsedMs >= 240000UL && !apClientsActiveNow && !webUiActiveNow && !g_otaInProgress &&
                  !g_autoRollbackAttempted && g_otaRollbackPossible) {
         g_autoRollbackAttempted = true;
@@ -7507,9 +7773,11 @@ void loop() {
   flushPendingPowerUrcSummaries(now);
   if (g_modemRestartPending) {
     g_modemRestartPending = false;
-    g_pinTriedThisEpisode = false;
-    initSim800Modem();
-    sendHeartbeatTelemetry();
+    if (!g_modemCooldownActive) {
+      g_pinTriedThisEpisode = false;
+      initSim800Modem();
+      sendHeartbeatTelemetry();
+    }
   }
   if (g_cpinChangedAlert) {
     g_cpinChangedAlert = false;

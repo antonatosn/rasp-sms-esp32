@@ -494,6 +494,9 @@ input[type='file']::file-selector-button:hover{background:var(--bg-hover);border
                   <svg class="ic" width="14" height="14"><use href="#i-clock"/></svg>Sync NTP
                 </button>
                 <span class="spacer"></span>
+                <button type="button" class="btn btn-sm" id="btn_cooldown" data-diag onclick="toggleModemCooldown()" title="Power off SIM800 for 5 minutes (full RF/SIM cool-down) then auto-resume">
+                  <svg class="ic" width="14" height="14"><use href="#i-clock"/></svg><span id="btn_cooldown_lbl">Pause SIM800 (5m)</span>
+                </button>
                 <button type="button" class="btn btn-sm btn-danger" data-diag onclick="runDiag('hard_reset',true)">
                   <svg class="ic" width="14" height="14"><use href="#i-rotate-ccw"/></svg>Hard-reset SIM800
                 </button>
@@ -1054,12 +1057,23 @@ async function loadStatus() {
     setText('hdr_sub', nodeId + ' · ' + fw + ' · ' + rev + (d.ip ? ' · ' + d.ip : ''));
 
     // Subsystem tones
+    const cdActive = Boolean(d.modem_cooldown);
+    const cdRem = Number(d.modem_cooldown_remaining_sec || 0);
+    const fmtCd = (s) => Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
     const simOk = !!(d.modem_ready && d.cpin === 'READY');
-    const simTone = simOk ? 'tone-ok' : 'tone-err';
-    const simText = d.modem_ready ? (d.cpin || 'WAIT') : 'NO_UART';
+    const simTone = cdActive ? 'tone-warn' : (simOk ? 'tone-ok' : 'tone-err');
+    const simText = cdActive ? ('COOLDOWN ' + fmtCd(cdRem)) : (d.modem_ready ? (d.cpin || 'WAIT') : 'NO_UART');
     setDot('dot_sim', simTone);
     setText('sb_sim', simText);
     setStatusBadge('ov_sim_st', simTone, simText);
+    const cdBtn = $('btn_cooldown');
+    const cdLbl = $('btn_cooldown_lbl');
+    if (cdBtn && cdLbl) {
+      cdLbl.textContent = cdActive ? ('Resume SIM800 (' + fmtCd(cdRem) + ')') : 'Pause SIM800 (5m)';
+      cdBtn.title = cdActive
+        ? 'SIM800 is powered off in cool-down; click to wake and resume immediately'
+        : 'Power off SIM800 for 5 minutes (full RF/SIM cool-down) then auto-resume';
+    }
 
     const netTone = d.cell_registered ? 'tone-ok' : 'tone-warn';
     const netText = d.cell_registered ? ((d.carrier || 'REG') + ' ' + d.dbm + 'dBm') : ('CREG ' + (d.creg ?? '?'));
@@ -1097,7 +1111,7 @@ async function loadStatus() {
     setText('sl_up', fmtUptime(d.uptime_s));
 
     // Overview KV
-    setText('st_uart', d.modem_ready ? 'ONLINE (115200 8N1)' : 'NO RESPONSE');
+    setText('st_uart', cdActive ? ('PAUSED IN COOLDOWN (' + fmtCd(cdRem) + ' left)') : (d.modem_ready ? 'ONLINE (115200 8N1)' : 'NO RESPONSE'));
     setText('st_cpin', d.cpin || '—');
     setText('st_carrier', (d.carrier || 'None') + ' · CREG ' + (d.creg ?? '—') + (d.cell_registered ? ' (registered)' : ' (unregistered)'));
     setText('st_signal', 'CSQ ' + (d.csq ?? '—') + '/31 · ' + (d.dbm ?? '—') + ' dBm');
@@ -1832,6 +1846,11 @@ async function runNetDiag(action) {
     setBusy(false);
   }
 
+async function toggleModemCooldown() {
+  const active = Boolean(state.status && state.status.modem_cooldown);
+  await runDiag(active ? 'modem_resume' : 'modem_cooldown', true);
+}
+
 async function runDiag(action, fromOverview) {
   const out = $('diag_out');
   setBusy(true);
@@ -1842,6 +1861,7 @@ async function runDiag(action, fromOverview) {
     recipient: $('sms_to').value.trim(),
     text: $('sms_txt').value
   };
+  if (action === 'modem_cooldown') body.duration_sec = 300;
   try {
     const r = await fetch('/api/diag', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
