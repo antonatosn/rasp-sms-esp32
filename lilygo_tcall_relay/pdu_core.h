@@ -924,13 +924,56 @@ inline bool ip5306NextChargerState(bool currentlyCharging, int batteryMv, bool c
   return currentlyCharging;
 }
 
-// v2.9.9: Extract 5-digit Home PLMN (MCC+MNC) from a numeric 14-15 digit IMSI for CREG=0,3 recovery.
-inline std::string extractHomePlmn(const std::string& imsi) {
+// v2.9.12 (Z2): Parse MNC digit length (2 or 3) from SIM EF_AD (0x6FAD / 28589) AT+CRSM response.
+// Example: +CRSM: 144,0,"00000002" -> low 4 bits of byte 4 = 2. Returns 0 if unknown/invalid.
+inline int parseSimMncLengthFromEfAd(const std::string& crsmResp) {
+  size_t pos = crsmResp.find("+CRSM:");
+  if (pos == std::string::npos) return 0;
+  size_t lineEnd = crsmResp.find_first_of("\r\n", pos);
+  std::string line = (lineEnd == std::string::npos)
+    ? crsmResp.substr(pos + 6)
+    : crsmResp.substr(pos + 6, lineEnd - (pos + 6));
+  // Require SW1=144, SW2=0 (success)
+  size_t c1 = line.find(',');
+  size_t c2 = (c1 != std::string::npos) ? line.find(',', c1 + 1) : std::string::npos;
+  if (c1 == std::string::npos || c2 == std::string::npos) return 0;
+  std::string sw1 = line.substr(0, c1);
+  std::string sw2 = line.substr(c1 + 1, c2 - c1 - 1);
+  auto trimSpaces = [](std::string& s) {
+    size_t a = s.find_first_not_of(" \t");
+    if (a == std::string::npos) { s.clear(); return; }
+    size_t b = s.find_last_not_of(" \t");
+    s = s.substr(a, b - a + 1);
+  };
+  trimSpaces(sw1);
+  trimSpaces(sw2);
+  if (sw1 != "144" || sw2 != "0") return 0;
+  size_t q1 = line.find('"', c2 + 1);
+  size_t q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1) : std::string::npos;
+  if (q1 == std::string::npos || q2 == std::string::npos || (q2 - q1 - 1) < 8) return 0;
+  auto hexVal = [](char ch) -> int {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    return -1;
+  };
+  int hi = hexVal(line[q1 + 7]); // Byte 4 high nibble (hex index 6)
+  int lo = hexVal(line[q1 + 8]); // Byte 4 low nibble  (hex index 7)
+  if (hi < 0 || lo < 0) return 0;
+  int mncLen = lo & 0x0F;
+  return (mncLen == 2 || mncLen == 3) ? mncLen : 0;
+}
+
+// v2.9.9 / v2.9.12 (Z2): Extract 5- or 6-digit Home PLMN (MCC+MNC) from a numeric 14-16 digit IMSI.
+// Requires an explicit valid MNC length (2 or 3, read from SIM EF_AD); returns "" when unknown so
+// 3-digit MNC SIMs are never forced onto a truncated 5-digit PLMN.
+inline std::string extractHomePlmn(const std::string& imsi, int mncLen = 0) {
+  if (mncLen != 2 && mncLen != 3) return "";
   if (imsi.size() < 14 || imsi.size() > 16) return "";
   for (char c : imsi) {
     if (c < '0' || c > '9') return "";
   }
-  return imsi.substr(0, 5);
+  return imsi.substr(0, static_cast<size_t>(3 + mncLen));
 }
 
 // v2.9.11: Clamp requested SIM800 cooldown pause duration (0 = resume immediately; <0 = 300s default; 30..1800s).
@@ -942,11 +985,11 @@ inline uint32_t clampModemCooldownSec(int requestedSec) {
   return static_cast<uint32_t>(requestedSec);
 }
 
-// v2.9.11: Detect SIM800 stuck in manual mode with no registered operator ("+COPS: 1")
-// or deregistered ("+COPS: 2"), which persists across resets and leaves CREG idle at 0,0.
-inline bool isCopsModeStuckManual(const std::string& copsResp) {
+// v2.9.12 (Z2): Parse the <mode> field from an AT+COPS? response ("+COPS: <mode>[,<format>,<oper>]").
+// Returns 0..4 on valid mode, or -1 if missing/malformed.
+inline int parseCopsMode(const std::string& copsResp) {
   size_t pos = copsResp.find("+COPS:");
-  if (pos == std::string::npos) return false;
+  if (pos == std::string::npos) return -1;
   size_t lineStart = pos + 6;
   size_t lineEnd = copsResp.find_first_of("\r\n", lineStart);
   std::string line = (lineEnd == std::string::npos)
@@ -954,15 +997,18 @@ inline bool isCopsModeStuckManual(const std::string& copsResp) {
     : copsResp.substr(lineStart, lineEnd - lineStart);
   size_t i = 0;
   while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
-  if (i >= line.size() || line[i] < '0' || line[i] > '9') return false;
-  int mode = line[i] - '0';
-  if (i + 1 < line.size() && line[i + 1] >= '0' && line[i + 1] <= '9') return false;
-  if (mode == 2) return true; // Deregistered
-  if (mode == 1) {
-    // Manual mode with no quoted operator string -> stuck unregistered
-    return line.find('"') == std::string::npos;
+  if (i >= line.size() || line[i] < '0' || line[i] > '4') return -1;
+  if (i + 1 < line.size() && line[i + 1] != ',' && line[i + 1] != ' ' && line[i + 1] != '\t') {
+    return -1;
   }
-  return false;
+  return line[i] - '0';
+}
+
+// v2.9.12 (Z2): Return true when AT+COPS? reports ANY non-automatic mode (1, 2, 3, or 4),
+// including manual mode with an operator name ("+COPS: 1,2,\"20205\""), which persists in SIM800 NVRAM.
+inline bool isCopsModeNonAuto(const std::string& copsResp) {
+  int mode = parseCopsMode(copsResp);
+  return (mode > 0);
 }
 
 }  // namespace pdu_core

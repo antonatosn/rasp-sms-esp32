@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20911UL
+  #define FIRMWARE_VERSION_SEQ 20912UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -430,6 +430,7 @@ static bool             g_ip5306NoBatteryDetected= false;
 static bool             g_ip5306ChargerDesired   = true;
 static bool             g_ip5306WantBoostAfterVin= true;
 static bool             g_ip5306ChgRegsModified  = false;
+static bool             g_ip5306ChgOrigLoaded    = false;
 static uint8_t          g_ip5306OrigChg0         = 0;
 static uint8_t          g_ip5306OrigChg2         = 0;
 static bool             g_ip5306ProbeDone        = false;
@@ -1519,12 +1520,52 @@ static int lipoMvToPct(int mv) {
 
 static int readBatteryAdcMv();
 
+// Z3: Persist IP5306 original CHG_CTL0/CHG_CTL2 registers in NVS ("tcall_pmu") so rebooting while
+// in an 80% mode never overwrites the chip's true factory originals with lowered 4.14V values.
+static void loadIp5306ChgOrigFromNvs() {
+  if (g_ip5306ChgOrigLoaded) return;
+  g_ip5306ChgOrigLoaded = true;
+  nvs_handle_t h = 0;
+  if (nvs_open("tcall_pmu", NVS_READONLY, &h) == ESP_OK) {
+    uint8_t mod = 0, c0 = 0, c2 = 0;
+    if (nvs_get_u8(h, "orig_set", &mod) == ESP_OK && mod == 1U &&
+        nvs_get_u8(h, "orig_c0", &c0) == ESP_OK &&
+        nvs_get_u8(h, "orig_c2", &c2) == ESP_OK) {
+      g_ip5306ChgRegsModified = true;
+      g_ip5306OrigChg0 = c0;
+      g_ip5306OrigChg2 = c2;
+    }
+    nvs_close(h);
+  }
+}
+
+static void saveIp5306ChgOrigToNvs(uint8_t c0, uint8_t c2) {
+  nvs_handle_t h = 0;
+  if (nvs_open("tcall_pmu", NVS_READWRITE, &h) == ESP_OK) {
+    nvs_set_u8(h, "orig_set", 1U);
+    nvs_set_u8(h, "orig_c0", c0);
+    nvs_set_u8(h, "orig_c2", c2);
+    nvs_commit(h);
+    nvs_close(h);
+  }
+}
+
+static void clearIp5306ChgOrigInNvs() {
+  nvs_handle_t h = 0;
+  if (nvs_open("tcall_pmu", NVS_READWRITE, &h) == ESP_OK) {
+    nvs_erase_all(h);
+    nvs_commit(h);
+    nvs_close(h);
+  }
+}
+
 static bool configureIP5306Ups(bool runNoBatProbe = false) {
   uint8_t ctl0 = 0, ctl1 = 0, ctl2 = 0;
   if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL0, ctl0)) return false;
   if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL1, ctl1)) return false;
   if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_SYS_CTL2, ctl2)) return false;
 
+  loadIp5306ChgOrigFromNvs();
   const String& mode = g_cfg.pmuMode;
   const bool isNoBatMode = (mode == "no_battery");
   const bool isAutoMode  = (mode == "auto" || mode.isEmpty());
@@ -1579,26 +1620,40 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
     wantCharger = false;
     wantBoostAfterVin = false;
   } else if (isCap80) {
-    // Y6: Save original chip CHG_CTL0/CHG_CTL2 values once before lowering hardware safety ceiling to 4.14V/0mV
+    // Y6 & Z3: Save original chip CHG_CTL0/CHG_CTL2 values once to NVS before lowering ceiling to 4.14V/0mV
     uint8_t chg0 = 0, chg2 = 0;
     bool ok0 = readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0);
     bool ok2 = readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2);
+    uint8_t low0 = chg0 & (uint8_t)~0x03U;
+    uint8_t low2 = chg2 & (uint8_t)~0x03U;
     if (!g_ip5306ChgRegsModified && ok0 && ok2) {
       g_ip5306OrigChg0 = chg0;
       g_ip5306OrigChg2 = chg2;
       g_ip5306ChgRegsModified = true;
+      saveIp5306ChgOrigToNvs(chg0, chg2);
+      logEvent("PMU", "IP5306 saved original CHG regs to NVS (CTL0=0x%02X CTL2=0x%02X -> 0x%02X/0x%02X)",
+               chg0, chg2, low0, low2);
     }
-    if (ok0) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0 & (uint8_t)~0x03U);
-    if (ok2) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2 & (uint8_t)~0x03U);
-    wantCharger = g_state.adcBatValid
-                      ? pdu_core::ip5306NextChargerState(g_ip5306ChargerDesired, adcRef, true)
-                      : true;
+    if (ok0) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, low0);
+    if (ok2) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, low2);
+    // Z4: Only evaluate initial charger state on a resting-OCV probe (boot/mode change);
+    // during periodic self-heal (runNoBatProbe=false), preserve readPMUBattery()'s decision.
+    if (!g_state.adcBatValid) {
+      wantCharger = true;
+    } else if (runNoBatProbe) {
+      wantCharger = pdu_core::ip5306NextChargerState(g_ip5306ChargerDesired, adcRef, true);
+    } else {
+      wantCharger = g_ip5306ChargerDesired;
+    }
   } else {
-    // Y6: Leave CHG_CTL0/CHG_CTL2 untouched in auto/ups_100 unless an 80% mode modified them earlier
+    // Y6 & Z3: Leave CHG_CTL0/CHG_CTL2 untouched in auto/ups_100 unless an 80% mode modified them earlier
     if (g_ip5306ChgRegsModified) {
       writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, g_ip5306OrigChg0);
       writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, g_ip5306OrigChg2);
       g_ip5306ChgRegsModified = false;
+      clearIp5306ChgOrigInNvs();
+      logEvent("PMU", "IP5306 restored original CHG regs from NVS (CTL0=0x%02X CTL2=0x%02X)",
+               g_ip5306OrigChg0, g_ip5306OrigChg2);
     }
     wantCharger = true;
   }
@@ -1919,10 +1974,13 @@ static bool readPMUBattery(bool trackTransitions) {
           int evalMv = adcMv;
 
           if (g_ip5306ChargerDesired) {
-            // While charging, measure resting OCV (250ms charger pause, at most every 30s) when >=4020mV
-            if ((adcMv >= 4120) ||
-                (adcMv >= 4020 && dwellElapsed >= 600000UL &&
-                 (g_lastIp5306OcvCheckMs == 0 || (nowMs - g_lastIp5306OcvCheckMs >= 30000UL)))) {
+            // Z4: At >=4120mV under charge, stop charging immediately without pausing every 2s poll.
+            // Otherwise, at >=4020mV after 10m dwell (throttled to every 30s), measure resting OCV via 250ms pause.
+            if (adcMv >= 4120) {
+              evalMv = adcMv;
+              nextChg = false;
+            } else if (adcMv >= 4020 && dwellElapsed >= 600000UL &&
+                       (g_lastIp5306OcvCheckMs == 0 || (nowMs - g_lastIp5306OcvCheckMs >= 30000UL))) {
               g_lastIp5306OcvCheckMs = nowMs;
               uint8_t curCtl0 = g_state.ip5306Ctl0;
               writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 & (uint8_t)~0x10U);
@@ -2438,13 +2496,34 @@ static void applySimSmsSettings() {
   }
 }
 
-// v2.9.11: Ensure SIM800 is never left stuck in persistent manual/deregistered COPS mode (+COPS: 1 / +COPS: 2).
+// v2.9.12 (Z2): Send an AT+COPS write command and wait up to 120s (SIM800 V1.12 spec maximum)
+// for a final OK/ERROR/+CME ERROR terminator. Callers must only issue follow-up AT+COPS writes
+// when outGotFinal is true so commands never overlap on the modem UART.
+static bool sendCopsWriteWaitFinal(const String& cmd, bool& outGotFinal) {
+  String r = sendAT(cmd, 120000UL, "OK", false);
+  bool ok = (r == "OK\n" || r.endsWith("\nOK\n"));
+  bool err = (r.indexOf("ERROR") >= 0);
+  outGotFinal = (ok || err);
+  return ok;
+}
+
+// v2.9.12 (Z2): Ensure SIM800 is in automatic selection mode (+COPS: 0) at boot / resume.
+// Restores ANY non-zero COPS mode (1=manual, 2=deregistered, 3, 4) since SIM800 AUTO_SAVE persists it in NVRAM.
 static void ensureCopsAutoModeIfStuck(const char* context) {
   String copsResp = sendAT("AT+COPS?", 1500);
-  if (pdu_core::isCopsModeStuckManual(std::string(copsResp.c_str(), copsResp.length()))) {
-    logEvent("SIM800", "Stuck manual/deregistered COPS detected (%s) -> restoring AT+COPS=0 + AT+COPS=3,0", context);
-    sendAT("AT+COPS=0", 12000);
-    sendAT("AT+COPS=3,0", 1500);
+  std::string copsStr(copsResp.c_str(), copsResp.length());
+  if (pdu_core::isCopsModeNonAuto(copsStr)) {
+    int mode = pdu_core::parseCopsMode(copsStr);
+    logEvent("SIM800", "Non-automatic COPS mode=%d detected (%s) -> restoring AT+COPS=0 (up to 120s)",
+             mode, context);
+    bool gotFinal = false;
+    bool ok = sendCopsWriteWaitFinal("AT+COPS=0", gotFinal);
+    if (gotFinal) {
+      sendAT("AT+COPS=3,0", 2000, "OK", false);
+    } else {
+      logEvent("SIM800", "AT+COPS=0 timed out without final result (%s); skipping follow-up write", context);
+    }
+    (void)ok;
   }
 }
 
@@ -2848,29 +2927,47 @@ static void runModemWatchdogSupervisor() {
       uint32_t waitedMin = g_cellResetBackoffMs / 60000UL;
       g_cellResetBackoffMs = (g_cellResetBackoffMs >= 1800000UL) ? 3600000UL : (g_cellResetBackoffMs * 2UL);
       if (g_totalCellResets % 2 == 1) {
-        // v2.9.11: First check for stuck manual/deregistered COPS (+COPS: 1 / +COPS: 2) or idle CREG=*,0,
-        // and restore automatic selection. For CREG=*,3 (Registration Denied), use mode 4 (manual with
-        // automatic fallback) instead of sticky mode 1 so reboots never stay stuck at +COPS: 1 / CREG=0,0.
+        // v2.9.12 (Z2): First restore automatic mode if AT+COPS? reports ANY non-zero mode (1, 2, 3, 4)
+        // or if CREG has stayed idle (,0) for the full watchdog period. For CREG=*,3 (Registration Denied),
+        // read SIM EF_AD (0x6FAD) for exact 2-/3-digit MNC length, try AT+COPS=4,2,"<plmn>" with 120s wait,
+        // and only send follow-up AT+COPS=0 / AT+COPS=3,0 after an explicit final result (no overlap).
         String curCops = sendAT("AT+COPS?", 1500);
-        const bool copsStuck = pdu_core::isCopsModeStuckManual(std::string(curCops.c_str(), curCops.length()));
-        std::string homePlmn = pdu_core::extractHomePlmn(std::string(g_state.imsi.c_str(), g_state.imsi.length()));
-        if (copsStuck || g_state.cregRaw.endsWith(",0")) {
-          g_lastWatchdogEvent = "Stuck COPS/Idle CREG (" + g_state.cregRaw + ") >" + String(waitedMin) + "m -> AT+COPS=0";
-          logEvent("WDT", "Cellular CREG=%s (copsStuck=%d) >%lum -> restoring AT+COPS=0 + AT+COPS=3,0",
-                   g_state.cregRaw.c_str(), copsStuck ? 1 : 0, (unsigned long)waitedMin);
-          sendAT("AT+COPS=0", 15000);
-          sendAT("AT+COPS=3,0", 1500);
+        std::string curCopsStr(curCops.c_str(), curCops.length());
+        const bool copsNonAuto = pdu_core::isCopsModeNonAuto(curCopsStr);
+        std::string homePlmn;
+        if (g_state.cregRaw.endsWith(",3") && !copsNonAuto) {
+          String efAdResp = sendAT("AT+CRSM=176,28589,0,0,4", 2000, "OK", false);
+          int mncLen = pdu_core::parseSimMncLengthFromEfAd(std::string(efAdResp.c_str(), efAdResp.length()));
+          homePlmn = pdu_core::extractHomePlmn(std::string(g_state.imsi.c_str(), g_state.imsi.length()), mncLen);
+        }
+        if (copsNonAuto || g_state.cregRaw.endsWith(",0")) {
+          int curMode = pdu_core::parseCopsMode(curCopsStr);
+          g_lastWatchdogEvent = "Non-auto COPS/Idle CREG (" + g_state.cregRaw + ", mode=" + String(curMode) + ") >" + String(waitedMin) + "m -> AT+COPS=0";
+          logEvent("WDT", "Cellular CREG=%s (copsMode=%d) >%lum -> restoring AT+COPS=0 (up to 120s)",
+                   g_state.cregRaw.c_str(), curMode, (unsigned long)waitedMin);
+          bool gotFinal = false;
+          sendCopsWriteWaitFinal("AT+COPS=0", gotFinal);
+          if (gotFinal) {
+            sendAT("AT+COPS=3,0", 2000, "OK", false);
+          } else {
+            logEvent("WDT", "AT+COPS=0 timed out without final result; skipping follow-up write");
+          }
           delayFeedWdt(2000);
           refreshModemTelemetry();
         } else if (g_state.cregRaw.endsWith(",3") && !homePlmn.empty()) {
           g_lastWatchdogEvent = "CREG Denied (0,3) >" + String(waitedMin) + "m -> Home PLMN " + String(homePlmn.c_str()) + " (auto-fallback)";
-          logEvent("WDT", "Cellular CREG=%s >%lum -> AT+COPS=4,2,\"%s\" (manual+auto fallback) + AT+COPS=3,0",
+          logEvent("WDT", "Cellular CREG=%s >%lum -> AT+COPS=4,2,\"%s\" (up to 120s)",
                    g_state.cregRaw.c_str(), (unsigned long)waitedMin, homePlmn.c_str());
-          String copsResp = sendAT(String("AT+COPS=4,2,\"") + String(homePlmn.c_str()) + "\"", 15000);
-          if (copsResp.indexOf("OK") < 0) {
-            sendAT("AT+COPS=0", 10000);
+          bool gotFinal = false;
+          bool ok = sendCopsWriteWaitFinal(String("AT+COPS=4,2,\"") + String(homePlmn.c_str()) + "\"", gotFinal);
+          if (gotFinal && !ok) {
+            sendCopsWriteWaitFinal("AT+COPS=0", gotFinal);
           }
-          sendAT("AT+COPS=3,0", 1500);
+          if (gotFinal) {
+            sendAT("AT+COPS=3,0", 2000, "OK", false);
+          } else {
+            logEvent("WDT", "AT+COPS=4 timed out without final result; skipping follow-up write");
+          }
           delayFeedWdt(2000);
           refreshModemTelemetry();
         } else {
@@ -3747,7 +3844,6 @@ static void confirmRunningOtaValid(const char* reason) {
   esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
   if (err == ESP_OK) {
     g_otaPendingVerify = false;
-    g_otaRollbackPossible = false;
     Serial.printf("[OTA] Confirmed running firmware valid (%s) - rollback cancelled\n", reason);
     logEvent("OTA", "Confirmed running firmware valid (%s) - rollback cancelled", reason);
     // W4: Activate deferred ArduinoOTA once running image is confirmed valid

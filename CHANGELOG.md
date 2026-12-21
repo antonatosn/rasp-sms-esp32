@@ -2,6 +2,23 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.12
+
+### Web UI JS Syntax Fix & CI Parse Gate (`Z1`), Full `AT+COPS` / `EF_AD` Fix (`Z2`), IP5306 80% NVS/OCV Fixes (`Z3`, `Z4`)
+- **Web UI Script Restored & Permanent CI JS Syntax Gate (`Z1`)**:
+  - Restored the missing closing brace (`}`) of `runNetDiag()` in `web_ui.h` (broken since `v2.9.9`) and regenerated `web_ui_gz.h` so the on-device Web UI and Rescue AP page execute cleanly again.
+  - Updated `scripts/gen_web_ui_gz.py` and `.github/workflows/ci.yml` (`--check --require-js-check`) to extract every `<script>` block from `web_ui.h` and check both `web_ui.h` and `web-flasher/app.js` with `node --check`.
+- **Complete `AT+COPS` & `EF_AD` Home-PLMN Hardening (`Z2`)**:
+  - Replaced `isCopsModeStuckManual()` with `parseCopsMode()` / `isCopsModeNonAuto()` so **any** non-automatic mode (`1`, `2`, `3`, `4` — including `+COPS: 1,2,"<plmn>"`) is restored to `AT+COPS=0` + `AT+COPS=3,0` at boot (once SIM is `READY`), on cooldown resume, and in the cellular watchdog after the watchdog period.
+  - Increased `AT+COPS=` write wait to 120 s (matching SIM800 V1.12 spec maximum) and ensured follow-up `AT+COPS=0` / `AT+COPS=3,0` commands are only sent after an explicit final result (`OK`/`ERROR`/`+CME ERROR`), preventing overlapping commands.
+  - Reads SIM `EF_AD` (`AT+CRSM=176,28589,0,0,4`) via `pdu_core::parseSimMncLengthFromEfAd()` so `extractHomePlmn()` supports both 2-digit and 3-digit MNCs (and skips manual selection if the MNC length is unknown).
+- **IP5306 80% Mode Register Persistence & OCV Poll Fixes (`Z3`, `Z4`, `Y8` verified)**:
+  - **`Z3`**: Persists original `CHG_CTL0` / `CHG_CTL2` values and modification flag in NVS (`tcall_pmu`) so rebooting while in `ups_80` / `ups_80_cold_reset` no longer overwrites the saved originals with lowered 4.14 V values; logs read/written values.
+  - **`Z4`**: Stops charging immediately at `>= 4120 mV` without running a 250 ms OCV pause on every 2 s poll, applies the 30 s throttle to resting-OCV checks, and preserves `g_ip5306ChargerDesired` during `configureIP5306Ups(false)` self-heal calls.
+  - **`Y8` hardware verified**: Verified on live LILYGO T-Call v1.3 boards with no battery (`IP5306 Probe: on=4262mV off=2928mV R4=0xF2 -> NO BATTERY`, `CTL0=0x27`, `SIM800 CBC: 3972 mV`, full SMS/cellular operation).
+- **OTA Status Accuracy (`X1` note)**:
+  - Removed the misleading `g_otaRollbackPossible = false` override inside `confirmRunningOtaValid()` so `ota_rollback_possible` consistently reflects `esp_ota_check_rollback_is_possible()`.
+
 ## v2.9.11
 
 ### SIM800 Timed Cool-Down (`modem_cooldown` / `modem_resume`) & Sticky-COPS Fix

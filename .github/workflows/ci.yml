@@ -39,8 +39,8 @@ jobs:
           arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
           arduino-cli lib install "ArduinoJson@${ARDUINOJSON_VERSION}"
 
-      - name: Verify web_ui_gz.h is in sync with web_ui.h
-        run: python3 scripts/gen_web_ui_gz.py --check
+      - name: Verify web_ui_gz.h sync and embedded JS syntax (Z1)
+        run: python3 scripts/gen_web_ui_gz.py --check --require-js-check
 
       - name: Compile lilygo_tcall_relay Sketch (strict --warnings all)
         run: |
