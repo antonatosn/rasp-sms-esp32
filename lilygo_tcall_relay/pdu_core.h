@@ -924,14 +924,14 @@ inline bool ip5306NextChargerState(bool currentlyCharging, int batteryMv, bool c
   return currentlyCharging;
 }
 
-// v2.9.13 (AA1): Decide action while actively charging in an 80% mode.
-// Only stop immediately without a resting-OCV pause if voltage exceeds the 4.14 V hardware ceiling
-// (>=4180 mV, e.g. I2C ceiling write failed). Otherwise, route >=4020 mV (after dwell) or >=4120 mV
-// (during dwell) through the 30s-throttled resting-OCV check so cell/wiring IR drop never stops short of 80%.
+// v2.9.14 (AB1 & AB2): Decide action while actively charging in an 80% mode.
+// With CHG_CTL0/CHG_CTL2 bits 1:0 cleared, the IP5306 still charges at ~4.20 V CV (0x20 is only
+// the full-stop level, not a voltage ceiling), so never stop immediately on an under-charge reading.
+// Route every reading >=4020 mV (after dwell) or >=4120 mV (during dwell) through the 30s-throttled
+// 250ms resting-OCV check so cell/wiring IR drop never stops short of 80%.
 enum class Ip5306Cap80ChargeAction {
   KeepCharging = 0,
-  MeasureOcv   = 1,
-  StopNow      = 2
+  MeasureOcv   = 1
 };
 
 inline Ip5306Cap80ChargeAction ip5306Cap80ChargeAction(int underChargeMv,
@@ -939,9 +939,6 @@ inline Ip5306Cap80ChargeAction ip5306Cap80ChargeAction(int underChargeMv,
                                                        uint32_t minDwellMs,
                                                        uint32_t ocvElapsedMs,
                                                        uint32_t ocvThrottleMs) {
-  if (underChargeMv >= 4180) {
-    return Ip5306Cap80ChargeAction::StopNow;
-  }
   const bool needOcv = (dwellElapsedMs >= minDwellMs)
                          ? (underChargeMv >= 4020)
                          : (underChargeMv >= 4120);
@@ -951,18 +948,25 @@ inline Ip5306Cap80ChargeAction ip5306Cap80ChargeAction(int underChargeMv,
   return Ip5306Cap80ChargeAction::KeepCharging;
 }
 
+// v2.9.14 (AB2): If a resting-OCV pause triggered at >=4020 mV drops below 3350 mV, the rail
+// likely collapsed because the battery was unplugged while charging; trigger the full no-battery probe.
+inline bool isIp5306Cap80OcvDropUnplugged(int restingOcvMv) {
+  return restingOcvMv < 3350;
+}
+
 // v2.9.13 (AA4): Detect IP5306 CHG_CTL0 (0x20) / CHG_CTL2 (0x22) registers whose lower 2 bits are
-// already cleared to 00/00 (4.14 V / 0 mV from an earlier 80% mode) so we never store them as originals.
+// already cleared to 00/00 (4.14 V full-stop / 0 mV boost from an earlier 80% mode) so we never store them as originals.
 inline bool isIp5306ChgRegsAlreadyLowered(uint8_t chg0, uint8_t chg2) {
   return ((chg0 & 0x03U) == 0U) && ((chg2 & 0x03U) == 0U);
 }
 
-// v2.9.13 (AA4): Restore standard IP5306 datasheet default lower 2 bits (4.17 V + 28 mV = 4.198 V)
+// v2.9.14 (AB3): Restore IP5306 power-on reset lower 2 bits per vendor register doc V1.21
+// (CHG_CTL0 bits 1:0 = 10 -> 4.185 V full-stop; CHG_CTL2 bits 1:0 = 01 -> +14 mV boost)
 // while preserving the chip's own upper 6 bits untouched.
 inline void ip5306ApplyDefaultChgBits(uint8_t curChg0, uint8_t curChg2,
                                       uint8_t& outChg0, uint8_t& outChg2) {
-  outChg0 = static_cast<uint8_t>((curChg0 & ~0x03U) | 0x01U);
-  outChg2 = static_cast<uint8_t>((curChg2 & ~0x03U) | 0x02U);
+  outChg0 = static_cast<uint8_t>((curChg0 & ~0x03U) | 0x02U);
+  outChg2 = static_cast<uint8_t>((curChg2 & ~0x03U) | 0x01U);
 }
 
 // v2.9.13 (AA3): Wrap-safe monotonic elapsed helper that clamps to 0 when nowMs precedes startMs

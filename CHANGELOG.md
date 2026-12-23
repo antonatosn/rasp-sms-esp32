@@ -2,6 +2,18 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.14
+
+### IP5306 80% Cap Resting-OCV Unification, Unplugged-While-Charging Probe & Reset-Bit Fallback (`AB1–AB3`)
+- **Remove Premature 4,180 mV Under-Charge Cutoff (`AB1`)**:
+  - Removed `Ip5306Cap80ChargeAction::StopNow` and the `>= 4180 mV` immediate under-charge cutoff in `pdu_core::ip5306Cap80ChargeAction()` and `readPMUBattery()`. Per the IP5306 V1.21 register reference, `CHG_CTL0` (`0x20`) sets the full-stop level (`4.14 V`) rather than a CV voltage ceiling — the chip still charges at `~4.20 V` CV with `CHG_CTL2` bits `1:0 = 00`, so `>= 4180 mV` occurs during normal charging and stopped high-resistance cells short of 80%.
+  - All under-charge readings `>= 4020 mV` (after the 10-min dwell) or `>= 4120 mV` (during dwell) now go through the 30 s throttled 250 ms resting-OCV pause. Added an I²C read-back verification warning after writing `CHG_CTL0`/`CHG_CTL2` in `configureIP5306Ups()`, and corrected comments/docs referencing `4.14 V` as a voltage ceiling.
+- **Detect Battery Unplugged While Charging in 80% Modes (`AB2`)**:
+  - Inside the 250 ms resting-OCV check, if the paused rail drops below `3350 mV` (`pdu_core::isIp5306Cap80OcvDropUnplugged()`), `readPMUBattery()` now invokes `configureIP5306Ups(true)` so the full floating-connector probe transitions cleanly to `USB Mains (No Battery)` with the charger off instead of treating the collapse as a low battery and re-enabling the charger every 30 s.
+- **Restore True IP5306 Power-On Reset Bits & Re-Capture Originals After Power Loss (`AB3`)**:
+  - Updated `pdu_core::ip5306ApplyDefaultChgBits()` to restore the IP5306 V1.21 power-on reset lower 2 bits (`CHG_CTL0` `10` = `4.185 V` full-stop, `CHG_CTL2` `01` = `+14 mV` boost, preserving upper 6 bits) when leaving 80% mode from an unknown-originals (`orig_set = 2`) state.
+  - While in `orig_set = 2`, if a subsequent full power loss resets the IP5306 to non-zero lower bits while still in an 80% mode, `configureIP5306Ups()` now captures and saves those true originals to NVS (`orig_set = 1`) before clearing them.
+
 ## v2.9.13
 
 ### IP5306 80%/No-Battery Persistence, Cooldown Rollback Timer & Release Check Fixes (`AA1–AA4` + Section 7)

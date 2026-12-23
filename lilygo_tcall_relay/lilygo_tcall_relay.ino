@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20913UL
+  #define FIRMWARE_VERSION_SEQ 20914UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -1692,24 +1692,28 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
     wantCharger = false;
     wantBoostAfterVin = false;
   } else if (isCap80) {
-    // Y6, Z3 & AA4: Save original chip CHG_CTL0/CHG_CTL2 values once to NVS before lowering ceiling
-    // to 4.14V/0mV. If bits 1:0 of both registers are already 0 (prior 80% mode), do not store them
-    // as originals; restore datasheet defaults when leaving 80% mode.
+    // Y6, Z3, AA4 & AB3: Save original chip CHG_CTL0/CHG_CTL2 values once to NVS before clearing
+    // bits 1:0 (4.14 V full-stop level, 0 mV CV boost -> ~4.20 V CV charge; software OCV cap stops at 4.02 V).
+    // If bits 1:0 are already 0 (prior 80% mode), do not store them as originals; if a later power loss
+    // resets the chip to non-zero power-on bits while still in 80% mode, capture those true originals.
     uint8_t chg0 = 0, chg2 = 0;
     bool ok0 = readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, chg0);
     bool ok2 = readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, chg2);
     uint8_t low0 = chg0 & (uint8_t)~0x03U;
     uint8_t low2 = chg2 & (uint8_t)~0x03U;
-    if (!g_ip5306ChgRegsModified && !g_ip5306ChgLoweredUnknownOrig && ok0 && ok2) {
+    if (!g_ip5306ChgRegsModified && ok0 && ok2) {
       if (pdu_core::isIp5306ChgRegsAlreadyLowered(chg0, chg2)) {
-        g_ip5306ChgLoweredUnknownOrig = true;
-        saveIp5306ChgLoweredUnknownToNvs();
-        logEvent("PMU", "WARN: IP5306 CHG regs already lowered (CTL0=0x%02X CTL2=0x%02X); not saving as originals (power-cycle USB+battery after leaving 80%% mode for factory defaults)",
-                 chg0, chg2);
+        if (!g_ip5306ChgLoweredUnknownOrig) {
+          g_ip5306ChgLoweredUnknownOrig = true;
+          saveIp5306ChgLoweredUnknownToNvs();
+          logEvent("PMU", "WARN: IP5306 CHG regs already lowered (CTL0=0x%02X CTL2=0x%02X); not saving as originals (power-cycle USB+battery after leaving 80%% mode for factory reset)",
+                   chg0, chg2);
+        }
       } else {
         g_ip5306OrigChg0 = chg0;
         g_ip5306OrigChg2 = chg2;
         g_ip5306ChgRegsModified = true;
+        g_ip5306ChgLoweredUnknownOrig = false;
         saveIp5306ChgOrigToNvs(chg0, chg2);
         logEvent("PMU", "IP5306 saved original CHG regs to NVS (CTL0=0x%02X CTL2=0x%02X -> 0x%02X/0x%02X)",
                  chg0, chg2, low0, low2);
@@ -1717,6 +1721,15 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
     }
     if (ok0) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, low0);
     if (ok2) writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, low2);
+    if (ok0 && ok2) {
+      uint8_t rb0 = 0, rb2 = 0;
+      if (!readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL0, rb0) ||
+          !readI2CRegSafe(IP5306_ADDR, IP5306_REG_CHG_CTL2, rb2) ||
+          (rb0 & 0x03U) != 0U || (rb2 & 0x03U) != 0U) {
+        logEvent("PMU", "WARN: IP5306 CHG reg verify mismatch (wrote 0x%02X/0x%02X, read 0x%02X/0x%02X)",
+                 low0, low2, rb0, rb2);
+      }
+    }
     // Z4: Only evaluate initial charger state on a resting-OCV probe (boot/mode change);
     // during periodic self-heal (runNoBatProbe=false), preserve readPMUBattery()'s decision.
     if (!g_state.adcBatValid) {
@@ -1727,7 +1740,7 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
       wantCharger = g_ip5306ChargerDesired;
     }
   } else {
-    // Y6, Z3 & AA4: Leave CHG_CTL0/CHG_CTL2 untouched in auto/ups_100 unless an 80% mode modified them earlier
+    // Y6, Z3, AA4 & AB3: Leave CHG_CTL0/CHG_CTL2 untouched in auto/ups_100 unless an 80% mode modified them earlier
     if (g_ip5306ChgRegsModified) {
       writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL0, g_ip5306OrigChg0);
       writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, g_ip5306OrigChg2);
@@ -1746,7 +1759,7 @@ static bool configureIP5306Ups(bool runNoBatProbe = false) {
         writeI2CReg(IP5306_ADDR, IP5306_REG_CHG_CTL2, def2);
         g_ip5306ChgLoweredUnknownOrig = false;
         clearIp5306ChgOrigInNvs();
-        logEvent("PMU", "IP5306 restored datasheet default CHG bits (CTL0=0x%02X CTL2=0x%02X; power-cycle USB+battery for full factory reset)",
+        logEvent("PMU", "IP5306 restored power-on reset CHG bits (CTL0=0x%02X CTL2=0x%02X; 4.185V/+14mV)",
                  def0, def2);
       }
     }
@@ -2067,22 +2080,19 @@ static bool readPMUBattery(bool trackTransitions) {
                                       : (uint32_t)(nowMs - g_lastIp5306Cap80ToggleMs);
           bool nextChg = g_ip5306ChargerDesired;
           int evalMv = adcMv;
-          bool evalIsOcv = !g_ip5306ChargerDesired;
+          bool batteryUnpluggedNow = false;
 
           if (g_ip5306ChargerDesired) {
-            // Z4 & AA1: Never stop below the 4.14V hardware ceiling based on an under-charge reading
-            // (cell/wiring IR drop would stop short of 80%). Only stop immediately at >=4180mV
-            // (ceiling write fault); otherwise run a 30s-throttled 250ms resting-OCV check.
+            // AB1 & AB2: IP5306 charges at ~4.20 V CV even with CHG_CTL0/CHG_CTL2 bits 1:0 = 00
+            // (0x20 is the full-stop level, not a voltage ceiling), so never stop immediately on an
+            // under-charge reading. Route all >=4020mV (post-dwell) or >=4120mV (during dwell)
+            // readings through the 30s-throttled 250ms resting-OCV pause.
             uint32_t ocvElapsed = (g_lastIp5306OcvCheckMs == 0)
                                     ? 30000UL
                                     : (uint32_t)(nowMs - g_lastIp5306OcvCheckMs);
             pdu_core::Ip5306Cap80ChargeAction act =
                 pdu_core::ip5306Cap80ChargeAction(adcMv, dwellElapsed, 600000UL, ocvElapsed, 30000UL);
-            if (act == pdu_core::Ip5306Cap80ChargeAction::StopNow) {
-              evalMv = adcMv;
-              evalIsOcv = false;
-              nextChg = false;
-            } else if (act == pdu_core::Ip5306Cap80ChargeAction::MeasureOcv) {
+            if (act == pdu_core::Ip5306Cap80ChargeAction::MeasureOcv) {
               g_lastIp5306OcvCheckMs = nowMs;
               uint8_t curCtl0 = g_state.ip5306Ctl0;
               writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 & (uint8_t)~0x10U);
@@ -2091,64 +2101,84 @@ static bool readPMUBattery(bool trackTransitions) {
                 delay(50);
               }
               evalMv = readBatteryAdcMv();
-              evalIsOcv = true;
-              nextChg = pdu_core::ip5306NextChargerState(true, evalMv, true, dwellElapsed, 600000UL);
-              if (nextChg) {
-                // Resting OCV still below threshold (was I_chg * R_int) -> immediately restore charger
-                writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 | 0x10U);
+              if (pdu_core::isIp5306Cap80OcvDropUnplugged(evalMv)) {
+                // AB2: Rail dropped below 3350 mV during the 250ms pause (battery unplugged while charging).
+                // Let the full floating-connector probe decide instead of blindly restoring the charger.
+                logEvent("PMU", "80%% resting check dropped to %dmV (<3350mV) -> re-probing battery presence", evalMv);
+                configureIP5306Ups(true);
+                if (g_ip5306NoBatteryDetected) {
+                  batteryUnpluggedNow    = true;
+                  g_state.usbPower       = true;
+                  g_state.batteryPresent = false;
+                  g_state.charging       = false;
+                  g_state.batteryFull    = false;
+                  g_state.batteryMv      = 0;
+                  g_state.batteryPct     = 0;
+                  g_state.powerSource    = "USB Mains (No Battery)";
+                } else {
+                  evalMv = g_state.adcBatMv;
+                  nextChg = g_ip5306ChargerDesired;
+                }
+              } else {
+                nextChg = pdu_core::ip5306NextChargerState(true, evalMv, true, dwellElapsed, 600000UL);
+                if (nextChg) {
+                  // Resting OCV still below threshold (was I_chg * R_int) -> immediately restore charger
+                  writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 | 0x10U);
+                }
               }
             }
           } else {
             nextChg = pdu_core::ip5306NextChargerState(false, adcMv, true, dwellElapsed, 600000UL);
           }
 
-          if (nextChg != g_ip5306ChargerDesired) {
-            g_ip5306ChargerDesired = nextChg;
-            g_lastIp5306Cap80ToggleMs = nowMs;
-            configureIP5306Ups(false);
-            // Y3: Wait 25ms and re-read READ0 after re-enabling charger so bit 3 reflects live USB state
-            if (nextChg) {
-              delay(25);
-              readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, r70);
-              g_state.ip5306Read0 = r70;
-            }
-            logEvent("PMU", "80%% charge cap (%s): %s at %dmV (%s)",
-                     g_cfg.pmuMode.c_str(), nextChg ? "resuming charge" : "pausing charge",
-                     evalMv, evalIsOcv ? "OCV" : "charging ceiling");
-          }
-
-          bool usbPresent = true;
-          if (g_ip5306ChargerDesired) {
-            usbPresent = (r70 & 0x08U) != 0;
-          } else if (g_ip5306WantBoostAfterVin) {
-            // When Charger Enable=0, READ0 bit3 reads 0 even on USB; do a brief 25ms probe every 30s
-            if (g_lastIp5306VinProbeMs == 0 || (nowMs - g_lastIp5306VinProbeMs >= 30000UL)) {
-              g_lastIp5306VinProbeMs = nowMs;
-              uint8_t curCtl0 = g_state.ip5306Ctl0;
-              writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 | 0x10U);
-              delay(25);
-              uint8_t probeR0 = 0;
-              if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, probeR0)) {
-                usbPresent = (probeR0 & 0x08U) != 0;
+          if (!batteryUnpluggedNow) {
+            if (nextChg != g_ip5306ChargerDesired) {
+              g_ip5306ChargerDesired = nextChg;
+              g_lastIp5306Cap80ToggleMs = nowMs;
+              configureIP5306Ups(false);
+              // Y3: Wait 25ms and re-read READ0 after re-enabling charger so bit 3 reflects live USB state
+              if (nextChg) {
+                delay(25);
+                readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, r70);
+                g_state.ip5306Read0 = r70;
               }
-              writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 & (uint8_t)~0x10U);
-            } else {
-              usbPresent = g_state.usbPower;
+              logEvent("PMU", "80%% charge cap (%s): %s at %dmV (OCV)",
+                       g_cfg.pmuMode.c_str(), nextChg ? "resuming charge" : "pausing charge", evalMv);
             }
-          }
 
-          g_state.usbPower       = usbPresent;
-          g_state.batteryPresent = true;
-          g_state.batteryMv      = evalMv;
-          g_state.batteryPct     = lipoMvToPct(evalMv);
-          g_state.charging       = usbPresent && g_ip5306ChargerDesired;
-          g_state.batteryFull    = usbPresent && !g_ip5306ChargerDesired;
-          if (!usbPresent) {
-            g_state.powerSource = "Battery";
-          } else if (g_state.charging) {
-            g_state.powerSource = "USB (Charging -> 80%)";
-          } else {
-            g_state.powerSource = "USB (80% Cap)";
+            bool usbPresent = true;
+            if (g_ip5306ChargerDesired) {
+              usbPresent = (r70 & 0x08U) != 0;
+            } else if (g_ip5306WantBoostAfterVin) {
+              // When Charger Enable=0, READ0 bit3 reads 0 even on USB; do a brief 25ms probe every 30s
+              if (g_lastIp5306VinProbeMs == 0 || (nowMs - g_lastIp5306VinProbeMs >= 30000UL)) {
+                g_lastIp5306VinProbeMs = nowMs;
+                uint8_t curCtl0 = g_state.ip5306Ctl0;
+                writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 | 0x10U);
+                delay(25);
+                uint8_t probeR0 = 0;
+                if (readI2CRegSafe(IP5306_ADDR, IP5306_REG_READ0, probeR0)) {
+                  usbPresent = (probeR0 & 0x08U) != 0;
+                }
+                writeI2CReg(IP5306_ADDR, IP5306_REG_SYS_CTL0, curCtl0 & (uint8_t)~0x10U);
+              } else {
+                usbPresent = g_state.usbPower;
+              }
+            }
+
+            g_state.usbPower       = usbPresent;
+            g_state.batteryPresent = true;
+            g_state.batteryMv      = evalMv;
+            g_state.batteryPct     = lipoMvToPct(evalMv);
+            g_state.charging       = usbPresent && g_ip5306ChargerDesired;
+            g_state.batteryFull    = usbPresent && !g_ip5306ChargerDesired;
+            if (!usbPresent) {
+              g_state.powerSource = "Battery";
+            } else if (g_state.charging) {
+              g_state.powerSource = "USB (Charging -> 80%)";
+            } else {
+              g_state.powerSource = "USB (80% Cap)";
+            }
           }
         }
       } else {
