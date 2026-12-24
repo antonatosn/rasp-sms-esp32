@@ -1489,20 +1489,42 @@ static bool i2cDevicePresent(uint8_t addr) {
   return (Wire.endTransmission() == 0);
 }
 
+// AC1: Track transient I2C transfer retries and terminal failures for diagnostics visibility
+static uint32_t g_i2cRetryCount = 0;
+static uint32_t g_i2cFailCount  = 0;
+
 static bool writeI2CReg(uint8_t addr, uint8_t reg, uint8_t val) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  Wire.write(val);
-  return (Wire.endTransmission() == 0);
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      g_i2cRetryCount++;
+      delay(2);
+    }
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    Wire.write(val);
+    if (Wire.endTransmission() == 0) {
+      return true;
+    }
+  }
+  g_i2cFailCount++;
+  return false;
 }
 
 static bool readI2CRegSafe(uint8_t addr, uint8_t reg, uint8_t& outVal) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(addr, (uint8_t)1) < 1) return false;
-  outVal = Wire.read();
-  return true;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      g_i2cRetryCount++;
+      delay(2);
+    }
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) == 0 && Wire.requestFrom(addr, (uint8_t)1) >= 1) {
+      outVal = Wire.read();
+      return true;
+    }
+  }
+  g_i2cFailCount++;
+  return false;
 }
 
 static int lipoMvToPct(int mv) {
@@ -6746,6 +6768,7 @@ static String buildFullSimDiagnosticReport() {
     }
   }
   rep += "   - I2C Scan    : " + (g_state.i2cFound.length() ? g_state.i2cFound : "none") +
+         " (retries=" + String(g_i2cRetryCount) + ", fails=" + String(g_i2cFailCount) + ")" +
          " | GPIO35 ADC: " + String(g_state.adcBatMv) + " mV" + (g_state.adcBatValid ? " (ACTIVE)\n" : " (unpopulated)\n");
   rep += "   - SIM800 CBC  : " + rCbc + "\n";
   int checkMv = (g_state.simVbatMv > 0) ? g_state.simVbatMv : g_state.batteryMv;

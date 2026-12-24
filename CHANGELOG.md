@@ -4,7 +4,10 @@ All notable firmware, security, and server-facing JSON protocol changes for `ras
 
 ## v2.9.14
 
-### IP5306 80% Cap Resting-OCV Unification, Unplugged-While-Charging Probe & Reset-Bit Fallback (`AB1–AB3`)
+### IP5306 80% Cap Resting-OCV Unification, Unplugged-While-Charging Probe, Reset-Bit Fallback & I²C Retries (`AB1–AB3`, `AC1`)
+- **Retry Transient PMU I²C Transfers (`AC1`)**:
+  - Updated `writeI2CReg()` and `readI2CRegSafe()` to make up to 3 attempts (restarting at `Wire.beginTransmission(addr)` with `delay(2)` between retries) and return `false` only after the 3rd failed attempt, preventing a single transient I²C error during the boot or 30-minute IP5306 probe from dropping the no-battery state until the next reboot (or losing register restores when leaving 80% modes).
+  - Counts I²C transfer retries (`g_i2cRetryCount`) and terminal failures (`g_i2cFailCount`) and displays both in the Full SIM Diagnostic report (`I2C Scan` line).
 - **Remove Premature 4,180 mV Under-Charge Cutoff (`AB1`)**:
   - Removed `Ip5306Cap80ChargeAction::StopNow` and the `>= 4180 mV` immediate under-charge cutoff in `pdu_core::ip5306Cap80ChargeAction()` and `readPMUBattery()`. Per the IP5306 V1.21 register reference, `CHG_CTL0` (`0x20`) sets the full-stop level (`4.14 V`) rather than a CV voltage ceiling — the chip still charges at `~4.20 V` CV with `CHG_CTL2` bits `1:0 = 00`, so `>= 4180 mV` occurs during normal charging and stopped high-resistance cells short of 80%.
   - All under-charge readings `>= 4020 mV` (after the 10-min dwell) or `>= 4120 mV` (during dwell) now go through the 30 s throttled 250 ms resting-OCV pause. Added an I²C read-back verification warning after writing `CHG_CTL0`/`CHG_CTL2` in `configureIP5306Ups()`, and corrected comments/docs referencing `4.14 V` as a voltage ceiling.
