@@ -85,7 +85,7 @@
   #define FIRMWARE_VERSION   "0.0.0-local"
 #endif
 #ifndef FIRMWARE_VERSION_SEQ
-  #define FIRMWARE_VERSION_SEQ 20914UL
+  #define FIRMWARE_VERSION_SEQ 20915UL
 #endif
 
 // U6: Fixed-offset firmware version descriptor placed in .rodata_custom_desc (image offset 0x120)
@@ -2370,6 +2370,8 @@ static void drainSerialUrcs() {
   }
 }
 
+static bool g_serveWsDuringAt = false;
+
 static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
                      const char* expected = "OK", bool trackFailStreak = true) {
   drainSerialUrcs();
@@ -2410,6 +2412,7 @@ static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
   bool gotAnyResponse = false;
   bool gotTerminator = false;
   unsigned long start = millis();
+  unsigned long lastWsServeMs = start;
 
   while (millis() - start < timeoutMs) {
     feedWatchdog();
@@ -2457,6 +2460,10 @@ static String sendAT(const String& cmd, uint32_t timeoutMs = 2000,
       line = "";
     }
     if (done) break;
+    if (g_serveWsDuringAt && (millis() - lastWsServeMs >= 1000UL)) {
+      lastWsServeMs = millis();
+      wsPollIncoming();
+    }
     delay(2);
   }
   // Keep any trailing unterminated fragment (e.g. partial line at timeout)
@@ -2660,7 +2667,12 @@ static void applySimSmsSettings() {
 // for a final OK/ERROR/+CME ERROR terminator. Callers must only issue follow-up AT+COPS writes
 // when outGotFinal is true so commands never overlap on the modem UART.
 static bool sendCopsWriteWaitFinal(const String& cmd, bool& outGotFinal) {
+  const bool prevDefer = g_deferCommands;
+  g_deferCommands = true;
+  g_serveWsDuringAt = true;
   String r = sendAT(cmd, 120000UL, "OK", false);
+  g_serveWsDuringAt = false;
+  g_deferCommands = prevDefer;
   bool ok = (r == "OK\n" || r.endsWith("\nOK\n"));
   bool err = (r.indexOf("ERROR") >= 0);
   outGotFinal = (ok || err);
@@ -3086,6 +3098,7 @@ static void runModemWatchdogSupervisor() {
       g_lastCellRegMs = now;
       uint32_t waitedMin = g_cellResetBackoffMs / 60000UL;
       g_cellResetBackoffMs = (g_cellResetBackoffMs >= 1800000UL) ? 3600000UL : (g_cellResetBackoffMs * 2UL);
+      if (g_state.cregRaw.endsWith(",3") && g_cellResetBackoffMs > 720000UL) g_cellResetBackoffMs = 720000UL;
       if (g_totalCellResets % 2 == 1) {
         // v2.9.12 (Z2): First restore automatic mode if AT+COPS? reports ANY non-zero mode (1, 2, 3, 4)
         // or if CREG has stayed idle (,0) for the full watchdog period. For CREG=*,3 (Registration Denied),
@@ -8019,9 +8032,11 @@ void loop() {
     // without a power-spiking ESP.restart); escalate to RTC-backed reboot if still unreachable.
     const bool apClientsActive = (g_apActive && WiFi.softAPgetStationNum() > 0);
     const bool webUiRecentlyActive = (g_lastWebUiRequestMs != 0 && (now - g_lastWebUiRequestMs < 300000UL));
+    const uint32_t serverSilentMs =
+        pdu_core::elapsedMsSafe((uint32_t)millis(), (uint32_t)g_lastServerContactMs);
     if (!g_wsConnected && !g_cfg.serverWsUrl.isEmpty() && !g_cfg.wifiSsid.isEmpty() &&
         !apClientsActive && !webUiRecentlyActive &&
-        (now - g_lastServerContactMs >= 120000UL) &&
+        (serverSilentMs >= 120000UL) &&
         (g_lastSoftWifiRefreshMs == 0 || (now - g_lastSoftWifiRefreshMs >= 120000UL))) {
       g_lastSoftWifiRefreshMs = now;
       g_ipv6CooldownUntilMs = now + 600000UL;
@@ -8033,7 +8048,7 @@ void loop() {
     }
     uint32_t srvRebootDelay = offlineRebootDelayMs(SERVER_OFFLINE_REBOOT_MS);
     if (!g_wsConnected && !g_cfg.serverWsUrl.isEmpty() && !apClientsActive && !webUiRecentlyActive &&
-        (now - g_lastServerContactMs >= srvRebootDelay)) {
+        (serverSilentMs >= srvRebootDelay)) {
       s_rtcOfflineReboots++;
       logEvent("WDT", "No server WS/HTTP contact >%lum (backoff #%lu) -> rebooting ESP32",
                (unsigned long)(srvRebootDelay / 60000UL), (unsigned long)s_rtcOfflineReboots);
