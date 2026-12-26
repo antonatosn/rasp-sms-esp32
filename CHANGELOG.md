@@ -2,6 +2,18 @@
 
 All notable firmware, security, and server-facing JSON protocol changes for `rasp-sms-esp32`.
 
+## v2.9.15
+
+### Server Offline Watchdog Underflow Fix, WebSocket Servicing During `AT+COPS` & `CREG=0,3` Backoff Cap (`AE1–AE3`)
+- **Prevent False Server-Offline Reboots on Unsigned Timestamp Underflow (`AE1`)**:
+  - In section 4 of `loop()`, replaced `now - g_lastServerContactMs` with `serverSilentMs = pdu_core::elapsedMsSafe((uint32_t)millis(), (uint32_t)g_lastServerContactMs)` for both the 2-minute soft Wi-Fi refresh and the server-offline reboot watchdog checks.
+  - Previously, when `wsPollIncoming()` updated `g_lastServerContactMs` later in the same `loop()` pass (after `now` was sampled) and the WebSocket closed in that pass (e.g., after a long `AT+COPS` wait, a slow >45 s server command, or a rejected API key), `now - g_lastServerContactMs` underflowed to ~49.7 days and triggered an immediate false `"No server WS/HTTP contact >10m"` reboot.
+- **Keep WebSocket Alive During 120 s `AT+COPS` Waits (`AE2`)**:
+  - Added `g_serveWsDuringAt` to `sendAT()`, polling `wsPollIncoming()` once per second during `sendCopsWriteWaitFinal()` while `g_deferCommands = true`.
+  - Server pings are answered continuously during `AT+COPS` waits so the WebSocket stays open, while incoming server commands are safely deferred into the existing command queue.
+- **Cap Cellular Watchdog Backoff at 12 Minutes During `CREG=*,3` (`AE3`)**:
+  - In `runModemWatchdogSupervisor()`, capped `g_cellResetBackoffMs` at `720000 ms` (12 minutes) whenever `g_state.cregRaw.endsWith(",3")` (Registration Denied), while preserving the existing 60-minute cap for other unregistered states.
+
 ## v2.9.14
 
 ### IP5306 80% Cap Resting-OCV Unification, Unplugged-While-Charging Probe, Reset-Bit Fallback & I²C Retries (`AB1–AB3`, `AC1`)
