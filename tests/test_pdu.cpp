@@ -577,11 +577,11 @@ int main() {
     CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 105,130,\"\"\r\nOK\r\n") == 0);
     CHECK(pdu_core::parseSimMncLengthFromEfAd("+CRSM: 144,0,\"00000004\"\r\nOK\r\n") == 0);
 
-    CHECK(pdu_core::extractHomePlmn("202053024325685", 2) == "20205");
+    CHECK(pdu_core::extractHomePlmn("202050000000102", 2) == "20205");
     CHECK(pdu_core::extractHomePlmn("310410123456789", 3) == "310410");
-    CHECK(pdu_core::extractHomePlmn("202053024325685", 0).empty()); // Unknown MNC length -> never guess
+    CHECK(pdu_core::extractHomePlmn("202050000000102", 0).empty()); // Unknown MNC length -> never guess
     CHECK(pdu_core::extractHomePlmn("20205", 2).empty());
-    CHECK(pdu_core::extractHomePlmn("20205302432568A", 2).empty());
+    CHECK(pdu_core::extractHomePlmn("20205000000010A", 2).empty());
 
     // v2.9.11 / v2.9.12 (Z2): Modem cooldown clamping & AT+COPS? mode parser (any non-0 mode needs restore)
     CHECK(pdu_core::clampModemCooldownSec(0) == 0U);
